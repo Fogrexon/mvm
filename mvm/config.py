@@ -11,18 +11,43 @@ Node configuration supports three forms:
 * ``nodes: [pve-a, pve-b]`` - explicit placement pool.
 * ``node: pve-a`` - legacy single-node alias, equivalent to ``nodes: [pve-a]``
   with discovery disabled.
+
+Multi-provider configuration (``providers:``) adds remote mvm control planes
+next to the implicit local one::
+
+    providers:
+      - name: local          # implicit; may be omitted
+      - name: vps1
+        url: https://vps1.example.ts.net:8787
+        token_file: /etc/mvm/providers/vps1.token   # 0600, one token per remote
+        verify_tls: true     # false for a self-signed certificate
+        timeout: 10
+
+The local provider always exists and never carries a ``url``: it keeps using
+the direct backend / local REST API.  Remote providers are only ever reached
+over HTTP by :mod:`mvm.providers`.
 """
 
 from __future__ import annotations
 
 import copy
 import os
+import re
 import secrets
 from typing import Any
+from urllib.parse import urlsplit
 
 import yaml
 
 DEFAULT_CONFIG_PATH = "/etc/mvm/config.yaml"
+
+#: Provider names end up on the command line (``mvm list --provider NAME``) and
+#: in API payloads, so they are restricted to a boring, unambiguous alphabet.
+PROVIDER_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+LOCAL_PROVIDER_NAME = "local"
+DEFAULT_PROVIDER_TOKEN_DIR = "/etc/mvm/providers"
+PROVIDER_TIMEOUT_DEFAULT = 10
+PROVIDER_TIMEOUT_MAX = 120
 
 DEFAULTS: dict[str, Any] = {
     # Node placement pool. "auto" discovers every node in the cluster; a list
@@ -31,6 +56,9 @@ DEFAULTS: dict[str, Any] = {
     "node": "",
     "db_path": "/var/lib/mvm/mvm.db",
     "token_file": "/etc/mvm/token",
+    # Federated providers: other mvm instances this control plane may talk to.
+    # The local provider is implicit and always present; see providers_settings.
+    "providers": [],
     # api: CLI prefers the REST API, falling back to direct operation.
     # direct: CLI always operates locally (requires root).
     "mode": "api",
@@ -389,6 +417,115 @@ def read_token_file(path: str) -> str | None:
     except OSError:
         return None
     return token or None
+
+
+def _config_bool(value: Any, *, default: bool, what: str) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    text = str(value).strip().lower()
+    if text in {"1", "true", "yes", "on"}:
+        return True
+    if text in {"0", "false", "no", "off"}:
+        return False
+    raise ConfigError(f"{what} must be a boolean (true/false), got {value!r}")
+
+
+def providers_settings(cfg: dict[str, Any]) -> list[dict[str, Any]]:
+    """Normalize the ``providers:`` block.
+
+    Returns one dict per provider, the local provider first.  The local provider
+    is implicit: it is added when the block does not mention it, and it may not
+    carry a ``url`` (it is never reached over HTTP).
+
+    Remote entries normalize to::
+
+        {"name": "vps1", "kind": "remote",
+         "url": "https://vps1.example.ts.net:8787",
+         "token_file": "/etc/mvm/providers/vps1.token",
+         "verify_tls": true, "timeout": 10}
+
+    ``token_file`` defaults to ``/etc/mvm/providers/<name>.token``; the file
+    itself is checked for mode 0600 when it is first read (mvm/providers.py).
+    """
+    raw = cfg.get("providers") or []
+    if not isinstance(raw, (list, tuple)):
+        raise ConfigError("providers must be a list")
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for index, entry in enumerate(raw):
+        if not isinstance(entry, dict):
+            raise ConfigError(
+                f"providers[{index}] must be a mapping with a 'name' (and a 'url'"
+                " for remote providers)"
+            )
+        name = str(entry.get("name") or "").strip()
+        if not name:
+            raise ConfigError(f"providers[{index}]: name is required")
+        if not PROVIDER_NAME_RE.match(name):
+            raise ConfigError(
+                f"providers[{index}]: invalid provider name {name!r}"
+                " (use lowercase letters, digits, '-' or '_', max 32 chars)"
+            )
+        if name in seen:
+            raise ConfigError(f"providers: duplicate provider name {name!r}")
+        seen.add(name)
+        if name == LOCAL_PROVIDER_NAME:
+            if str(entry.get("url") or "").strip():
+                raise ConfigError(
+                    "providers: 'local' is this control plane and cannot have a"
+                    " url; give a remote provider its own name"
+                )
+            out.append({"name": name, "kind": "local"})
+            continue
+        url = str(entry.get("url") or "").strip()
+        if not url:
+            raise ConfigError(
+                f"providers[{name!r}]: url is required for a remote provider"
+                " (e.g. https://vps1.example.ts.net:8787)"
+            )
+        parsed = urlsplit(url)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            raise ConfigError(
+                f"providers[{name!r}]: url must be http(s)://host[:port], got {url!r}"
+            )
+        token_file = str(
+            entry.get("token_file")
+            or f"{DEFAULT_PROVIDER_TOKEN_DIR}/{name}.token"
+        ).strip()
+        verify_tls = _config_bool(
+            entry.get("verify_tls"),
+            default=True,
+            what=f"providers[{name!r}].verify_tls",
+        )
+        timeout_raw = entry.get("timeout", PROVIDER_TIMEOUT_DEFAULT)
+        try:
+            timeout = int(timeout_raw or PROVIDER_TIMEOUT_DEFAULT)
+        except (TypeError, ValueError) as exc:
+            raise ConfigError(
+                f"providers[{name!r}].timeout must be an integer number of seconds"
+            ) from exc
+        if not 1 <= timeout <= PROVIDER_TIMEOUT_MAX:
+            raise ConfigError(
+                f"providers[{name!r}].timeout must be between 1 and"
+                f" {PROVIDER_TIMEOUT_MAX} seconds"
+            )
+        out.append(
+            {
+                "name": name,
+                "kind": "remote",
+                "url": url.rstrip("/"),
+                "token_file": token_file,
+                "verify_tls": verify_tls,
+                "timeout": timeout,
+            }
+        )
+    if LOCAL_PROVIDER_NAME not in seen:
+        out.insert(0, {"name": LOCAL_PROVIDER_NAME, "kind": "local"})
+    # Deterministic order: the local provider is always reported first.
+    out.sort(key=lambda item: item["name"] != LOCAL_PROVIDER_NAME)
+    return out
 
 
 def spaces_settings(cfg: dict[str, Any]) -> dict[str, Any]:

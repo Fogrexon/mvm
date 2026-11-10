@@ -1,2 +1,21 @@
+# runtime state / secrets — never commit
+*.db
+*.db-journal
+*.db-*
+*.token
+token
+.env
+*.log
 __pycache__/
-*.pyc
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+build/
+dist/
+
+# editors / OS
+.vscode/
+.idea/
+.DS_Store
+*.swp

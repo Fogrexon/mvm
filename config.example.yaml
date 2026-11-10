@@ -1,0 +1,163 @@
+nodes: auto
+db_path: /var/lib/mvm/mvm.db
+token_file: /etc/mvm/token
+mode: api
+api:
+  host: 127.0.0.1
+  port: 8787
+  max_body_bytes: 1048576
+storage:
+  rootfs: local-lvm
+  templates: local
+  backups: pve-backup
+template: local:vztmpl/mvm-base.tar.zst
+template_name: mvm-base.tar.zst
+vmid_pool:
+  start: 350
+  end: 399
+instance_prefix: mvm-
+volumes_root: /var/lib/mvm/volumes
+volume_node: ''
+volumes_shared: false
+volume_default_mount: /workspace
+volume_uid: 100000
+volume_gid: 100000
+network:
+  bridge: vmbr0
+  default_ip: dhcp
+  gateway: ''
+  nameserver: ''
+  firewall: 0
+defaults:
+  ostype: debian
+  swap_mb: 512
+  features: nesting=1,keyctl=1
+  onboot: 0
+  start: true
+  ssh_public_keys: ''
+placement:
+  reserve_mem_mb: 512
+  reserve_disk_gb: 2
+  weights:
+    cpu: 0.5
+    mem: 0.3
+    disk: 0.2
+gpu:
+  mode: exclusive
+  device_mode: '0666'
+  vendors:
+    nvidia:
+      id: nvidia-gpu0
+      candidates:
+      - /dev/nvidia0
+      - /dev/nvidiactl
+      - /dev/nvidia-uvm
+      - /dev/nvidia-uvm-tools
+      - /dev/nvidia-modeset
+      globs:
+      - /dev/nvidia-caps/*
+      - /dev/dri/card*
+      - /dev/dri/renderD*
+      model_sources:
+      - /proc/driver/nvidia/gpus/*/information
+      pci_vendor: 10de
+    amd:
+      id: amd-igpu0
+      candidates:
+      - /dev/kfd
+      globs:
+      - /dev/dri/card*
+      - /dev/dri/renderD*
+      model_sources:
+      - /sys/class/drm/card*/device/product_name
+      pci_vendor: '1002'
+profiles:
+  lightweight:
+    description: Small always-on services
+    cores: 2
+    memory_mb: 2048
+    swap_mb: 512
+    disk_gb: 8
+    gpu: false
+    unprivileged: true
+    features: nesting=1,keyctl=1
+  standard:
+    description: General purpose development container
+    cores: 4
+    memory_mb: 8192
+    swap_mb: 512
+    disk_gb: 20
+    gpu: false
+    unprivileged: true
+    features: nesting=1,keyctl=1
+  heavy:
+    description: CPU heavy workloads
+    cores: 8
+    memory_mb: 24576
+    swap_mb: 1024
+    disk_gb: 40
+    gpu: false
+    unprivileged: true
+    features: nesting=1,keyctl=1
+  gpu:
+    description: GPU workload (one GPU lease)
+    cores: 8
+    memory_mb: 24576
+    swap_mb: 1024
+    disk_gb: 40
+    gpu: true
+    unprivileged: true
+    features: nesting=1,keyctl=1
+  xl:
+    description: Very large workloads
+    cores: 16
+    memory_mb: 49152
+    swap_mb: 2048
+    disk_gb: 80
+    gpu: false
+    unprivileged: true
+    features: nesting=1,keyctl=1
+spaces:
+  enabled: true
+  default_image: ghcr.io/trycua/linux:24.04
+  images:
+  - reference: ghcr.io/trycua/linux:24.04
+    title: Cua Linux 24.04 (Ubuntu desktop)
+    default: true
+  template_storage: local
+  template_rootfs_storage: local-lvm
+  template_vmid_start: 940
+  template_vmid_end: 949
+  template_disk_gb: 16
+  default_cpus: 4
+  default_memory_mb: 8192
+  default_disk_gb: 16
+  max_cpus: 16
+  max_memory_mb: 49152
+  desktop_user: cua
+  desktop_uid: 1000
+  spacesd_port: 3211
+  ready_timeout_secs: 600
+  cache_dir: /var/lib/mvm/images
+  crane: /usr/local/bin/crane
+  hostname_prefix: cua-
+  nameserver: 192.0.2.1
+  searchdomain: ''
+  cua_user: ''
+  cua_bin: /usr/local/bin/cua
+  max_disk_gb: 64
+  autogrow:
+    min_free_percent: 15
+    step_gb: 8
+
+# ---------------------------------------------------------------- federation
+# Other mvm installations this instance may drive over HTTP. Omit the whole
+# block for local-only operation. `local` is implicit and must not have a url.
+# Each remote needs its own token file, mode 0600 (never reuse the local one).
+#
+# providers:
+#   - name: vps1
+#     url: https://vps1.example.ts.net:8787
+#     token_file: /etc/mvm/providers/vps1.token
+#     verify_tls: true      # false only for self-signed certs
+#     timeout: 10           # seconds per request

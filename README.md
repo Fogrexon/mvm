@@ -1,6 +1,6 @@
 # mvm — managed virtual environment control plane
 
-`mvm` (v0.3.0) manages unprivileged LXC containers across a Proxmox VE cluster,
+`mvm` (v0.4.0) manages unprivileged LXC containers across a Proxmox VE cluster,
 and **Cua Spaces**: a Space is one LXC, created and driven by the Cua Spaces
 runtime through a JSON provider (see “Cua Spaces” below).
 It owns the full lifecycle (`create / start / stop / restart / destroy`), node
@@ -8,6 +8,9 @@ placement, resource profiles, persistent volumes, GPU leases, reconciliation wit
 live Proxmox state, a SQLite state database and a small bearer-token REST API.
 It also gives you a keyless way into **any** container on the node — mvm-managed
 or hand-managed infra — with `mvm enter` / `mvm exec` (no sshd, no guest keys).
+Two extras round it out: a **graphical web panel** (`mvm panel`, boat.dev-style
+mission control) and **federation** — one `mvm` can drive other `mvm` instances
+over HTTP to manage their containers ("pods") from a single place.
 
 The implementation is Python 3 standard library only; PyYAML is the single
 third-party dependency. It talks to Proxmox exclusively through `pct`, `pvesm`
@@ -33,6 +36,8 @@ config files.
     ├── spaces.py             Cua Spaces: one Space == one Proxmox LXC
     ├── reconcile.py          cluster-wide DB ↔ Proxmox drift report and --fix
     ├── api.py                ThreadingHTTPServer REST API
+    ├── providers.py          federation: remote mvm instances over HTTP
+    ├── panel.py              web panel server (static + token-injecting proxy)
     └── cli.py                argparse CLI (api or direct backend)
 ```
 
@@ -47,6 +52,8 @@ Installed paths:
 | `/etc/systemd/system/mvm-api.service` | API service (root, `Type=simple`, restart on failure) |
 | `/var/lib/mvm/mvm.db` | SQLite state (mode `0600`) |
 | `/var/lib/mvm/volumes/` | default volumes root |
+| `/opt/mvm/web/` | web panel assets (no build step, served locally) |
+| `/etc/systemd/system/mvm-panel.service` | panel service (root, `127.0.0.1:8790`) |
 
 ## Architecture
 
@@ -518,3 +525,73 @@ sudo journalctl -u mvm-api -f
   database (state `stopped`) so it can be inspected, started or destroyed.
 * GPU lease ids are node-qualified (`node:gpu-id`) so the same GPU model on two
   nodes never collides.
+
+---
+
+## Web panel
+
+A single-page control panel served by `mvm panel` (or the `mvm-panel` service):
+
+```bash
+mvm panel                       # http://127.0.0.1:8790/
+mvm panel --port 8790 --prefix /mvm   # mount under a URL prefix behind a proxy
+```
+
+- **Token never reaches the browser.** The panel process holds the API bearer
+  token (`/etc/mvm/token`) and proxies `/api/*` → `http://127.0.0.1:8787/v1/*`
+  server-side. The SPA only ever talks to same-origin `/api`.
+- Views: **Overview** (animated CPU/RAM/rootfs rings, storage bars, GPU-fabric
+  leases, operations feed), **Instances** (cards, start/stop/restart/destroy,
+  shell hint), **Volumes** (rack view with attach/detach/adopt), **Create**
+  (profile cards + dry-run plan preview).
+- No build step, no CDN, no fonts fetched: plain ES modules + CSS under
+  `/opt/mvm/web/`. Respects `prefers-reduced-motion`.
+- Polls the API every ~2.5 s; a provider chip row shows the local and any
+  federated providers.
+
+**Security**: the panel is unauthenticated by design *because* it holds the
+token. Keep it on loopback, or publish it only behind a proxy that adds
+authentication (e.g. a tailnet-only reverse proxy). Same-origin + JSON-only
+guards stop browser CSRF, not someone who can reach the port.
+
+See `docs/panel.md` for the request flow, flags and endpoint list.
+
+## Federation: manage other mvm instances
+
+One `mvm` can talk to other `mvm` installations over HTTP and manage their
+containers from the same CLI/API:
+
+```yaml
+providers:
+  - name: local                      # implicit
+  - name: vps1
+    url: https://vps1.example.ts.net:8787
+    token_file: /etc/mvm/providers/vps1.token   # 0600, this provider's own token
+    verify_tls: true
+    timeout: 10
+```
+
+```bash
+mvm providers --probe                 # name, kind, url, reachable, version, guests
+mvm list --all                        # instances from every provider (PROVIDER column)
+mvm list --provider vps1
+mvm create work-01 --profile standard --provider vps1
+mvm exec work-01 --hostname --provider vps1 -- -- hostname
+mvm reconcile --include-remote        # remote providers are ignored unless asked
+```
+
+Design rules:
+
+- Tokens are **per provider** (`0600`), never reused, never logged or returned.
+- An unreachable provider is reported `reachable: false` with a short error and
+  is bounded by its `timeout` — it can never hang the CLI or the API.
+- The local node is never asked to act on a remote provider's behalf, and
+  aggregate mutations do not exist: `--provider` must name exactly one provider.
+- Volumes, Cua Spaces, GPU leases and profiles are **not** federated; only
+  instance lifecycle/inspection and `exec`.
+- Interactive `mvm enter --provider` is not possible (no TTY over HTTP) — use
+  `mvm exec --provider`, or ssh/`pct enter` on that host.
+
+`GET /v1/providers` exposes the same information as JSON for the web panel.
+
+See `docs/providers.md` for remote-host setup, TLS, and limitations.

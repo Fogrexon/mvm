@@ -1,0 +1,35 @@
+[Unit]
+Description=mvm web panel (mission-control UI + token-injecting API proxy)
+Documentation=file:/opt/mvm/docs/panel.md
+After=network-online.target mvm-api.service
+Wants=network-online.target mvm-api.service
+
+[Service]
+Type=simple
+User=root
+Group=root
+Environment=PYTHONPATH=/opt/mvm
+Environment=MVM_CONFIG=/etc/mvm/config.yaml
+Environment=MVM_API_URL=http://127.0.0.1:8787
+Environment=MVM_PANEL_HOST=127.0.0.1
+Environment=MVM_PANEL_PORT=8790
+ExecStart=/usr/bin/python3 -u /opt/mvm/mvm/panel.py --host 127.0.0.1 --port 8790
+Restart=on-failure
+RestartSec=2
+UMask=0077
+LimitNOFILE=65536
+StandardOutput=journal
+StandardError=journal
+
+# Hardening: the panel only needs to read /opt/mvm/web and /etc/mvm/token.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+ReadWritePaths=
+
+[Install]
+WantedBy=multi-user.target

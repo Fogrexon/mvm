@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mvm"
+version = "0.3.0"
+description = "Managed virtual environment control plane for Proxmox VE: disposable LXC instances, attachable volumes, GPU leases."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "Fogrexon" }]
+dependencies = ["PyYAML>=6"]
+
+[project.optional-dependencies]
+dev = []
+
+[project.scripts]
+mvm = "mvm.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/Fogrexon/mvm"
+
+[tool.setuptools]
+packages = ["mvm"]

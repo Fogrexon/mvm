@@ -1,0 +1,226 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <meta name="description" content="mvm mission control — disposable LXC instances, attachable volumes and GPU leases on Proxmox VE.">
+  <title>mvm · mission control</title>
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="css/base.css">
+  <link rel="stylesheet" href="css/components.css">
+  <link rel="stylesheet" href="css/views.css">
+</head>
+<body>
+  <canvas id="bg-canvas" aria-hidden="true"></canvas>
+  <div class="bg-grid" aria-hidden="true"></div>
+  <div class="bg-aurora" aria-hidden="true"></div>
+  <div class="bg-vignette" aria-hidden="true"></div>
+
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <div class="app">
+    <header class="topbar">
+      <a class="brand" href="#/overview" aria-label="mvm mission control, go to overview">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 32 32" role="presentation" focusable="false">
+            <circle class="brand-orbit" cx="16" cy="16" r="12.5"></circle>
+            <circle class="brand-core" cx="16" cy="16" r="4.2"></circle>
+            <circle class="brand-sat" cx="16" cy="3.5" r="2.1"></circle>
+          </svg>
+        </span>
+        <span class="brand-text">
+          <span class="brand-name">mvm</span>
+          <span class="brand-sub">mission control</span>
+        </span>
+      </a>
+
+      <nav class="nav" aria-label="Sections">
+        <a class="nav-link" href="#/overview" data-route="overview">Overview</a>
+        <a class="nav-link" href="#/instances" data-route="instances">Instances</a>
+        <a class="nav-link" href="#/volumes" data-route="volumes">Volumes</a>
+        <a class="nav-link nav-link-accent" href="#/create" data-route="create">
+          <svg class="icon" aria-hidden="true"><use href="#i-plus"></use></svg>
+          <span>New instance</span>
+        </a>
+      </nav>
+
+      <div class="topbar-right">
+        <div class="providers" id="providers" aria-label="Providers"></div>
+        <p class="link-state" id="link-state" data-tone="pending" role="status" aria-live="polite">
+          <span class="link-dot" aria-hidden="true"></span>
+          <span class="link-text">connecting</span>
+        </p>
+        <button class="icon-btn" id="refresh-btn" type="button" aria-label="Refresh data now" title="Refresh now">
+          <svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg>
+        </button>
+      </div>
+    </header>
+
+    <main class="main" id="main">
+      <!-- ---------------------------------------------------------- overview -->
+      <section class="view" id="view-overview" data-view="overview" aria-labelledby="h-overview" hidden>
+        <div class="view-head">
+          <div class="view-head-copy">
+            <p class="eyebrow">cluster</p>
+            <h1 id="h-overview">Mission control</h1>
+            <p class="lede">Live capacity, GPU fabric and recent activity across the mvm fleet.</p>
+          </div>
+          <div class="view-head-actions" data-slot="overview-actions"></div>
+        </div>
+
+        <div class="metrics" data-slot="metrics" aria-label="Fleet summary"></div>
+
+        <div class="overview-grid">
+          <div class="node-grid" data-slot="nodes" aria-label="Nodes"></div>
+          <aside class="overview-side">
+            <section class="panel glass" aria-labelledby="h-gpu">
+              <header class="panel-head">
+                <h2 id="h-gpu" class="panel-title">GPU fabric</h2>
+                <span class="panel-hint" data-slot="gpu-mode"></span>
+              </header>
+              <div class="gpu-list" data-slot="gpus"></div>
+            </section>
+            <section class="panel glass" aria-labelledby="h-activity">
+              <header class="panel-head">
+                <h2 id="h-activity" class="panel-title">Activity</h2>
+                <span class="panel-hint">latest operations</span>
+              </header>
+              <ol class="activity" data-slot="activity"></ol>
+            </section>
+          </aside>
+        </div>
+      </section>
+
+      <!-- --------------------------------------------------------- instances -->
+      <section class="view" id="view-instances" data-view="instances" aria-labelledby="h-instances" hidden>
+        <div class="view-head">
+          <div class="view-head-copy">
+            <p class="eyebrow">fleet</p>
+            <h1 id="h-instances">Instances</h1>
+            <p class="lede">Disposable LXC containers owned by mvm. Start, stop, restart or destroy them here.</p>
+          </div>
+          <div class="view-head-actions">
+            <a class="btn btn-primary" href="#/create">
+              <svg class="icon" aria-hidden="true"><use href="#i-plus"></use></svg>
+              New instance
+            </a>
+          </div>
+        </div>
+
+        <div class="toolbar">
+          <label class="field field-search">
+            <svg class="icon" aria-hidden="true"><use href="#i-search"></use></svg>
+            <input type="search" id="instance-search" placeholder="Filter by name, profile or node" autocomplete="off" aria-label="Filter instances">
+          </label>
+          <div class="segmented" id="instance-filter" role="group" aria-label="Filter by state">
+            <button type="button" class="seg is-active" data-state="all" aria-pressed="true">All</button>
+            <button type="button" class="seg" data-state="running" aria-pressed="false">Running</button>
+            <button type="button" class="seg" data-state="stopped" aria-pressed="false">Stopped</button>
+          </div>
+          <p class="toolbar-note" data-slot="instance-count"></p>
+        </div>
+
+        <div class="instance-grid" data-slot="instances" aria-live="polite"></div>
+      </section>
+
+      <!-- ----------------------------------------------------------- volumes -->
+      <section class="view" id="view-volumes" data-view="volumes" aria-labelledby="h-volumes" hidden>
+        <div class="view-head">
+          <div class="view-head-copy">
+            <p class="eyebrow">storage</p>
+            <h1 id="h-volumes">Volumes</h1>
+            <p class="lede">Persistent host directories that outlive containers. Attach many, share one.</p>
+          </div>
+          <div class="view-head-actions">
+            <button class="btn" type="button" data-action="adopt-volume">
+              <svg class="icon" aria-hidden="true"><use href="#i-link"></use></svg>
+              Adopt directory
+            </button>
+            <button class="btn btn-primary" type="button" data-action="new-volume">
+              <svg class="icon" aria-hidden="true"><use href="#i-plus"></use></svg>
+              New volume
+            </button>
+          </div>
+        </div>
+
+        <div class="rack glass" data-slot="rack" aria-live="polite"></div>
+      </section>
+
+      <!-- ------------------------------------------------------------ create -->
+      <section class="view" id="view-create" data-view="create" aria-labelledby="h-create" hidden>
+        <div class="view-head">
+          <div class="view-head-copy">
+            <p class="eyebrow">provision</p>
+            <h1 id="h-create">New instance</h1>
+            <p class="lede">Pick a profile, optionally lease a GPU and mount volumes. Dry-run first if you like.</p>
+          </div>
+        </div>
+
+        <div class="create-grid">
+          <form class="create-form glass" data-slot="create-form" novalidate autocomplete="off" aria-describedby="create-help"></form>
+          <aside class="create-side" aria-label="Plan preview">
+            <div class="preview glass" data-slot="create-preview"></div>
+          </aside>
+        </div>
+      </section>
+    </main>
+
+    <footer class="statusbar">
+      <span class="statusbar-item">mvm panel <b data-slot="panel-version">0.1.0</b></span>
+      <span class="statusbar-sep" aria-hidden="true"></span>
+      <span class="statusbar-item">api <b data-slot="api-version">—</b></span>
+      <span class="statusbar-sep" aria-hidden="true"></span>
+      <span class="statusbar-item" data-slot="sync">waiting for first poll</span>
+      <span class="statusbar-spacer"></span>
+      <span class="statusbar-item statusbar-secure">
+        <svg class="icon" aria-hidden="true"><use href="#i-shield"></use></svg>
+        bearer token stays server-side
+      </span>
+    </footer>
+  </div>
+
+  <div class="toasts" id="toasts" role="status" aria-live="polite" aria-atomic="false"></div>
+  <div id="modal-root"></div>
+
+  <noscript>
+    <div class="noscript">This panel needs JavaScript. The API itself is still available at <code>/api/</code>.</div>
+  </noscript>
+
+  <!-- Icon sprite: local, inline, no network fetch. -->
+  <svg class="sprite" aria-hidden="true" focusable="false" width="0" height="0">
+    <defs>
+      <symbol id="i-play" viewBox="0 0 24 24"><path d="M8.5 5.6v12.8a.7.7 0 0 0 1.07.6l10.1-6.4a.7.7 0 0 0 0-1.2L9.57 5a.7.7 0 0 0-1.07.6Z"/></symbol>
+      <symbol id="i-stop" viewBox="0 0 24 24"><rect x="6.5" y="6.5" width="11" height="11" rx="1.6"/></symbol>
+      <symbol id="i-restart" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.34-5.66"/><path d="M20 4.5V11h-6.5"/></symbol>
+      <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4.5 7h15"/><path d="M9 7V4.8c0-.44.36-.8.8-.8h4.4c.44 0 .8.36.8.8V7"/><path d="M6.5 7l.9 12.3c.03.4.36.7.76.7h7.68c.4 0 .73-.3.76-.7L17.5 7"/><path d="M10.2 11v5.6M13.8 11v5.6"/></symbol>
+      <symbol id="i-terminal" viewBox="0 0 24 24"><rect x="3.2" y="4.4" width="17.6" height="15.2" rx="2.4"/><path d="M7 9.4l3 2.6-3 2.6M12.6 15h4.2"/></symbol>
+      <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11.2" height="11.2" rx="2.2"/><path d="M15.2 6.2A2.4 2.4 0 0 0 12.8 3.8H6a2.2 2.2 0 0 0-2.2 2.2v6.8c0 1.1.75 2.02 1.78 2.26"/></symbol>
+      <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.6l4.4 4.4L19 7"/></symbol>
+      <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+      <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.34-5.66"/><path d="M20 4.5V11h-6.5"/></symbol>
+      <symbol id="i-gpu" viewBox="0 0 24 24"><rect x="3.4" y="6.6" width="14" height="10.8" rx="2"/><path d="M17.4 10.2h2.2a1 1 0 0 1 1 1v1.6a1 1 0 0 1-1 1h-2.2"/><path d="M7 6.6V4.4M11 6.6V4.4M15 6.6V4.4"/><path d="M7.6 13.4h2.6M13.2 13.4h2.6"/></symbol>
+      <symbol id="i-cpu" viewBox="0 0 24 24"><rect x="6.4" y="6.4" width="11.2" height="11.2" rx="1.8"/><rect x="10" y="10" width="4" height="4" rx=".8"/><path d="M9.4 3.4v3M14.6 3.4v3M9.4 17.6v3M14.6 17.6v3M3.4 9.4h3M3.4 14.6h3M17.6 9.4h3M17.6 14.6h3"/></symbol>
+      <symbol id="i-memory" viewBox="0 0 24 24"><path d="M3.4 8.6h17.2v7.2H3.4z"/><path d="M7 15.8v2.6M12 15.8v2.6M17 15.8v2.6"/><path d="M7 11.4h2.2M11 11.4h2.2M15 11.4h2.2"/></symbol>
+      <symbol id="i-disk" viewBox="0 0 24 24"><ellipse cx="12" cy="6.6" rx="7.4" ry="2.8"/><path d="M4.6 6.6v10.8c0 1.55 3.31 2.8 7.4 2.8s7.4-1.25 7.4-2.8V6.6"/><path d="M4.6 12c0 1.55 3.31 2.8 7.4 2.8s7.4-1.25 7.4-2.8"/></symbol>
+      <symbol id="i-node" viewBox="0 0 24 24"><rect x="3.6" y="4.2" width="16.8" height="6.2" rx="1.7"/><rect x="3.6" y="13.6" width="16.8" height="6.2" rx="1.7"/><path d="M7 7.3h.01M7 16.7h.01M10.6 7.3h3.8M10.6 16.7h3.8"/></symbol>
+      <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
+      <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 4.2l8.4 14.6H3.6L12 4.2Z"/><path d="M12 9.4v4.4M12 16.6h.01"/></symbol>
+      <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.4"/><path d="M12 11v5.2M12 7.9h.01"/></symbol>
+      <symbol id="i-link" viewBox="0 0 24 24"><path d="M10.2 13.8a3.6 3.6 0 0 0 5.1 0l2.3-2.3a3.6 3.6 0 0 0-5.1-5.1L11.2 7.7"/><path d="M13.8 10.2a3.6 3.6 0 0 0-5.1 0l-2.3 2.3a3.6 3.6 0 0 0 5.1 5.1l1.3-1.3"/></symbol>
+      <symbol id="i-unlink" viewBox="0 0 24 24"><path d="M10.2 13.8a3.6 3.6 0 0 0 5.1 0l1.1-1.1"/><path d="M13.8 10.2a3.6 3.6 0 0 0-5.1 0l-1.1 1.1"/><path d="M4.4 4.4l15.2 15.2"/></symbol>
+      <symbol id="i-chevron" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></symbol>
+      <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.8" cy="10.8" r="6.4"/><path d="M15.6 15.6L20 20"/></symbol>
+      <symbol id="i-bolt" viewBox="0 0 24 24"><path d="M13.4 3.2L5.6 13.6h5.2l-.9 7.2 8.1-10.6h-5.4l.8-7Z"/></symbol>
+      <symbol id="i-layers" viewBox="0 0 24 24"><path d="M12 3.6l8.4 4.5L12 12.6 3.6 8.1 12 3.6Z"/><path d="M3.6 12.4l8.4 4.5 8.4-4.5M3.6 16.6l8.4 4.5 8.4-4.5"/></symbol>
+      <symbol id="i-external" viewBox="0 0 24 24"><path d="M13.4 4.6H19.4V10.6"/><path d="M19.4 4.6l-8.2 8.2"/><path d="M17.6 14.2v4.2a1.6 1.6 0 0 1-1.6 1.6H5.6A1.6 1.6 0 0 1 4 18.4V8a1.6 1.6 0 0 1 1.6-1.6h4.2"/></symbol>
+      <symbol id="i-share" viewBox="0 0 24 24"><circle cx="6.4" cy="12" r="2.4"/><circle cx="17.6" cy="6.4" r="2.4"/><circle cx="17.6" cy="17.6" r="2.4"/><path d="M8.5 10.8l7-3.2M8.5 13.2l7 3.2"/></symbol>
+      <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.4"/><path d="M12 7.4V12l3.2 2"/></symbol>
+      <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3.6l7.2 2.7v5.5c0 4.3-3.1 7.5-7.2 8.6-4.1-1.1-7.2-4.3-7.2-8.6V6.3L12 3.6Z"/><path d="M9 11.8l2.2 2.2 3.8-4"/></symbol>
+      <symbol id="i-empty" viewBox="0 0 24 24"><path d="M3.8 9.6L12 5.2l8.2 4.4v8.6L12 22.6l-8.2-4.4V9.6Z"/><path d="M3.8 9.6L12 14l8.2-4.4M12 14v8.6"/></symbol>
+    </defs>
+  </svg>
+
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>

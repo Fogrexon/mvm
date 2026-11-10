@@ -1,0 +1,59 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install PyYAML
+
+      - name: Byte-compile the package
+        run: python -m compileall -q mvm
+
+      - name: Import every module
+        run: |
+          python - <<'PY'
+          import importlib, pathlib, sys
+          sys.path.insert(0, ".")
+          failed = []
+          for path in sorted(pathlib.Path("mvm").glob("*.py")):
+              mod = "mvm." + path.stem if path.stem != "__init__" else "mvm"
+              try:
+                  importlib.import_module(mod)
+              except Exception as exc:  # pragma: no cover
+                  failed.append(f"{mod}: {exc!r}")
+          if failed:
+              print("\n".join(failed))
+              raise SystemExit(1)
+          print("all modules import cleanly")
+          PY
+
+      - name: CLI entry point responds
+        run: |
+          python -m mvm --version
+          python -m mvm --help > /dev/null
+
+      - name: No secrets committed
+        run: |
+          set -eu
+          if git grep -nIE 'gho_[A-Za-z0-9]{20,}|github_pat_|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----' -- . ; then
+            echo "::error::potential secret detected in repository"
+            exit 1
+          fi
+          echo "no obvious secrets"

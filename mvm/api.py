@@ -8,6 +8,13 @@ are JSON objects with an ``error`` key and a non-200 status.
 The API is cluster-aware: ``/v1/nodes`` reports every node, instances carry the
 node they were placed on, and ``/v1/exec`` accepts any guest reference (mvm
 instance name, PVE hostname, or VMID).
+
+Federation: ``GET /v1/providers`` reports the local provider plus every
+configured remote one (with per-provider timeouts - an unreachable remote is
+reported, never raised), and ``GET /v1/instances?provider=<name>`` reads one
+provider (``all`` aggregates, with per-provider errors).  This API never proxies
+mutations to another provider: a remote provider must not be able to make the
+local node act, so mutations always run on this host only.
 """
 
 from __future__ import annotations
@@ -26,10 +33,19 @@ from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse
 
 from . import __version__, gpu as gpu_mod
-from .config import ConfigError, ensure_token_file, read_token_file
+from .config import ConfigError, LOCAL_PROVIDER_NAME, ensure_token_file, read_token_file
 from .db import Database, DbError
 from .images import ImageError, Images
 from .provision import ProvisionError, Provisioner
+from .providers import (
+    ProviderConfigError,
+    ProviderError,
+    ProviderRegistry,
+    RemoteClient,
+    local_status,
+    probe_all,
+    reconcile_remotes,
+)
 from .pve import Pve, PveError
 from .reconcile import Reconciler
 from .spaces import SpaceError, SpaceNotFound, Spaces
@@ -38,6 +54,14 @@ from .volumes import VolumeError, Volumes
 LOG = logging.getLogger("mvm.api")
 
 _REF = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}"
+
+
+def _query_provider(query: dict[str, list[str]]) -> str:
+    """``?provider=<name>`` from a parsed query string ('' when absent)."""
+    values = query.get("provider") or []
+    if not values:
+        return ""
+    return str(values[0]).strip()
 
 
 class ApiError(Exception):
@@ -78,6 +102,7 @@ class Api:
     def _register_routes(self) -> None:
         routes = self.router
         routes.add("GET", r"/v1/health", self.health)
+        routes.add("GET", r"/v1/providers", self.providers)
         routes.add("GET", r"/v1/nodes", self.nodes)
         routes.add("GET", r"/v1/gpus", self.gpus)
         routes.add("GET", r"/v1/profiles", self.profiles)
@@ -146,11 +171,12 @@ class Api:
 
     def handle(
         self, method: str, path: str, query: dict[str, list[str]], body: dict[str, Any]
-    ) -> tuple[int, dict[str, Any]]:
+    ) -> tuple[int, Any]:
         matched = self.router.match(method, path)
         if not matched:
             raise ApiError(404, f"no route for {method} {path}")
         func, params = matched
+        self._guard_provider_scope(method, path, query)
         with Database.open(str(self.cfg["db_path"])) as db:
             pve = Pve(timeout=180)
             provisioner = Provisioner(self.cfg, db, pve)
@@ -164,6 +190,29 @@ class Api:
                 query=query,
                 body=body,
             )
+
+    def _guard_provider_scope(
+        self, method: str, path: str, query: dict[str, list[str]]
+    ) -> None:
+        """Keep remote providers read-only through this API.
+
+        ``provider=`` is accepted for reads (``GET /v1/instances``) only.  A
+        mutation that names another provider is rejected instead of being
+        silently executed against the local node - a remote provider must never
+        be able to make the local node act, and this API does not proxy
+        mutations on someone else's behalf.
+        """
+        provider = _query_provider(query)
+        if not provider or provider == LOCAL_PROVIDER_NAME:
+            return
+        if method == "GET" and path == "/v1/instances":
+            return
+        raise ApiError(
+            400,
+            f"provider={provider!r} is only supported for GET /v1/instances;"
+            " mutations are never proxied through this API. Call the provider"
+            " directly (mvm --provider NAME ...) instead.",
+        )
 
     # -- helpers -------------------------------------------------------
     @staticmethod
@@ -208,6 +257,28 @@ class Api:
                 "error": pve_error,
             },
         }
+
+    # -- providers -----------------------------------------------------
+    def providers(
+        self, *, db: Database, pve: Pve, **_kwargs: Any
+    ) -> tuple[int, list[dict[str, Any]]]:
+        """Configured providers with a live probe.
+
+        The payload is a JSON array (not an object) because the web panel reads
+        it as a list::
+
+            [{"name": "local", "kind": "local", "reachable": true,
+              "version": "0.3.0", "nodes": 1, "guests": 5, "error": null}, ...]
+
+        Remote entries also carry ``url``.  Probing is bounded per provider, so
+        an unreachable remote becomes ``reachable: false`` with a short error
+        instead of blocking or raising.
+        """
+
+        def local_probe() -> dict[str, Any]:
+            return local_status(self.cfg, db=db, pve=pve)
+
+        return 200, probe_all(self.cfg, local_probe=local_probe)
 
     def nodes(self, *, provisioner: Provisioner, **_kwargs: Any) -> tuple[int, dict[str, Any]]:
         return 200, provisioner.nodes_overview()
@@ -292,9 +363,44 @@ class Api:
         return 200, result
 
     def instances_list(
-        self, *, provisioner: Provisioner, **_kwargs: Any
+        self,
+        *,
+        provisioner: Provisioner,
+        query: dict[str, list[str]],
+        **_kwargs: Any,
     ) -> tuple[int, dict[str, Any]]:
-        return 200, {"instances": provisioner.list_instances()}
+        provider_name = _query_provider(query)
+        if not provider_name:
+            # Unchanged local-only behaviour.
+            return 200, {"instances": provisioner.list_instances()}
+        registry = ProviderRegistry.from_config(self.cfg)
+        if provider_name == "all":
+            instances: list[dict[str, Any]] = []
+            errors: list[dict[str, str]] = []
+            for provider in registry.all():
+                try:
+                    rows = (
+                        provisioner.list_instances()
+                        if provider.is_local
+                        else RemoteClient(provider).list_instances()
+                    )
+                except (ProviderError, PveError) as exc:
+                    errors.append({"provider": provider.name, "error": str(exc)})
+                    continue
+                for row in rows:
+                    entry = dict(row)
+                    entry["provider"] = provider.name
+                    instances.append(entry)
+            return 200, {"instances": instances, "errors": errors}
+        provider = registry.get(provider_name)
+        rows = (
+            provisioner.list_instances()
+            if provider.is_local
+            else RemoteClient(provider).list_instances()
+        )
+        return 200, {
+            "instances": [dict(row, provider=provider.name) for row in rows]
+        }
 
     def instance_get(
         self, *, provisioner: Provisioner, params: dict[str, str], **_kwargs: Any
@@ -585,7 +691,14 @@ class Api:
         self, *, db: Database, pve: Pve, body: dict[str, Any], **_kwargs: Any
     ) -> tuple[int, dict[str, Any]]:
         reconciler = Reconciler(self.cfg, db, pve)
-        return 200, reconciler.run(fix=self._bool(body.get("fix"), False))
+        report = reconciler.run(fix=self._bool(body.get("fix"), False))
+        # Remote providers are ignored unless explicitly opted in, so the local
+        # reconcile keeps reporting exactly its own node by default.
+        if self._bool(body.get("include_remote"), False):
+            report["remote"] = reconcile_remotes(
+                self.cfg, fix=self._bool(body.get("fix"), False)
+            )
+        return 200, report
 
     def operations(
         self, *, db: Database, query: dict[str, list[str]], **_kwargs: Any
@@ -601,6 +714,8 @@ class Api:
 ERROR_STATUS = {
     ValueError: 400,
     TypeError: 400,
+    # Specific first: ProviderConfigError is a ProviderError subclass.
+    ProviderConfigError: 400,
     SpaceNotFound: 404,
     SpaceError: 400,
     ImageError: 400,
@@ -610,6 +725,7 @@ ERROR_STATUS = {
     ConfigError: 400,
     DbError: 500,
     PveError: 502,
+    ProviderError: 502,
 }
 
 
