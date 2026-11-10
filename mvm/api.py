@@ -128,6 +128,11 @@ class Api:
         )
         routes.add("POST", rf"/v1/spaces/(?P<name>{_REF})/exec", self.space_exec)
         routes.add(
+            "POST",
+            rf"/v1/spaces/(?P<name>{_REF})/(?P<action>publish|unpublish)",
+            self.space_publish,
+        )
+        routes.add(
             "GET", rf"/v1/spaces/(?P<name>{_REF})/endpoints", self.space_endpoints
         )
         routes.add("POST", r"/v1/reconcile", self.reconcile)
@@ -511,6 +516,19 @@ class Api:
                 (result.get("stderr") or "").encode("utf-8")
             ).decode("ascii"),
         }
+
+    def space_publish(
+        self,
+        *,
+        db: Database,
+        pve: Pve,
+        params: dict[str, str],
+        **_kwargs: Any,
+    ) -> tuple[int, dict[str, Any]]:
+        spaces = Spaces(self.cfg, db, pve, log=LOG.warning)
+        if params["action"] == "publish":
+            return 200, spaces.publish(params["name"])
+        return 200, spaces.unpublish(params["name"])
 
     def spaces_images(
         self, *, db: Database, pve: Pve, **_kwargs: Any

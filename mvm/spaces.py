@@ -20,6 +20,7 @@ import os
 import re
 import secrets
 import socket
+import subprocess
 import time
 from typing import Any, Sequence
 
@@ -201,6 +202,15 @@ class Spaces:
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
             "error": row.get("error") or "",
+            "published": bool(row.get("published")),
+            "relay": (
+                {
+                    "space": row.get("relay_ref") or "",
+                    "url": row.get("relay_url") or "",
+                }
+                if row.get("relay_ref")
+                else None
+            ),
         }
 
     def _live_status(self, row: dict[str, Any]) -> str | None:
@@ -439,6 +449,12 @@ class Spaces:
         endpoints = self._endpoints(ip)
         self.db.update_space(name, status="running",
                              endpoints=json.dumps(endpoints) if endpoints else "")
+        if row.get("published"):
+            # The relay drops a Space's tunnel when it stops; publish it again.
+            try:
+                self._publish(name, row, republish=True)
+            except (SpaceError, OSError, ValueError, subprocess.SubprocessError) as exc:
+                self.log(f"space {name}: relay republish failed: {exc}")
         return self.get(name)
 
     def stop(self, name: str) -> dict[str, Any]:
@@ -466,6 +482,120 @@ class Spaces:
         self.db.release_vmid(vmid)
         self.db.record_op("space-delete", name, "ok", f"vmid={vmid} node={node}")
         return {"name": name, "vmid": vmid, "deleted": True}
+
+    # -- Cua relay publication -----------------------------------------
+    def _cua(self, argv: Sequence[str], *, env: dict[str, str] | None = None,
+             timeout: int = 180) -> subprocess.CompletedProcess[str]:
+        """Run the `cua` CLI as the user who owns the Cua session (~/.cua)."""
+        user = str(self.settings.get("cua_user") or "")
+        if not user:
+            raise SpaceError(
+                "publishing a Space needs `spaces.cua_user` in the mvm config"
+                " (the user whose ~/.cua is signed in to Cua)"
+            )
+        if os.geteuid() != 0:
+            raise SpaceError("publishing a Space needs root (mvm runs as root here)")
+        binary = str(self.settings.get("cua_bin") or "cua")
+        command = [
+            "runuser", "-u", user, "--", "env",
+            f"HOME=/home/{user}",
+            f"PATH=/home/{user}/.local/bin:/usr/local/bin:/usr/bin:/bin",
+        ]
+        for key, value in (env or {}).items():
+            command.append(f"{key}={value}")
+        command.extend([binary, *[str(part) for part in argv]])
+        try:
+            proc = subprocess.run(command, capture_output=True, text=True,
+                                  timeout=timeout)
+        except FileNotFoundError as exc:
+            raise SpaceError(f"cannot run {binary!r}: {exc}") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise SpaceError(f"cua {argv[0]} timed out after {timeout}s") from exc
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "").strip()[-1500:]
+            raise SpaceError(f"cua {' '.join(str(a) for a in argv)} failed: {detail}")
+        return proc
+
+    def _read_guest_token(self, vmid: int) -> str:
+        result = self.pve.exec(self.pve.local_node, int(vmid),
+                               ["cat", "/etc/cua/env-token"], timeout=30)
+        token = (result.get("stdout") or "").strip()
+        if result.get("returncode") != 0 or not token:
+            raise SpaceError(
+                f"cannot read the spacesd token from space guest {vmid}:"
+                f" {(result.get('stderr') or '').strip()[:300]}"
+            )
+        return token
+
+    def _publish(self, name: str, row: dict[str, Any], *,
+                 republish: bool = False) -> dict[str, Any]:
+        vmid = int(row["vmid"])
+        ip = self._guest_ip(vmid)
+        if not ip:
+            raise SpaceError(f"space {name} has no guest IP yet")
+        token = self._read_guest_token(vmid)
+        port = self._port()
+        address = f"{ip}:{port}"
+        # A restarted Space came back with a new relay tunnel: drop the old
+        # record first so the relay does not keep an offline entry.
+        old_ref = str(row.get("relay_ref") or "")
+        if republish and old_ref:
+            try:
+                self._cua(["spaces", "relay-unregister", old_ref], timeout=60)
+            except SpaceError:
+                pass
+        self._cua(["spaces", "add", address, "--name", name, "--json"],
+                  env={"CUA_ENV_TOKEN": token})
+        proc = self._cua(["spaces", "relay-register", "--json",
+                          f"direct:{address}"], timeout=180)
+        try:
+            payload = json.loads(proc.stdout or "{}")
+        except json.JSONDecodeError as exc:
+            raise SpaceError(f"cannot parse relay-register output: {exc}") from exc
+        relay_ref = str(payload.get("relay_space") or "")
+        relay_url = str(payload.get("url") or "")
+        if not relay_ref:
+            raise SpaceError("relay-register did not return a relay Space id")
+        self.db.set_space_publish(name, published=True, relay_ref=relay_ref,
+                                  relay_url=relay_url)
+        self.db.record_op("space-publish", name, "ok",
+                          f"{relay_ref} {relay_url} address={address}")
+        return {
+            "name": name,
+            "address": address,
+            "relay_space": relay_ref,
+            "url": relay_url,
+            "online": bool(payload.get("online", True)),
+        }
+
+    def publish(self, name: str) -> dict[str, Any]:
+        """Publish a Space to the Cua relay so other signed-in devices can open it."""
+        row = self.db.get_space(name)
+        if not row:
+            raise SpaceNotFound(f"no such space: {name}")
+        status = self.pve.status(str(row["node"]), int(row["vmid"]))
+        if status != "running":
+            raise SpaceError(
+                f"space {name} is {status}; start it before publishing"
+                " (the token and the desktop are read from the running guest)"
+            )
+        return self._publish(name, row)
+
+    def unpublish(self, name: str) -> dict[str, Any]:
+        """Take a Space off the Cua relay (it keeps running locally)."""
+        row = self.db.get_space(name)
+        if not row:
+            raise SpaceNotFound(f"no such space: {name}")
+        relay_ref = str(row.get("relay_ref") or "")
+        if relay_ref:
+            try:
+                self._cua(["spaces", "relay-unregister", relay_ref], timeout=60)
+            except SpaceError as exc:
+                self.log(f"space {name}: relay-unregister failed: {exc}")
+        self.db.set_space_publish(name, published=False, relay_ref="",
+                                  relay_url="")
+        self.db.record_op("space-unpublish", name, "ok", relay_ref)
+        return {"name": name, "relay_space": relay_ref, "unpublished": True}
 
     # -- guest commands ------------------------------------------------
     def exec(self, name: str, argv: Sequence[str], *,

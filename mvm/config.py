@@ -199,6 +199,11 @@ DEFAULTS: dict[str, Any] = {
         # here (empty = inherit the host, i.e. broken DNS on such a host).
         "nameserver": "",
         "searchdomain": "",
+        # Publishing a Space to the Cua relay (so other signed-in devices can
+        # open it) is done by the `cua` CLI of the user who owns ~/.cua: mvm
+        # calls it as that user. Empty = publishing is unavailable.
+        "cua_user": "",
+        "cua_bin": "cua",
     },
 }
 
@@ -432,4 +437,6 @@ def spaces_settings(cfg: dict[str, Any]) -> dict[str, Any]:
         "nameserver": str(block.get("nameserver")
                           or (cfg.get("network") or {}).get("nameserver") or ""),
         "searchdomain": str(block.get("searchdomain") or ""),
+        "cua_user": str(block.get("cua_user") or ""),
+        "cua_bin": str(block.get("cua_bin") or "cua"),
     }

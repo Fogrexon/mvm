@@ -114,6 +114,10 @@ MIGRATIONS = (
     ("instances", "node", "TEXT NOT NULL DEFAULT ''"),
     ("volumes", "node", "TEXT NOT NULL DEFAULT ''"),
     ("volume_attachments", "shared", "INTEGER NOT NULL DEFAULT 0"),
+    # Cua relay publication (see mvm/spaces.py publish()).
+    ("spaces", "published", "INTEGER NOT NULL DEFAULT 0"),
+    ("spaces", "relay_ref", "TEXT NOT NULL DEFAULT ''"),
+    ("spaces", "relay_url", "TEXT NOT NULL DEFAULT ''"),
 )
 
 
@@ -601,6 +605,15 @@ class Database:
         values.append(str(name))
         with self.transaction() as conn:
             conn.execute(f"UPDATE spaces SET {', '.join(fields)} WHERE name = ?", values)
+
+    def set_space_publish(self, name: str, *, published: bool,
+                          relay_ref: str = "", relay_url: str = "") -> None:
+        with self.transaction() as conn:
+            conn.execute(
+                "UPDATE spaces SET published = ?, relay_ref = ?, relay_url = ?,"
+                " updated_at = ? WHERE name = ?",
+                (1 if published else 0, relay_ref, relay_url, utcnow(), str(name)),
+            )
 
     def delete_space(self, name: str) -> None:
         with self.transaction() as conn:

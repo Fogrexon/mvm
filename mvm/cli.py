@@ -313,6 +313,9 @@ class ApiBackend:
         return self._request("POST", "/v1/spaces/images",
                              {"reference": reference}, timeout=3600)
 
+    def space_publish(self, name: str, action: str) -> dict[str, Any]:
+        return self._request("POST", f"/v1/spaces/{name}/{action}", timeout=300)
+
 
 
 class DirectBackend:
@@ -440,6 +443,10 @@ class DirectBackend:
 
     def space_image_build(self, reference: str) -> dict[str, Any]:
         return self._images().build(reference)
+
+    def space_publish(self, name: str, action: str) -> dict[str, Any]:
+        spaces = self._spaces()
+        return spaces.publish(name) if action == "publish" else spaces.unpublish(name)
 
 
 
@@ -1100,6 +1107,7 @@ def _space_rows(spaces: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "cpus": item.get("cpus", ""),
                 "memory_mb": item.get("memory_mb", ""),
                 "endpoint": endpoints.get("host", "-"),
+                "relay": ((item.get("relay") or {}).get("url") or "-"),
                 "image": (item.get("image") or {}).get("reference", ""),
                 "created_at": item.get("created_at", ""),
             }
@@ -1138,6 +1146,7 @@ def cmd_space(cfg: dict[str, Any], args: argparse.Namespace) -> int:
                     ("cpus", "CPUS"),
                     ("memory_mb", "MEM-MB"),
                     ("endpoint", "ENDPOINT"),
+                    ("relay", "RELAY URL"),
                     ("image", "IMAGE"),
                 ],
             )
@@ -1192,6 +1201,8 @@ def cmd_space(cfg: dict[str, Any], args: argparse.Namespace) -> int:
                     ("cpus", result.get("cpus")),
                     ("memory_mb", result.get("memory_mb")),
                     ("endpoint", endpoints.get("host", "-")),
+                    ("published", "yes" if result.get("published") else "no"),
+                    ("relay", ((result.get("relay") or {}).get("url") or "-")),
                     ("created_at", result.get("created_at")),
                     ("error", result.get("error") or "-"),
                 ]
@@ -1227,6 +1238,19 @@ def cmd_space(cfg: dict[str, Any], args: argparse.Namespace) -> int:
         if result.get("stderr"):
             sys.stderr.write(result["stderr"])
         return int(result.get("returncode") or 0)
+
+    if action in {"publish", "unpublish"}:
+        result = backend.space_publish(args.name, action)
+        if args.output == "json":
+            _emit_json(result)
+        elif action == "publish":
+            print(f"published space {result['name']} -> {result.get('relay_space')}")
+            print(f"  URL: {result.get('url')}   (open it from another device signed"
+                  " in to the same Cua account)")
+            print(f"  direct address: {result.get('address')}")
+        else:
+            print(f"unpublished space {result['name']} (it keeps running locally)")
+        return 0
 
     if action == "images":
         payload = backend.spaces_images()
@@ -1504,6 +1528,13 @@ def build_parser() -> argparse.ArgumentParser:
     space_exec.add_argument("--timeout", type=int, default=120)
     space_exec.add_argument("command", nargs=argparse.REMAINDER)
     space_exec.set_defaults(func=cmd_space)
+    for action, help_text in (
+        ("publish", "publish a space to the Cua relay (open it from other devices)"),
+        ("unpublish", "take a space off the Cua relay (it keeps running)"),
+    ):
+        node = space_sub.add_parser(action, parents=[common], help=help_text)
+        node.add_argument("name")
+        node.set_defaults(func=cmd_space)
     space_images = space_sub.add_parser("images", parents=[common],
                                         help="image cache (template containers)")
     space_images.set_defaults(func=cmd_space)

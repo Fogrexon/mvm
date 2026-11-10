@@ -312,6 +312,8 @@ mvm space inspect dev-a
 mvm space exec dev-a -- hostname
 mvm space stop dev-a && mvm space start dev-a
 mvm space rm dev-a
+mvm space publish relay-test                  # publish to the Cua relay (URL for other devices)
+mvm space unpublish relay-test
 mvm space images                              # OCI digest -> template container
 mvm space image-build ghcr.io/trycua/linux:24.04
 
@@ -392,6 +394,35 @@ row in `spaces` with its endpoint.
 (stdout/stderr are base64 in the REST API). v1 is local-node only: cloning,
 `pct mount` and `pct exec` have no remote API equivalent.
 
+### Publishing a Space to the Cua relay (open it from other devices)
+
+A Space lives on this network. To open it from another computer, phone or the
+Cua Spaces app, publish it to the Cua relay:
+
+```bash
+sudo mvm space publish relay-test
+# published space relay-test -> relay:space-<id>
+#   URL: https://space-<id>.m.cua.sh   (open it from another device signed in
+#         to the same Cua account)
+#   direct address: 203.0.113.57:3211
+sudo mvm space unpublish relay-test    # takes it off the relay, keeps it running
+```
+
+Requirements: the `cua` CLI of the user who owns `~/.cua` is signed in
+(`cua auth login --remote` on a headless host, device code approved in a
+browser), that user has `cua host setup --share spaces` so the computer is on
+the relay, and `spaces.cua_user` / `spaces.cua_bin` are set in the mvm config.
+mvm calls `cua spaces add <guest-ip>:3211 --token …` and
+`cua spaces relay-register` as that user (`runuser`), then records the relay id
+and URL in the `spaces` row.
+
+`mvm space start` publishes a previously published Space again automatically
+(the relay drops the tunnel when a Space stops, so a restarted Space gets a new
+relay id and therefore a **new URL**; `mvm space ls` and `mvm space inspect`
+always show the current one). The relay URL is gated by the Cua account: a
+browser without a session gets `401 sign in: this computer accepts cua.ai
+account tokens`.
+
 ### Configuration
 
 | Key | Default | Meaning |
@@ -411,6 +442,8 @@ row in `spaces` with its endpoint.
 | `spaces.cache_dir` | `/var/lib/mvm/images` | conversion workspace |
 | `spaces.crane` | `/usr/local/bin/crane` | static OCI client |
 | `spaces.hostname_prefix` | `cua-` | guest hostname prefix |
+| `spaces.cua_user` | (empty) | user whose `~/.cua` is signed in (enables publish) |
+| `spaces.cua_bin` | `cua` | `cua` CLI used for publishing |
 
 Spaces share the instance `vmid_pool` (350-399) through the same atomic
 reservation table, and the `spaces` table records ownership exactly like
