@@ -1,0 +1,537 @@
+"""REST API for mvm.
+
+Standard library only: ``http.server.ThreadingHTTPServer``.  Every endpoint
+requires ``Authorization: Bearer <token>`` where the token is read from
+``token_file`` (default /etc/mvm/token, mode 0600).  Responses are JSON; errors
+are JSON objects with an ``error`` key and a non-200 status.
+
+The API is cluster-aware: ``/v1/nodes`` reports every node, instances carry the
+node they were placed on, and ``/v1/exec`` accepts any guest reference (mvm
+instance name, PVE hostname, or VMID).
+"""
+
+from __future__ import annotations
+
+import hmac
+import json
+import logging
+import re
+import shlex
+import sys
+import time
+import traceback
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, Callable
+from urllib.parse import parse_qs, urlparse
+
+from . import __version__, gpu as gpu_mod
+from .config import ConfigError, ensure_token_file, read_token_file
+from .db import Database, DbError
+from .provision import ProvisionError, Provisioner
+from .pve import Pve, PveError
+from .reconcile import Reconciler
+from .volumes import VolumeError, Volumes
+
+LOG = logging.getLogger("mvm.api")
+
+_REF = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}"
+
+
+class ApiError(Exception):
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
+class Router:
+    def __init__(self) -> None:
+        self.routes: list[tuple[str, re.Pattern[str], Callable[..., Any]]] = []
+
+    def add(self, method: str, pattern: str, func: Callable[..., Any]) -> None:
+        self.routes.append((method, re.compile(f"^{pattern}$"), func))
+
+    def match(self, method: str, path: str) -> tuple[Callable[..., Any], dict[str, str]] | None:
+        for route_method, pattern, func in self.routes:
+            if route_method != method:
+                continue
+            match = pattern.match(path)
+            if match:
+                return func, match.groupdict()
+        return None
+
+
+class Api:
+    """Request handlers.  One instance is shared; DB connections are per request."""
+
+    def __init__(self, cfg: dict[str, Any]):
+        self.cfg = cfg
+        self.token_path = str(cfg["token_file"])
+        self.token = ensure_token_file(self.token_path)
+        self.router = Router()
+        self._register_routes()
+
+    # -- routing -------------------------------------------------------
+    def _register_routes(self) -> None:
+        routes = self.router
+        routes.add("GET", r"/v1/health", self.health)
+        routes.add("GET", r"/v1/nodes", self.nodes)
+        routes.add("GET", r"/v1/gpus", self.gpus)
+        routes.add("GET", r"/v1/profiles", self.profiles)
+        routes.add("GET", r"/v1/guests", self.guests)
+        routes.add("POST", r"/v1/exec", self.exec_guest)
+        routes.add("POST", r"/v1/instances", self.instance_create)
+        routes.add("GET", r"/v1/instances", self.instances_list)
+        routes.add("GET", rf"/v1/instances/(?P<name>{_REF})", self.instance_get)
+        routes.add("DELETE", rf"/v1/instances/(?P<name>{_REF})", self.instance_delete)
+        routes.add(
+            "POST",
+            rf"/v1/instances/(?P<name>{_REF})/(?P<action>start|stop|restart)",
+            self.instance_power,
+        )
+        routes.add(
+            "POST",
+            rf"/v1/instances/(?P<name>{_REF})/exec",
+            self.instance_exec,
+        )
+        routes.add("POST", r"/v1/volumes", self.volume_create)
+        routes.add("POST", r"/v1/volumes/adopt", self.volume_adopt)
+        routes.add("GET", r"/v1/volumes", self.volumes_list)
+        routes.add("GET", rf"/v1/volumes/(?P<name>{_REF})", self.volume_get)
+        routes.add("DELETE", rf"/v1/volumes/(?P<name>{_REF})", self.volume_delete)
+        routes.add(
+            "POST",
+            rf"/v1/volumes/(?P<name>{_REF})/attach",
+            self.volume_attach,
+        )
+        routes.add(
+            "POST",
+            rf"/v1/volumes/(?P<name>{_REF})/detach",
+            self.volume_detach,
+        )
+        routes.add("POST", r"/v1/reconcile", self.reconcile)
+        routes.add("GET", r"/v1/operations", self.operations)
+
+    def handle(
+        self, method: str, path: str, query: dict[str, list[str]], body: dict[str, Any]
+    ) -> tuple[int, dict[str, Any]]:
+        matched = self.router.match(method, path)
+        if not matched:
+            raise ApiError(404, f"no route for {method} {path}")
+        func, params = matched
+        with Database.open(str(self.cfg["db_path"])) as db:
+            pve = Pve(timeout=180)
+            provisioner = Provisioner(self.cfg, db, pve)
+            volumes = Volumes(self.cfg, db, pve)
+            return func(
+                db=db,
+                pve=pve,
+                provisioner=provisioner,
+                volumes=volumes,
+                params=params,
+                query=query,
+                body=body,
+            )
+
+    # -- helpers -------------------------------------------------------
+    @staticmethod
+    def _require(body: dict[str, Any], key: str) -> Any:
+        if key not in body or body[key] in (None, ""):
+            raise ApiError(400, f"missing required field: {key}")
+        return body[key]
+
+    @staticmethod
+    def _bool(value: Any, default: bool = False) -> bool:
+        if value is None:
+            return default
+        if isinstance(value, bool):
+            return value
+        return str(value).lower() in {"1", "true", "yes", "on"}
+
+    # -- endpoints -----------------------------------------------------
+    def health(self, *, db: Database, pve: Pve, **_kwargs: Any) -> tuple[int, dict[str, Any]]:
+        nodes = []
+        pve_error = None
+        pve_ok = True
+        try:
+            nodes = pve.nodes()
+        except PveError as exc:
+            pve_ok = False
+            pve_error = str(exc)
+        return 200, {
+            "status": "ok" if pve_ok else "degraded",
+            "service": "mvm-api",
+            "version": __version__,
+            "local_node": pve.local_node,
+            "nodes": [
+                {"node": row["node"], "status": row["status"]} for row in nodes
+            ],
+            "mode": str(self.cfg.get("nodes", "auto")),
+            "time": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            "db": {"path": str(self.cfg["db_path"]), "counts": db.counts()},
+            "pve": {
+                "ok": pve_ok,
+                "version": pve.pve_version(),
+                "nodes": len(nodes),
+                "error": pve_error,
+            },
+        }
+
+    def nodes(self, *, provisioner: Provisioner, **_kwargs: Any) -> tuple[int, dict[str, Any]]:
+        return 200, provisioner.nodes_overview()
+
+    def gpus(self, *, provisioner: Provisioner, **_kwargs: Any) -> tuple[int, dict[str, Any]]:
+        return 200, provisioner.gpus()
+
+    def profiles(self, *, provisioner: Provisioner, **_kwargs: Any) -> tuple[int, dict[str, Any]]:
+        return 200, {"profiles": provisioner.profiles()}
+
+    def guests(self, *, provisioner: Provisioner, **_kwargs: Any) -> tuple[int, dict[str, Any]]:
+        return 200, provisioner.infra_guests()
+
+    def exec_guest(
+        self, *, provisioner: Provisioner, body: dict[str, Any], **_kwargs: Any
+    ) -> tuple[int, dict[str, Any]]:
+        reference = str(self._require(body, "guest"))
+        command = body.get("command") or body.get("cmd")
+        if isinstance(command, str):
+            argv = shlex.split(command)
+        elif isinstance(command, list) and command:
+            argv = [str(part) for part in command]
+        else:
+            raise ApiError(400, "body must contain 'command' as a list or string")
+        return 200, provisioner.exec(
+            reference, argv, timeout=int(body.get("timeout", 120))
+        )
+
+    def instance_create(
+        self, *, provisioner: Provisioner, body: dict[str, Any], **_kwargs: Any
+    ) -> tuple[int, dict[str, Any]]:
+        name = str(self._require(body, "name"))
+        profile = str(self._require(body, "profile"))
+        volumes: list[tuple[str, str]] = []
+        raw_volumes = body.get("volumes") or []
+        if not isinstance(raw_volumes, list):
+            raise ApiError(400, "volumes must be a list")
+        for item in raw_volumes:
+            if isinstance(item, str):
+                if ":" not in item:
+                    raise ApiError(400, f"volume spec {item!r} must be name:/mount/path")
+                volume_name, mount_path = item.split(":", 1)
+                volumes.append((volume_name, mount_path))
+            elif isinstance(item, dict):
+                volumes.append(
+                    (
+                        str(self._require(item, "name")),
+                        str(self._require(item, "mount_path")),
+                    )
+                )
+            else:
+                raise ApiError(400, "volume entries must be strings or objects")
+        gpu_arg: str | None = None
+        raw_gpu = body.get("gpu")
+        want_gpu = False
+        if isinstance(raw_gpu, bool):
+            want_gpu = raw_gpu
+        elif isinstance(raw_gpu, str):
+            value = raw_gpu.strip()
+            lowered = value.lower()
+            if value and lowered not in {"none", "false", "0", "auto"}:
+                gpu_arg = value
+                want_gpu = True
+            elif lowered == "auto":
+                want_gpu = True
+        if want_gpu and not gpu_arg:
+            gpu_arg = "auto"
+        result = provisioner.create(
+            name,
+            profile,
+            template=body.get("template") or None,
+            volumes=volumes,
+            gpu_id=gpu_arg if want_gpu else None,
+            cores=body.get("cores"),
+            memory=body.get("memory"),
+            ip=body.get("ip"),
+            onboot=body.get("onboot"),
+            tags=body.get("tags"),
+            start=self._bool(body.get("start"), True),
+            dry_run=self._bool(body.get("dry_run"), False),
+        )
+        return 200, result
+
+    def instances_list(
+        self, *, provisioner: Provisioner, **_kwargs: Any
+    ) -> tuple[int, dict[str, Any]]:
+        return 200, {"instances": provisioner.list_instances()}
+
+    def instance_get(
+        self, *, provisioner: Provisioner, params: dict[str, str], **_kwargs: Any
+    ) -> tuple[int, dict[str, Any]]:
+        return 200, provisioner.inspect(params["name"])
+
+    def instance_delete(
+        self,
+        *,
+        provisioner: Provisioner,
+        params: dict[str, str],
+        query: dict[str, list[str]],
+        **_kwargs: Any,
+    ) -> tuple[int, dict[str, Any]]:
+        dry_run = self._bool((query.get("dry_run") or ["false"])[0], False)
+        force = self._bool((query.get("force") or ["false"])[0], False)
+        return 200, provisioner.destroy(params["name"], dry_run=dry_run, force=force)
+
+    def instance_power(
+        self,
+        *,
+        provisioner: Provisioner,
+        params: dict[str, str],
+        **_kwargs: Any,
+    ) -> tuple[int, dict[str, Any]]:
+        action = params["action"]
+        if action == "start":
+            return 200, provisioner.start(params["name"])
+        if action == "stop":
+            return 200, provisioner.stop(params["name"])
+        return 200, provisioner.restart(params["name"])
+
+    def instance_exec(
+        self,
+        *,
+        provisioner: Provisioner,
+        params: dict[str, str],
+        body: dict[str, Any],
+        **_kwargs: Any,
+    ) -> tuple[int, dict[str, Any]]:
+        command = body.get("command") or body.get("cmd")
+        if isinstance(command, str):
+            argv = shlex.split(command)
+        elif isinstance(command, list) and command:
+            argv = [str(part) for part in command]
+        else:
+            raise ApiError(400, "body must contain 'command' as a list or string")
+        return 200, provisioner.exec(
+            params["name"], argv, timeout=int(body.get("timeout", 120))
+        )
+
+    def volume_create(
+        self, *, volumes: Volumes, body: dict[str, Any], **_kwargs: Any
+    ) -> tuple[int, dict[str, Any]]:
+        name = str(self._require(body, "name"))
+        return 200, volumes.create(name, str(body.get("size_hint") or ""))
+
+    def volume_adopt(
+        self, *, volumes: Volumes, body: dict[str, Any], **_kwargs: Any
+    ) -> tuple[int, dict[str, Any]]:
+        source = str(self._require(body, "source"))
+        return 200, volumes.adopt(
+            source,
+            name=str(body.get("name") or ""),
+            size_hint=str(body.get("size_hint") or ""),
+        )
+
+    def volumes_list(self, *, volumes: Volumes, **_kwargs: Any) -> tuple[int, dict[str, Any]]:
+        return 200, {"volumes": volumes.list()}
+
+    def volume_get(
+        self, *, volumes: Volumes, params: dict[str, str], **_kwargs: Any
+    ) -> tuple[int, dict[str, Any]]:
+        return 200, volumes.inspect(params["name"])
+
+    def volume_delete(
+        self,
+        *,
+        volumes: Volumes,
+        params: dict[str, str],
+        query: dict[str, list[str]],
+        **_kwargs: Any,
+    ) -> tuple[int, dict[str, Any]]:
+        force = self._bool((query.get("force") or ["false"])[0], False)
+        keep = self._bool((query.get("keep_directory") or ["false"])[0], False)
+        return 200, volumes.remove(params["name"], force=force, keep_directory=keep)
+
+    def volume_attach(
+        self,
+        *,
+        volumes: Volumes,
+        params: dict[str, str],
+        body: dict[str, Any],
+        **_kwargs: Any,
+    ) -> tuple[int, dict[str, Any]]:
+        return 200, volumes.attach(
+            params["name"],
+            str(self._require(body, "instance")),
+            body.get("mount_path") or None,
+            no_restart=self._bool(body.get("no_restart"), False),
+            shared=self._bool(body.get("shared"), False),
+        )
+
+    def volume_detach(
+        self,
+        *,
+        volumes: Volumes,
+        params: dict[str, str],
+        body: dict[str, Any],
+        **_kwargs: Any,
+    ) -> tuple[int, dict[str, Any]]:
+        instance = body.get("instance")
+        return 200, volumes.detach(
+            params["name"],
+            str(instance) if instance else None,
+            no_restart=self._bool(body.get("no_restart"), False),
+        )
+
+    def reconcile(
+        self, *, db: Database, pve: Pve, body: dict[str, Any], **_kwargs: Any
+    ) -> tuple[int, dict[str, Any]]:
+        reconciler = Reconciler(self.cfg, db, pve)
+        return 200, reconciler.run(fix=self._bool(body.get("fix"), False))
+
+    def operations(
+        self, *, db: Database, query: dict[str, list[str]], **_kwargs: Any
+    ) -> tuple[int, dict[str, Any]]:
+        try:
+            limit = int((query.get("limit") or ["100"])[0])
+        except ValueError as exc:
+            raise ApiError(400, "limit must be an integer") from exc
+        limit = max(1, min(limit, 1000))
+        return 200, {"operations": db.list_operations(limit)}
+
+
+ERROR_STATUS = {
+    ValueError: 400,
+    TypeError: 400,
+    ProvisionError: 400,
+    VolumeError: 400,
+    gpu_mod.GpuError: 400,
+    ConfigError: 400,
+    DbError: 500,
+    PveError: 502,
+}
+
+
+def make_handler(api: Api) -> type[BaseHTTPRequestHandler]:
+    class Handler(BaseHTTPRequestHandler):
+        server_version = f"mvm-api/{__version__}"
+        protocol_version = "HTTP/1.1"
+        max_body = int((api.cfg.get("api") or {}).get("max_body_bytes", 1048576))
+
+        # -- plumbing --------------------------------------------------
+        def log_message(self, fmt: str, *args: Any) -> None:  # noqa: A003
+            LOG.info("%s - %s", self.address_string(), fmt % args)
+
+        def _send(self, status: int, payload: dict[str, Any]) -> None:
+            data = json.dumps(payload, default=str).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            try:
+                self.wfile.write(data)
+            except BrokenPipeError:
+                pass
+
+        def _authorized(self) -> bool:
+            header = self.headers.get("Authorization", "")
+            prefix = "Bearer "
+            if not header.startswith(prefix):
+                return False
+            supplied = header[len(prefix):].strip()
+            token = read_token_file(api.token_path) or api.token
+            return hmac.compare_digest(supplied, token)
+
+        def _read_body(self) -> dict[str, Any]:
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError as exc:
+                raise ApiError(400, "invalid Content-Length") from exc
+            if length > self.max_body:
+                raise ApiError(413, f"request body too large (limit {self.max_body})")
+            raw = self.rfile.read(length) if length else b""
+            if not raw:
+                return {}
+            try:
+                body = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise ApiError(400, f"invalid JSON body: {exc}") from exc
+            if body is None:
+                return {}
+            if not isinstance(body, dict):
+                raise ApiError(400, "JSON body must be an object")
+            return body
+
+        def _dispatch(self, method: str) -> None:
+            started = time.time()
+            try:
+                parsed = urlparse(self.path)
+                path = parsed.path.rstrip("/") or "/"
+                query = parse_qs(parsed.query)
+                if not self._authorized():
+                    raise ApiError(401, "missing or invalid bearer token")
+                body = self._read_body() if method in {"POST", "PUT", "PATCH"} else {}
+                status, payload = api.handle(method, path, query, body)
+                self._send(status, payload)
+            except ApiError as exc:
+                self._send(exc.status, {"error": exc.message})
+            except Exception as exc:  # noqa: BLE001 - API must never 500 silently
+                mapped = None
+                for exc_type, status in ERROR_STATUS.items():
+                    if isinstance(exc, exc_type):
+                        mapped = status
+                        break
+                if mapped:
+                    self._send(mapped, {"error": str(exc)})
+                else:
+                    LOG.error("unhandled error on %s %s: %s", method, self.path,
+                              traceback.format_exc().strip().splitlines()[-1])
+                    LOG.debug("%s", traceback.format_exc())
+                    self._send(500, {"error": f"internal error: {exc}"})
+            finally:
+                LOG.info(
+                    "%s %s -> %.0fms",
+                    method,
+                    self.path,
+                    (time.time() - started) * 1000,
+                )
+
+        def do_GET(self) -> None:  # noqa: N802
+            self._dispatch("GET")
+
+        def do_POST(self) -> None:  # noqa: N802
+            self._dispatch("POST")
+
+        def do_DELETE(self) -> None:  # noqa: N802
+            self._dispatch("DELETE")
+
+    return Handler
+
+
+def serve(cfg: dict[str, Any], *, host: str | None = None, port: int | None = None) -> None:
+    logging.basicConfig(
+        stream=sys.stdout,
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+    )
+    api_cfg = cfg.get("api") or {}
+    host = host or str(api_cfg.get("host", "127.0.0.1"))
+    port = int(port or api_cfg.get("port", 8787))
+    api = Api(cfg)
+    handler = make_handler(api)
+    server = ThreadingHTTPServer((host, port), handler)
+    server.daemon_threads = True
+    LOG.info(
+        "mvm-api %s listening on http://%s:%d (nodes=%s local=%s token=%s)",
+        __version__,
+        host,
+        port,
+        cfg.get("nodes", "auto"),
+        Pve().local_node,
+        api.token_path,
+    )
+    try:
+        server.serve_forever(poll_interval=0.5)
+    except KeyboardInterrupt:
+        LOG.info("mvm-api interrupted")
+    finally:
+        server.server_close()
+        LOG.info("mvm-api stopped")

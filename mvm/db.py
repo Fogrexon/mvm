@@ -1,0 +1,439 @@
+"""SQLite state store for mvm.
+
+Proxmox is the source of truth for what exists.  This database is the source of
+truth for ownership (which guests mvm may destroy), GPU leases and volume
+attachments.  Every mutating operation is appended to ``operations``.
+
+Multi-node: instances and volumes carry the node they live on.  Older databases
+are migrated in place (``ALTER TABLE ... ADD COLUMN``) and existing rows are
+backfilled with the configured/only node by the provisioner.
+"""
+
+from __future__ import annotations
+
+import os
+import sqlite3
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from typing import Any, Iterator
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS instances (
+    name       TEXT PRIMARY KEY,
+    vmid       INTEGER NOT NULL UNIQUE,
+    profile    TEXT NOT NULL,
+    template   TEXT NOT NULL,
+    gpu_id     TEXT,
+    gpu_mode   TEXT,
+    created_at TEXT NOT NULL,
+    state      TEXT NOT NULL,
+    tags       TEXT NOT NULL DEFAULT '',
+    node       TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS volumes (
+    name       TEXT PRIMARY KEY,
+    path       TEXT NOT NULL,
+    size_hint  TEXT,
+    created_at TEXT NOT NULL,
+    node       TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS volume_attachments (
+    volume     TEXT NOT NULL,
+    instance   TEXT NOT NULL,
+    mount_path TEXT NOT NULL,
+    PRIMARY KEY (volume, instance)
+);
+
+CREATE TABLE IF NOT EXISTS gpu_leases (
+    gpu_id     TEXT PRIMARY KEY,
+    instance   TEXT NOT NULL,
+    mode       TEXT NOT NULL,
+    acquired_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS vmid_reservations (
+    vmid       INTEGER PRIMARY KEY,
+    name       TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS operations (
+    id     INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts     TEXT NOT NULL,
+    action TEXT NOT NULL,
+    target TEXT,
+    result TEXT NOT NULL,
+    detail TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_operations_ts ON operations(ts);
+CREATE INDEX IF NOT EXISTS idx_attachments_instance ON volume_attachments(instance);
+CREATE INDEX IF NOT EXISTS idx_gpu_leases_instance ON gpu_leases(instance);
+"""
+
+# Columns added after the first release; applied with ALTER TABLE when missing.
+MIGRATIONS = (
+    ("instances", "node", "TEXT NOT NULL DEFAULT ''"),
+    ("volumes", "node", "TEXT NOT NULL DEFAULT ''"),
+    ("volume_attachments", "shared", "INTEGER NOT NULL DEFAULT 0"),
+)
+
+
+def utcnow() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+
+class DbError(RuntimeError):
+    pass
+
+
+class Database:
+    """Small SQLite wrapper.
+
+    A connection is opened per instance; the API creates one per request so
+    ThreadingHTTPServer threads never share a connection.
+    """
+
+    def __init__(self, path: str):
+        self.path = path
+        self.conn = sqlite3.connect(path, timeout=15)
+        self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA foreign_keys = ON")
+        self.conn.execute("PRAGMA journal_mode = WAL")
+        self.conn.executescript(SCHEMA)
+        self._migrate()
+        self.conn.commit()
+        # The database records ownership and the operations log; keep it root-only.
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+
+    def _migrate(self) -> None:
+        for table, column, definition in MIGRATIONS:
+            existing = {
+                row["name"]
+                for row in self.conn.execute(f"PRAGMA table_info({table})")
+            }
+            if column not in existing:
+                self.conn.execute(
+                    f"ALTER TABLE {table} ADD COLUMN {column} {definition}"
+                )
+
+    # -- lifecycle -----------------------------------------------------
+    def close(self) -> None:
+        try:
+            self.conn.close()
+        except sqlite3.Error:
+            pass
+
+    def __enter__(self) -> "Database":
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.close()
+
+    @classmethod
+    def open(cls, path: str) -> "Database":
+        directory = os.path.dirname(path) or "."
+        if not os.path.isdir(directory):
+            raise DbError(
+                f"database directory does not exist: {directory} (expected root-owned /var/lib/mvm)"
+            )
+        try:
+            return cls(path)
+        except sqlite3.Error as exc:
+            raise DbError(f"cannot open database {path}: {exc}") from exc
+
+    @contextmanager
+    def transaction(self) -> Iterator[sqlite3.Connection]:
+        try:
+            yield self.conn
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
+
+    # -- operations log ------------------------------------------------
+    def record_op(
+        self, action: str, target: str | None, result: str, detail: str | None = None
+    ) -> int:
+        with self.transaction() as conn:
+            cur = conn.execute(
+                "INSERT INTO operations(ts, action, target, result, detail) VALUES (?,?,?,?,?)",
+                (utcnow(), action, target, result, detail),
+            )
+            return int(cur.lastrowid or 0)
+
+    def list_operations(self, limit: int = 100) -> list[dict[str, Any]]:
+        cur = self.conn.execute(
+            "SELECT id, ts, action, target, result, detail FROM operations"
+            " ORDER BY id DESC LIMIT ?",
+            (int(limit),),
+        )
+        return [dict(row) for row in cur.fetchall()]
+
+    # -- instances -----------------------------------------------------
+    def get_instance(self, name: str) -> dict[str, Any] | None:
+        cur = self.conn.execute("SELECT * FROM instances WHERE name = ?", (name,))
+        row = cur.fetchone()
+        return dict(row) if row else None
+
+    def get_instance_by_vmid(self, vmid: int) -> dict[str, Any] | None:
+        cur = self.conn.execute("SELECT * FROM instances WHERE vmid = ?", (int(vmid),))
+        row = cur.fetchone()
+        return dict(row) if row else None
+
+    def list_instances(self) -> list[dict[str, Any]]:
+        cur = self.conn.execute("SELECT * FROM instances ORDER BY vmid")
+        return [dict(row) for row in cur.fetchall()]
+
+    def insert_instance(
+        self,
+        *,
+        name: str,
+        vmid: int,
+        profile: str,
+        template: str,
+        gpu_id: str | None,
+        gpu_mode: str | None,
+        state: str,
+        node: str,
+        tags: str = "",
+    ) -> None:
+        if self.get_instance(name):
+            raise DbError(f"instance already exists in database: {name}")
+        if self.get_instance_by_vmid(vmid):
+            raise DbError(f"vmid {vmid} already owned by another instance")
+        with self.transaction() as conn:
+            conn.execute(
+                "INSERT INTO instances(name, vmid, profile, template, gpu_id, gpu_mode,"
+                " created_at, state, tags, node) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (name, int(vmid), profile, template, gpu_id, gpu_mode, utcnow(),
+                 state, tags, node),
+            )
+
+    def update_instance_state(self, name: str, state: str) -> None:
+        with self.transaction() as conn:
+            conn.execute("UPDATE instances SET state = ? WHERE name = ?", (state, name))
+
+    def update_instance_node(self, name: str, node: str) -> None:
+        with self.transaction() as conn:
+            conn.execute("UPDATE instances SET node = ? WHERE name = ?", (node, name))
+
+    def update_instance_gpu(self, name: str, gpu_id: str | None, gpu_mode: str | None) -> None:
+        with self.transaction() as conn:
+            conn.execute(
+                "UPDATE instances SET gpu_id = ?, gpu_mode = ? WHERE name = ?",
+                (gpu_id, gpu_mode, name),
+            )
+
+    def delete_instance(self, name: str) -> None:
+        with self.transaction() as conn:
+            conn.execute("DELETE FROM instances WHERE name = ?", (name,))
+
+    def count_unnoded_rows(self) -> int:
+        total = 0
+        for table in ("instances", "volumes"):
+            cur = self.conn.execute(
+                f"SELECT COUNT(*) AS n FROM {table} WHERE node IS NULL OR node = ''"
+            )
+            total += int(cur.fetchone()["n"])
+        return total
+
+    def backfill_instance_nodes(self, default_node: str) -> int:
+        with self.transaction() as conn:
+            cur = conn.execute(
+                "UPDATE instances SET node = ? WHERE node IS NULL OR node = ''",
+                (default_node,),
+            )
+            return cur.rowcount
+
+    # -- volumes -------------------------------------------------------
+    # -- vmid reservations (make parallel `create` safe) -----------------
+    def reserve_vmid(self, vmid: int, name: str) -> bool:
+        """Atomically claim a vmid. Returns False if someone else already holds it."""
+        import sqlite3 as _sq
+        try:
+            self.conn.execute(
+                "INSERT INTO vmid_reservations (vmid, name, created_at) VALUES (?, ?, ?)",
+                (int(vmid), str(name), utcnow()),
+            )
+            self.conn.commit()
+            return True
+        except _sq.IntegrityError:
+            self.conn.rollback()
+            return False
+
+    def release_vmid(self, vmid: int) -> None:
+        self.conn.execute(
+            "DELETE FROM vmid_reservations WHERE vmid = ?", (int(vmid),)
+        )
+        self.conn.commit()
+
+    def list_reserved_vmids(self) -> set[int]:
+        rows = self.conn.execute("SELECT vmid FROM vmid_reservations").fetchall()
+        return {int(r["vmid"]) for r in rows}
+
+    def clear_stale_reservations(self, max_age_seconds: int = 3600) -> int:
+        """Drop reservations that were never turned into an instance (crashed create)."""
+        import datetime as _dt
+        cutoff = (_dt.datetime.now(_dt.timezone.utc)
+                  - _dt.timedelta(seconds=max_age_seconds)).isoformat()
+        cur = self.conn.execute(
+            "DELETE FROM vmid_reservations WHERE created_at < ?", (cutoff,)
+        )
+        self.conn.commit()
+        return cur.rowcount
+
+    def get_volume(self, name: str) -> dict[str, Any] | None:
+        cur = self.conn.execute("SELECT * FROM volumes WHERE name = ?", (name,))
+        row = cur.fetchone()
+        return dict(row) if row else None
+
+    def list_volumes(self) -> list[dict[str, Any]]:
+        cur = self.conn.execute("SELECT * FROM volumes ORDER BY name")
+        return [dict(row) for row in cur.fetchall()]
+
+    def insert_volume(self, *, name: str, path: str, size_hint: str, node: str) -> None:
+        if self.get_volume(name):
+            raise DbError(f"volume already exists: {name}")
+        with self.transaction() as conn:
+            conn.execute(
+                "INSERT INTO volumes(name, path, size_hint, created_at, node) VALUES (?,?,?,?,?)",
+                (name, path, size_hint, utcnow(), node),
+            )
+
+    def delete_volume(self, name: str) -> None:
+        with self.transaction() as conn:
+            conn.execute("DELETE FROM volume_attachments WHERE volume = ?", (name,))
+            conn.execute("DELETE FROM volumes WHERE name = ?", (name,))
+
+    def backfill_volume_nodes(self, default_node: str) -> int:
+        with self.transaction() as conn:
+            cur = conn.execute(
+                "UPDATE volumes SET node = ? WHERE node IS NULL OR node = ''",
+                (default_node,),
+            )
+            return cur.rowcount
+
+    def get_attachment(self, volume: str, instance: str) -> dict[str, Any] | None:
+        cur = self.conn.execute(
+            "SELECT * FROM volume_attachments WHERE volume = ? AND instance = ?",
+            (volume, instance),
+        )
+        row = cur.fetchone()
+        return dict(row) if row else None
+
+    def list_attachments(self, instance: str | None = None) -> list[dict[str, Any]]:
+        if instance is None:
+            cur = self.conn.execute("SELECT * FROM volume_attachments ORDER BY volume")
+        else:
+            cur = self.conn.execute(
+                "SELECT * FROM volume_attachments WHERE instance = ? ORDER BY volume",
+                (instance,),
+            )
+        return [dict(row) for row in cur.fetchall()]
+
+    def list_attachments_for_volume(self, volume: str) -> list[dict[str, Any]]:
+        cur = self.conn.execute(
+            "SELECT * FROM volume_attachments WHERE volume = ? ORDER BY instance",
+            (volume,),
+        )
+        return [dict(row) for row in cur.fetchall()]
+
+    def insert_attachment(self, *, volume: str, instance: str, mount_path: str,
+                          shared: bool = False) -> None:
+        if self.get_attachment(volume, instance):
+            raise DbError(f"volume {volume} is already attached to {instance}")
+        with self.transaction() as conn:
+            conn.execute(
+                "INSERT INTO volume_attachments(volume, instance, mount_path, shared)"
+                " VALUES (?,?,?,?)",
+                (volume, instance, mount_path, 1 if shared else 0),
+            )
+
+    def delete_attachment(self, volume: str, instance: str) -> None:
+        with self.transaction() as conn:
+            conn.execute(
+                "DELETE FROM volume_attachments WHERE volume = ? AND instance = ?",
+                (volume, instance),
+            )
+
+    def delete_attachments_for_instance(self, instance: str) -> None:
+        with self.transaction() as conn:
+            conn.execute("DELETE FROM volume_attachments WHERE instance = ?", (instance,))
+
+    # -- gpu leases ----------------------------------------------------
+    def get_lease(self, gpu_id: str) -> dict[str, Any] | None:
+        cur = self.conn.execute("SELECT * FROM gpu_leases WHERE gpu_id = ?", (gpu_id,))
+        row = cur.fetchone()
+        return dict(row) if row else None
+
+    def list_leases(self) -> list[dict[str, Any]]:
+        cur = self.conn.execute("SELECT * FROM gpu_leases ORDER BY gpu_id")
+        return [dict(row) for row in cur.fetchall()]
+
+    def acquire_lease(self, gpu_id: str, instance: str, mode: str) -> None:
+        existing = self.get_lease(gpu_id)
+        if existing:
+            if existing["instance"] == instance:
+                raise DbError(f"GPU {gpu_id} is already leased to {instance}")
+            if existing["mode"] == "exclusive" or mode == "exclusive":
+                raise DbError(
+                    f"GPU {gpu_id} is exclusively leased to {existing['instance']}"
+                    f" since {existing['acquired_at']}"
+                )
+        with self.transaction() as conn:
+            conn.execute(
+                "INSERT INTO gpu_leases(gpu_id, instance, mode, acquired_at) VALUES (?,?,?,?)"
+                " ON CONFLICT(gpu_id) DO UPDATE SET instance=excluded.instance,"
+                " mode=excluded.mode, acquired_at=excluded.acquired_at",
+                (gpu_id, instance, mode, utcnow()),
+            )
+
+    def release_lease(self, gpu_id: str) -> bool:
+        with self.transaction() as conn:
+            cur = conn.execute("DELETE FROM gpu_leases WHERE gpu_id = ?", (gpu_id,))
+            return cur.rowcount > 0
+
+    def release_leases_for_instance(self, instance: str) -> int:
+        with self.transaction() as conn:
+            cur = conn.execute("DELETE FROM gpu_leases WHERE instance = ?", (instance,))
+            return cur.rowcount
+
+    def migrate_gpu_lease_ids(self, default_node: str) -> int:
+        """Prefix node-less lease ids (pre-multi-node databases) with a node."""
+        changed = 0
+        for lease in self.list_leases():
+            gpu_id = str(lease["gpu_id"])
+            if ":" in gpu_id:
+                continue
+            new_id = f"{default_node}:{gpu_id}"
+            with self.transaction() as conn:
+                existing = self.get_lease(new_id)
+                if existing:
+                    conn.execute("DELETE FROM gpu_leases WHERE gpu_id = ?", (gpu_id,))
+                else:
+                    conn.execute(
+                        "UPDATE gpu_leases SET gpu_id = ? WHERE gpu_id = ?",
+                        (new_id, gpu_id),
+                    )
+            changed += 1
+        return changed
+
+    # -- misc ----------------------------------------------------------
+    def counts(self) -> dict[str, int]:
+        out = {}
+        for table in (
+            "instances",
+            "volumes",
+            "volume_attachments",
+            "gpu_leases",
+            "operations",
+        ):
+            cur = self.conn.execute(f"SELECT COUNT(*) AS n FROM {table}")
+            out[table] = int(cur.fetchone()["n"])
+        return out

@@ -1,0 +1,6 @@
+#!/bin/sh
+# Thin wrapper for the mvm control plane CLI.
+# The package lives in /opt/mvm and requires no installation step.
+PYTHONPATH="/opt/mvm${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONPATH
+exec python3 -m mvm "$@"

@@ -1,0 +1,1213 @@
+"""``mvm`` command line interface.
+
+Two backends:
+
+  * ``api``  - talk to the local REST API (default when ``mode: api``)
+  * ``direct`` - operate on Proxmox and SQLite directly (requires root)
+
+When the configured mode is ``api`` but the API is unreachable, the CLI falls
+back to direct operation and says so on stderr.  ``--dry-run`` never mutates
+anything in either mode.
+
+Interactive ``enter``/``shell`` and ``logs`` always run directly: they need
+``pct``/``journalctl`` on the local node and cannot be tunneled through the
+HTTP API.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shlex
+import sys
+import urllib.error
+import urllib.request
+from typing import Any, Sequence
+
+from . import __version__, gpu as gpu_mod
+from .config import (
+    ConfigError,
+    default_config_path,
+    load_config,
+    read_token_file,
+    require_config_file,
+)
+from .db import Database, DbError
+from .provision import Provisioner, ProvisionError
+from .pve import Pve, PveError, shell_join
+from .reconcile import Reconciler
+from .volumes import VolumeError, Volumes
+
+
+class CliError(RuntimeError):
+    pass
+
+
+# ---------------------------------------------------------------------------
+# output helpers
+# ---------------------------------------------------------------------------
+
+def _emit_json(payload: Any) -> None:
+    print(json.dumps(payload, indent=2, default=str))
+
+
+def _emit_table(rows: list[dict[str, Any]], columns: Sequence[tuple[str, str]]) -> None:
+    if not rows:
+        print("(none)")
+        return
+    widths = {key: len(label) for key, label in columns}
+    for row in rows:
+        for key, _label in columns:
+            widths[key] = max(widths[key], len(str(row.get(key, ""))))
+    header = "  ".join(label.ljust(widths[key]) for key, label in columns)
+    print(header.rstrip())
+    print("  ".join("-" * widths[key] for key, _label in columns).rstrip())
+    for row in rows:
+        print(
+            "  ".join(str(row.get(key, "")).ljust(widths[key]) for key, _label in columns).rstrip()
+        )
+
+
+def _emit_kv(pairs: Sequence[tuple[str, Any]]) -> None:
+    width = max((len(key) for key, _ in pairs), default=0)
+    for key, value in pairs:
+        if isinstance(value, (dict, list)):
+            value = json.dumps(value, default=str)
+        print(f"{key.ljust(width)}  {value}")
+
+
+def _human_bytes(value: Any) -> str:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return "-"
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if abs(number) < 1024 or unit == "TiB":
+            return f"{number:.1f}{unit}" if unit != "B" else f"{int(number)}B"
+        number /= 1024
+    return f"{number:.1f}TiB"
+
+
+# ---------------------------------------------------------------------------
+# backends
+# ---------------------------------------------------------------------------
+
+class ApiClientError(RuntimeError):
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+
+
+class ApiBackend:
+    def __init__(self, cfg: dict[str, Any]):
+        api_cfg = cfg.get("api") or {}
+        self.base = f"http://{api_cfg.get('host', '127.0.0.1')}:{api_cfg.get('port', 8787)}"
+        self.token_path = str(cfg["token_file"])
+        self.cfg = cfg
+
+    def _token(self) -> str:
+        token = read_token_file(self.token_path)
+        if not token:
+            raise CliError(f"cannot read API token from {self.token_path}; run with sudo")
+        return token
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        body: dict[str, Any] | None = None,
+        *,
+        timeout: int = 60,
+    ) -> dict[str, Any]:
+        url = self.base + path
+        data = None
+        headers = {"Authorization": f"Bearer {self._token()}", "Accept": "application/json"}
+        if body is not None:
+            data = json.dumps(body).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        request = urllib.request.Request(url, data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                raw = response.read()
+                return json.loads(raw.decode("utf-8")) if raw else {}
+        except urllib.error.HTTPError as exc:
+            try:
+                payload = json.loads(exc.read().decode("utf-8"))
+                message = payload.get("error") or exc.reason
+            except Exception:  # noqa: BLE001
+                message = str(exc.reason)
+            raise ApiClientError(int(exc.code), str(message)) from exc
+        except urllib.error.URLError as exc:
+            raise CliError(f"cannot reach mvm API at {self.base}: {exc.reason}") from exc
+
+    def ping(self) -> bool:
+        try:
+            self._request("GET", "/v1/health", timeout=3)
+            return True
+        except Exception:  # noqa: BLE001 - any failure means "not usable"
+            return False
+
+    # -- nodes / inventory --------------------------------------------
+    def nodes(self) -> dict[str, Any]:
+        return self._request("GET", "/v1/nodes", timeout=60)
+
+    def gpus(self) -> dict[str, Any]:
+        return self._request("GET", "/v1/gpus")
+
+    def guests(self) -> dict[str, Any]:
+        return self._request("GET", "/v1/guests")
+
+    def profiles(self) -> list[dict[str, Any]]:
+        return self._request("GET", "/v1/profiles")["profiles"]
+
+    # -- lifecycle -----------------------------------------------------
+    def create(self, name: str, **kwargs: Any) -> dict[str, Any]:
+        body = {
+            "name": name,
+            "profile": kwargs.pop("profile"),
+            "template": kwargs.pop("template", None),
+            "gpu": kwargs.pop("gpu_id", None) or None,
+            "cores": kwargs.pop("cores", None),
+            "memory": kwargs.pop("memory", None),
+            "ip": kwargs.pop("ip", None),
+            "onboot": kwargs.pop("onboot", None),
+            "tags": kwargs.pop("tags", None),
+            "start": kwargs.pop("start", True),
+            "dry_run": kwargs.pop("dry_run", False),
+            "volumes": [
+                {"name": volume_name, "mount_path": mount_path}
+                for volume_name, mount_path in kwargs.pop("volumes", [])
+            ],
+        }
+        return self._request("POST", "/v1/instances", body, timeout=900)
+
+    def list_instances(self) -> list[dict[str, Any]]:
+        return self._request("GET", "/v1/instances")["instances"]
+
+    def inspect(self, name: str) -> dict[str, Any]:
+        return self._request("GET", f"/v1/instances/{name}")
+
+    def destroy(self, name: str, *, dry_run: bool, force: bool) -> dict[str, Any]:
+        return self._request(
+            "DELETE",
+            f"/v1/instances/{name}?dry_run={'true' if dry_run else 'false'}"
+            f"&force={'true' if force else 'false'}",
+            timeout=600,
+        )
+
+    def power(self, name: str, action: str) -> dict[str, Any]:
+        return self._request("POST", f"/v1/instances/{name}/{action}", timeout=300)
+
+    def exec(self, reference: str, command: list[str], timeout: int = 120) -> dict[str, Any]:
+        return self._request(
+            "POST",
+            "/v1/exec",
+            {"guest": reference, "command": command, "timeout": timeout},
+            timeout=timeout + 30,
+        )
+
+    # -- volumes -------------------------------------------------------
+    def volume_create(self, name: str, size_hint: str) -> dict[str, Any]:
+        return self._request("POST", "/v1/volumes", {"name": name, "size_hint": size_hint})
+
+    def volume_adopt(self, source: str, name: str, size_hint: str) -> dict[str, Any]:
+        return self._request(
+            "POST",
+            "/v1/volumes/adopt",
+            {"source": source, "name": name, "size_hint": size_hint},
+        )
+
+    def volume_list(self) -> list[dict[str, Any]]:
+        return self._request("GET", "/v1/volumes")["volumes"]
+
+    def volume_get(self, name: str) -> dict[str, Any]:
+        return self._request("GET", f"/v1/volumes/{name}")
+
+    def volume_remove(self, name: str, *, force: bool, keep: bool) -> dict[str, Any]:
+        return self._request(
+            "DELETE",
+            f"/v1/volumes/{name}?force={'true' if force else 'false'}"
+            f"&keep_directory={'true' if keep else 'false'}",
+        )
+
+    def volume_attach(self, name: str, instance: str, mount_path: str | None,
+                      *, no_restart: bool, shared: bool = False) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "instance": instance,
+            "no_restart": no_restart,
+            "shared": shared,
+        }
+        if mount_path:
+            body["mount_path"] = mount_path
+        return self._request("POST", f"/v1/volumes/{name}/attach", body, timeout=600)
+
+    def volume_detach(self, name: str, instance: str | None,
+                      *, no_restart: bool) -> dict[str, Any]:
+        body: dict[str, Any] = {"no_restart": no_restart}
+        if instance:
+            body["instance"] = instance
+        return self._request("POST", f"/v1/volumes/{name}/detach", body, timeout=600)
+
+    # -- misc ----------------------------------------------------------
+    def reconcile(self, fix: bool) -> dict[str, Any]:
+        return self._request("POST", "/v1/reconcile", {"fix": fix}, timeout=300)
+
+    def operations(self, limit: int) -> list[dict[str, Any]]:
+        return self._request("GET", f"/v1/operations?limit={limit}")["operations"]
+
+
+class DirectBackend:
+    def __init__(self, cfg: dict[str, Any]):
+        self.cfg = cfg
+        self.db = Database.open(str(cfg["db_path"]))
+        self.pve = Pve()
+        self.provisioner = Provisioner(cfg, self.db, self.pve)
+        self.volumes = Volumes(cfg, self.db, self.pve)
+        self.reconciler = Reconciler(cfg, self.db, self.pve,
+                                     default_node=self.provisioner.default_node())
+
+    def nodes(self) -> dict[str, Any]:
+        return self.provisioner.nodes_overview()
+
+    def gpus(self) -> dict[str, Any]:
+        return self.provisioner.gpus()
+
+    def guests(self) -> dict[str, Any]:
+        return self.provisioner.infra_guests()
+
+    def profiles(self) -> list[dict[str, Any]]:
+        return self.provisioner.profiles()
+
+    def create(self, name: str, **kwargs: Any) -> dict[str, Any]:
+        profile = kwargs.pop("profile")
+        return self.provisioner.create(name, profile, **kwargs)
+
+    def list_instances(self) -> list[dict[str, Any]]:
+        return self.provisioner.list_instances()
+
+    def inspect(self, name: str) -> dict[str, Any]:
+        return self.provisioner.inspect(name)
+
+    def destroy(self, name: str, *, dry_run: bool, force: bool) -> dict[str, Any]:
+        return self.provisioner.destroy(name, dry_run=dry_run, force=force)
+
+    def power(self, name: str, action: str) -> dict[str, Any]:
+        return {
+            "start": self.provisioner.start,
+            "stop": self.provisioner.stop,
+            "restart": self.provisioner.restart,
+        }[action](name)
+
+    def exec(self, reference: str, command: list[str], timeout: int = 120) -> dict[str, Any]:
+        return self.provisioner.exec(reference, command, timeout=timeout)
+
+    def volume_create(self, name: str, size_hint: str) -> dict[str, Any]:
+        return self.volumes.create(name, size_hint)
+
+    def volume_adopt(self, source: str, name: str, size_hint: str) -> dict[str, Any]:
+        return self.volumes.adopt(source, name=name, size_hint=size_hint)
+
+    def volume_list(self) -> list[dict[str, Any]]:
+        return self.volumes.list()
+
+    def volume_get(self, name: str) -> dict[str, Any]:
+        return self.volumes.inspect(name)
+
+    def volume_remove(self, name: str, *, force: bool, keep: bool) -> dict[str, Any]:
+        return self.volumes.remove(name, force=force, keep_directory=keep)
+
+    def volume_attach(self, name: str, instance: str, mount_path: str | None,
+                      *, no_restart: bool, shared: bool = False) -> dict[str, Any]:
+        return self.volumes.attach(
+            name, instance, mount_path, no_restart=no_restart, shared=shared
+        )
+
+    def volume_detach(self, name: str, instance: str | None,
+                      *, no_restart: bool) -> dict[str, Any]:
+        return self.volumes.detach(name, instance, no_restart=no_restart)
+
+    def reconcile(self, fix: bool) -> dict[str, Any]:
+        return self.reconciler.run(fix=fix)
+
+    def operations(self, limit: int) -> list[dict[str, Any]]:
+        return self.db.list_operations(limit)
+
+
+def require_root() -> None:
+    if os.geteuid() != 0:
+        raise CliError(
+            "this command needs root (pct/pvesm and the state database are root-only)"
+            " - run with sudo"
+        )
+
+
+def get_backend(cfg: dict[str, Any], *, force_direct: bool = False) -> Any:
+    mode = str(cfg.get("mode", "api")).lower()
+    if mode not in {"api", "direct"}:
+        raise CliError(f"invalid mode {mode!r} in config (expected 'api' or 'direct')")
+    if not force_direct and mode == "api":
+        client = ApiBackend(cfg)
+        if client.ping():
+            return client
+        print(
+            "mvm: warning: API unreachable, falling back to direct mode"
+            " (config mode: api)",
+            file=sys.stderr,
+        )
+    require_root()
+    require_config_file(str(cfg.get("_path")))
+    return DirectBackend(cfg)
+
+
+def _direct(cfg: dict[str, Any]) -> DirectBackend:
+    require_root()
+    return DirectBackend(cfg)
+
+
+# ---------------------------------------------------------------------------
+# rendering
+# ---------------------------------------------------------------------------
+
+def _print_plan(plan: dict[str, Any]) -> None:
+    print(
+        f"DRY-RUN  instance={plan.get('name')} vmid={plan.get('vmid')}"
+        f" node={plan.get('node')} profile={(plan.get('profile') or {}).get('name')}"
+        f" template={plan.get('template')}"
+    )
+    placement = plan.get("placement") or {}
+    chosen = placement.get("chosen") or {}
+    if chosen:
+        print(
+            f"  placement: {chosen.get('node')} score={chosen.get('score')}"
+            f" (cpu_free={chosen.get('cpu_free_ratio')}"
+            f" mem_free={chosen.get('mem_free_ratio')}"
+            f" disk_free={chosen.get('disk_free_ratio')})"
+        )
+        for entry in placement.get("excluded") or []:
+            print(f"  skipped {entry['node']}: " + "; ".join(entry.get("reasons") or []))
+    gpu_plan = plan.get("gpu_plan")
+    if gpu_plan:
+        print(
+            f"  GPU: {gpu_plan.get('lease_id') or gpu_plan['gpu_id']}"
+            f" ({gpu_plan['vendor']} {gpu_plan['model']}) mode={plan.get('gpu_mode')}"
+        )
+        for line in gpu_plan.get("allow_lines") or []:
+            print(f"    lxc.cgroup2.devices.allow: {line}")
+        for line in gpu_plan.get("mount_entries") or []:
+            print(f"    lxc.mount.entry: {line}")
+        for warning in gpu_plan.get("warnings") or []:
+            print(f"    warning: {warning}")
+    for volume in plan.get("volumes") or []:
+        print(
+            f"  volume: {volume['volume']} -> {volume['mount_path']}"
+            f" ({volume['host_path']}, node={volume.get('node')}, pct {volume['mp']})"
+        )
+    print("  commands (nothing was executed):")
+    for command in plan.get("commands") or []:
+        print(f"    # {command['description']}")
+        print(f"    sudo {shell_join(command['argv'])}")
+
+
+def _instance_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    out = []
+    for row in rows:
+        lease = row.get("gpu_lease") or {}
+        out.append(
+            {
+                "name": row.get("name"),
+                "vmid": row.get("vmid"),
+                "node": row.get("node") or "-",
+                "profile": row.get("profile"),
+                "state": row.get("state", row.get("db_state")),
+                "gpu": row.get("gpu_id") or "-",
+                "mode": lease.get("mode", "-") if lease else "-",
+                "created_at": row.get("created_at", ""),
+            }
+        )
+    return out
+
+
+def _volume_rows(volumes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    rows = []
+    for volume in volumes:
+        attachments = volume.get("attachments") or []
+        if attachments:
+            attached_to = ", ".join(item["instance"] for item in attachments)
+            mount = ", ".join(item.get("mount_path") or "" for item in attachments)
+        else:
+            attached_to = "-"
+            mount = "-"
+        rows.append(
+            {
+                "name": volume["name"],
+                "size": volume.get("size_hint") or "-",
+                "node": volume.get("node") or "-",
+                "attached_to": attached_to,
+                "mount": mount,
+                "created_at": volume.get("created_at", ""),
+            }
+        )
+    return rows
+
+
+# ---------------------------------------------------------------------------
+# commands
+# ---------------------------------------------------------------------------
+
+def cmd_create(cfg: dict[str, Any], args: argparse.Namespace) -> int:
+    backend = get_backend(cfg)
+    gpu_id = args.gpu
+    volumes: list[tuple[str, str]] = []
+    for spec in args.volume or []:
+        if ":" not in spec:
+            raise CliError(f"--volume {spec!r} must be NAME:/mount/path")
+        volume_name, mount_path = spec.split(":", 1)
+        volumes.append((volume_name, mount_path))
+    result = backend.create(
+        args.name,
+        profile=args.profile,
+        template=args.template,
+        gpu_id=gpu_id,
+        cores=args.cores,
+        memory=args.memory,
+        ip=args.ip,
+        onboot=args.onboot,
+        tags=args.tags,
+        start=not args.no_start,
+        dry_run=args.dry_run,
+        volumes=volumes,
+    )
+    if args.output == "json":
+        _emit_json(result)
+    elif args.dry_run:
+        _print_plan(result)
+    else:
+        print(
+            f"created {result['name']} vmid={result['vmid']} node={result['node']}"
+            f" profile={result['profile']['name']}"
+            f" state={'running' if result['start'] else 'stopped'}"
+        )
+        if result.get("gpu_id"):
+            print(f"  gpu: {result['gpu_id']} ({result.get('gpu_mode')})")
+        for volume in result.get("volumes") or []:
+            print(f"  volume: {volume['volume']} -> {volume['mount_path']}")
+    return 0
+
+
+def cmd_list(cfg: dict[str, Any], args: argparse.Namespace) -> int:
+    backend = get_backend(cfg)
+    rows = _instance_rows(backend.list_instances())
+    if args.output == "json":
+        _emit_json(rows)
+    else:
+        _emit_table(
+            rows,
+            [
+                ("name", "NAME"),
+                ("vmid", "VMID"),
+                ("node", "NODE"),
+                ("profile", "PROFILE"),
+                ("state", "STATE"),
+                ("gpu", "GPU"),
+                ("created_at", "CREATED"),
+            ],
+        )
+    return 0
+
+
+def cmd_inspect(cfg: dict[str, Any], args: argparse.Namespace) -> int:
+    backend = get_backend(cfg)
+    data = backend.inspect(args.name)
+    if args.output == "json":
+        _emit_json(data)
+        return 0
+    inst = data.get("instance") or {}
+    live = data.get("live") or {}
+    config = data.get("config") if isinstance(data.get("config"), dict) else {}
+    _emit_kv(
+        [
+            ("name", inst.get("name")),
+            ("vmid", inst.get("vmid")),
+            ("node", data.get("node")),
+            ("profile", inst.get("profile")),
+            ("template", inst.get("template")),
+            ("db_state", inst.get("state")),
+            ("live_state", (live or {}).get("status", "missing")),
+            ("created_at", inst.get("created_at")),
+            ("tags", inst.get("tags")),
+            ("gpu_id", inst.get("gpu_id") or "-"),
+            ("gpu_mode", inst.get("gpu_mode") or "-"),
+            ("gpu_lease", data.get("gpu_lease") or "-"),
+            ("volumes", data.get("volumes") or []),
+            ("hostname", config.get("hostname")),
+            ("cores", config.get("cores")),
+            ("memory", config.get("memory")),
+            ("net0", config.get("net0")),
+        ]
+    )
+    return 0
+
+
+def cmd_power(action: str):
+    def handler(cfg: dict[str, Any], args: argparse.Namespace) -> int:
+        backend = get_backend(cfg)
+        result = backend.power(args.name, action)
+        if args.output == "json":
+            _emit_json(result)
+        else:
+            print(
+                f"{action}: {result.get('name')} vmid={result.get('vmid')}"
+                f" node={result.get('node')} state={result.get('state')}"
+            )
+        return 0
+
+    return handler
+
+
+def cmd_destroy(cfg: dict[str, Any], args: argparse.Namespace) -> int:
+    backend = get_backend(cfg)
+    result = backend.destroy(args.name, dry_run=args.dry_run, force=args.force)
+    if args.output == "json":
+        _emit_json(result)
+    elif args.dry_run:
+        _print_plan(result)
+    else:
+        print(f"destroyed {result['name']} (vmid {result['vmid']} on {result['node']})")
+    return 0
+
+
+def cmd_enter(cfg: dict[str, Any], args: argparse.Namespace) -> int:
+    backend = _direct(cfg)
+    if args.dry_run:
+        guest = backend.provisioner.resolve_guest(args.guest)
+        print(
+            f"resolved {args.guest!r}: kind={guest['kind']} vmid={guest['vmid']}"
+            f" node={guest['node']} name={guest['name'] or '-'}"
+        )
+        print(f"would run: sudo pct enter {guest['vmid']}")
+        return 0
+    return backend.provisioner.enter(args.guest)
+
+
+def cmd_exec(cfg: dict[str, Any], args: argparse.Namespace) -> int:
+    command = [item for item in (args.command or []) if item != "--"]
+    if not command:
+        raise CliError("exec needs a command, e.g. mvm exec NAME -- uname -a")
+    backend = get_backend(cfg)
+    result = backend.exec(args.guest, command, timeout=args.timeout)
+    if args.output == "json":
+        _emit_json(result)
+        return 0 if result.get("success") else 1
+    sys.stdout.write(result.get("stdout") or "")
+    sys.stderr.write(result.get("stderr") or "")
+    return int(result.get("returncode", 0))
+
+
+def cmd_logs(cfg: dict[str, Any], args: argparse.Namespace) -> int:
+    backend = _direct(cfg)
+    result = backend.provisioner.logs(args.guest, lines=args.lines)
+    if args.output == "json":
+        _emit_json(result)
+    else:
+        print(result["log"].rstrip())
+    return 0
+
+
+def cmd_nodes(cfg: dict[str, Any], args: argparse.Namespace) -> int:
+    backend = get_backend(cfg)
+    data = backend.nodes()
+    if args.output == "json":
+        _emit_json(data)
+        return 0
+    print(
+        f"local node: {data.get('local_node')}   placement pool:"
+        f" {data.get('configured_nodes') or 'auto (all nodes)'}"
+    )
+    rows = []
+    for node in data.get("nodes", []):
+        maxmem = int(node.get("maxmem") or 0)
+        mem = int(node.get("mem") or 0)
+        mem_free = max(maxmem - mem, 0)
+        storage = node.get("rootfs_storage") or {}
+        gpus = node.get("gpus") or []
+        rows.append(
+            {
+                "node": node["node"],
+                "status": node["status"],
+                "cores": node.get("maxcpu"),
+                "cpu_free": f"{max(0.0, 1.0 - float(node.get('cpu') or 0)) * 100:.0f}%",
+                "mem_free": f"{_human_bytes(mem_free)}/{_human_bytes(maxmem)}",
+                "disk_avail": _human_bytes(storage.get("avail")),
+                "guests": node.get("guests", 0),
+                "gpus": ", ".join(gpu["id"] for gpu in gpus) or "-",
+                "placement": "yes" if node.get("placement") else "no",
+            }
+        )
+    _emit_table(
+        rows,
+        [
+            ("node", "NODE"),
+            ("status", "STATUS"),
+            ("cores", "CORES"),
+            ("cpu_free", "CPU_FREE"),
+            ("mem_free", "MEM_FREE"),
+            ("disk_avail", "DISK_AVAIL"),
+            ("guests", "GUESTS"),
+            ("gpus", "GPUS"),
+            ("placement", "POOL"),
+        ],
+    )
+    return 0
+
+
+def cmd_gpu_list(cfg: dict[str, Any], args: argparse.Namespace) -> int:
+    backend = get_backend(cfg)
+    data = backend.gpus()
+    if args.output == "json":
+        _emit_json(data)
+        return 0
+    rows = []
+    for gpu in data.get("gpus", []):
+        lease = gpu.get("lease") or {}
+        rows.append(
+            {
+                "node": gpu.get("node") or "-",
+                "id": gpu["id"],
+                "vendor": gpu["vendor"],
+                "model": gpu["model"],
+                "online": "yes" if gpu["online"] else "no",
+                "remote": "yes" if gpu.get("remote") else "no",
+                "devices": gpu["device_count"],
+                "lease": lease.get("instance", "-"),
+                "mode": gpu.get("mode", "-"),
+                "available": "yes" if gpu.get("available") else "no",
+            }
+        )
+    print(f"gpu allocation mode: {data.get('mode')}")
+    _emit_table(
+        rows,
+        [
+            ("node", "NODE"),
+            ("id", "ID"),
+            ("vendor", "VENDOR"),
+            ("model", "MODEL"),
+            ("online", "ONLINE"),
+            ("remote", "REMOTE"),
+            ("devices", "DEVS"),
+            ("lease", "LEASED_TO"),
+            ("mode", "MODE"),
+            ("available", "AVAILABLE"),
+        ],
+    )
+    return 0
+
+
+def cmd_guests(cfg: dict[str, Any], args: argparse.Namespace) -> int:
+    backend = get_backend(cfg)
+    data = backend.guests()
+    if args.output == "json":
+        _emit_json(data)
+        return 0
+    rows = [
+        {
+            "vmid": guest.get("vmid"),
+            "node": guest.get("node"),
+            "name": guest.get("name"),
+            "type": guest.get("type"),
+            "status": guest.get("status"),
+            "managed": "yes" if guest.get("managed") else "no",
+        }
+        for guest in data.get("guests", [])
+    ]
+    _emit_table(
+        rows,
+        [
+            ("vmid", "VMID"),
+            ("node", "NODE"),
+            ("name", "NAME"),
+            ("type", "TYPE"),
+            ("status", "STATUS"),
+            ("managed", "MVM"),
+        ],
+    )
+    return 0
+
+
+def cmd_profile_list(cfg: dict[str, Any], args: argparse.Namespace) -> int:
+    backend = get_backend(cfg)
+    profiles = backend.profiles()
+    if args.output == "json":
+        _emit_json(profiles)
+        return 0
+    rows = [
+        {
+            "name": profile["name"],
+            "cores": profile["cores"],
+            "memory_gb": profile["memory_gb"],
+            "swap_mb": profile["swap_mb"],
+            "disk_gb": profile["disk_gb"],
+            "gpu": "yes" if profile["gpu"] else "no",
+            "unprivileged": "yes" if profile["unprivileged"] else "no",
+            "description": profile["description"],
+        }
+        for profile in profiles
+    ]
+    _emit_table(
+        rows,
+        [
+            ("name", "NAME"),
+            ("cores", "CORES"),
+            ("memory_gb", "MEM_GB"),
+            ("swap_mb", "SWAP_MB"),
+            ("disk_gb", "DISK_GB"),
+            ("gpu", "GPU"),
+            ("unprivileged", "UNPRIV"),
+            ("description", "DESCRIPTION"),
+        ],
+    )
+    return 0
+
+
+def cmd_volume(cfg: dict[str, Any], args: argparse.Namespace) -> int:
+    backend = get_backend(cfg)
+    action = args.volume_action
+    if action == "create":
+        result = backend.volume_create(args.name, args.size_hint or "")
+        if args.output == "json":
+            _emit_json(result)
+        else:
+            print(f"created volume {result['name']} at {result['path']} (node {result['node']})")
+        return 0
+    if action == "adopt":
+        result = backend.volume_adopt(args.source, args.name or "", args.size_hint or "")
+        if args.output == "json":
+            _emit_json(result)
+        else:
+            print(
+                f"adopted {result['path']} as volume '{result['name']}' "
+                f"(node {result['node']})"
+            )
+        return 0
+    if action in {"list", "ls"}:
+        volumes = backend.volume_list()
+        if args.output == "json":
+            _emit_json(volumes)
+        else:
+            _emit_table(
+                _volume_rows(volumes),
+                [
+                    ("name", "NAME"),
+                    ("size", "SIZE"),
+                    ("node", "NODE"),
+                    ("attached_to", "ATTACHED-TO"),
+                    ("mount", "MOUNT"),
+                    ("created_at", "CREATED"),
+                ],
+            )
+        return 0
+    if action in {"inspect", "show"}:
+        data = backend.volume_get(args.name)
+        if args.output == "json":
+            _emit_json(data)
+        else:
+            attachments = data.get("attachments") or []
+            _emit_kv(
+                [
+                    ("name", data.get("name")),
+                    ("source", data.get("path")),
+                    ("node", data.get("node")),
+                    ("shared", data.get("shared")),
+                    ("exists", data.get("exists")),
+                    ("size_hint", data.get("size_hint") or "-"),
+                    ("disk_usage", _human_bytes(data.get("disk_usage_bytes"))),
+                    (
+                        "filesystem_free",
+                        _human_bytes((data.get("filesystem") or {}).get("free_bytes"))
+                        if data.get("filesystem")
+                        else "-",
+                    ),
+                    ("created_at", data.get("created_at")),
+                    (
+                        "attachments",
+                        [
+                            f"{row['instance']} -> {row['mount_path']}"
+                            for row in attachments
+                        ]
+                        or "-",
+                    ),
+                ]
+            )
+        return 0
+    if action == "attach":
+        instance = args.instance or args.instance_opt
+        if not instance:
+            raise CliError("volume attach needs an instance: mvm volume attach NAME INSTANCE")
+        result = backend.volume_attach(
+            args.name, instance, args.path,
+            no_restart=args.no_restart, shared=bool(getattr(args, "shared", False)),
+        )
+        if args.output == "json":
+            _emit_json(result)
+        else:
+            print(
+                f"attached volume {result['volume']} to {result['instance']}"
+                f" at {result['mount_path']} ({result['mp']} on {result['node']})"
+            )
+            if result.get("restarted"):
+                print("  container was stopped, mount added and started again")
+            if result.get("moved_from"):
+                moved = ", ".join(item["instance"] for item in result["moved_from"])
+                print(f"  moved from: {moved}")
+            if result.get("shared"):
+                print("  shared: other containers keep this volume mounted")
+        return 0
+    if action == "detach":
+        instance = args.instance or args.instance_opt
+        result = backend.volume_detach(
+            args.name, instance, no_restart=args.no_restart
+        )
+        if args.output == "json":
+            _emit_json(result)
+        else:
+            print(
+                f"detached volume {result['volume']} from {result['instance']}"
+                f" ({result['mp']} on {result['node']})"
+            )
+            if result.get("restarted"):
+                print("  container was stopped, mount removed and started again")
+        return 0
+    if action in {"rm", "remove"}:
+        result = backend.volume_remove(args.name, force=args.force, keep=args.keep_directory)
+        if args.output == "json":
+            _emit_json(result)
+        else:
+            note = "directory kept" if not result.get("directory_removed") else "directory removed"
+            print(f"removed volume {result['name']} ({note})")
+        return 0
+    raise CliError(f"unknown volume action: {action}")
+
+
+def cmd_reconcile(cfg: dict[str, Any], args: argparse.Namespace) -> int:
+    backend = get_backend(cfg)
+    report = backend.reconcile(fix=args.fix)
+    if args.output == "json":
+        _emit_json(report)
+    else:
+        counts = report.get("counts", {})
+        print(
+            f"reconcile local_node={report.get('local_node')}"
+            f" nodes={report.get('nodes')} fix={report.get('fix')}"
+            f" db_instances={counts.get('db_instances')} pve_guests={counts.get('pve_guests')}"
+        )
+        if report.get("pve_error"):
+            print(f"  pve error: {report['pve_error']}")
+        sections = [
+            ("DB-only (owned but missing on any node)", report.get("db_only") or []),
+            ("Proxmox-only mvm-named orphans", report.get("pve_only") or []),
+            ("State drift", report.get("state_drift") or []),
+            ("Node drift", report.get("node_drift") or []),
+            ("Stale GPU leases", report.get("stale_gpu_leases") or []),
+            ("Stale volume attachments", report.get("stale_volume_attachments") or []),
+            ("Missing volume directories", report.get("missing_volume_dirs") or []),
+        ]
+        for title, rows in sections:
+            print(f"\n{title}: {len(rows)}")
+            for row in rows:
+                print(f"  - {json.dumps(row, default=str)}")
+        ignored = report.get("ignored") or []
+        print(f"\nUnowned containers ignored: {len(ignored)}")
+        for row in ignored:
+            print(
+                f"  - vmid {row['vmid']} {row['name']!r} @ {row['node']}"
+                f" ({row['status']}) -> not mvm-managed, left untouched"
+            )
+        fixed = report.get("fixed") or []
+        if report.get("fix"):
+            print(f"\nFixed: {len(fixed)}")
+            for row in fixed:
+                print(f"  - {json.dumps(row, default=str)}")
+        print(
+            f"\nSummary: drift={'yes' if report.get('drift') else 'no'}"
+            f" fixed={counts.get('fixed', 0)}"
+        )
+    return 0
+
+
+def cmd_operations(cfg: dict[str, Any], args: argparse.Namespace) -> int:
+    backend = get_backend(cfg)
+    rows = backend.operations(args.limit)
+    if args.output == "json":
+        _emit_json(rows)
+    else:
+        _emit_table(
+            rows,
+            [
+                ("id", "ID"),
+                ("ts", "TIMESTAMP"),
+                ("action", "ACTION"),
+                ("target", "TARGET"),
+                ("result", "RESULT"),
+                ("detail", "DETAIL"),
+            ],
+        )
+    return 0
+
+
+def cmd_api_serve(cfg: dict[str, Any], args: argparse.Namespace) -> int:
+    from .api import serve
+
+    require_root()
+    serve(cfg, host=args.host, port=args.port)
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# argument parsing
+# ---------------------------------------------------------------------------
+
+def build_parser() -> argparse.ArgumentParser:
+    common = argparse.ArgumentParser(add_help=False)
+    # SUPPRESS so a subcommand does not clobber a global "-o json" given before
+    # the subcommand.  Both "mvm -o json list" and "mvm list -o json" work.
+    common.add_argument(
+        "-o",
+        "--output",
+        choices=["table", "json"],
+        default=argparse.SUPPRESS,
+        dest="output",
+        help="output format (default: table)",
+    )
+
+    parser = argparse.ArgumentParser(
+        prog="mvm",
+        description="mvm - managed virtual environment control plane for Proxmox VE",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "examples:\n"
+            "  mvm nodes\n"
+            "  mvm profile list && mvm gpu list\n"
+            "  mvm create dev1 --profile standard --volume data:/workspace\n"
+            "  mvm create dev1 --profile gpu --gpu nvidia-gpu0 --dry-run\n"
+            "  mvm list\n"
+            "  mvm enter 301            # any container: mvm instance, PVE name or VMID\n"
+            "  mvm exec my-container -- hostname\n"
+            "  mvm volume create data && mvm volume attach data dev1\n"
+            "  mvm reconcile --fix\n"
+        ),
+    )
+    parser.add_argument("--version", action="version", version=f"mvm {__version__}")
+    parser.add_argument("--config", default=None, help="config file path")
+    parser.add_argument(
+        "-o",
+        "--output",
+        choices=["table", "json"],
+        default="table",
+        help="output format (default: table)",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=["api", "direct"],
+        default=None,
+        help="override config mode for this invocation",
+    )
+    sub = parser.add_subparsers(dest="command", metavar="COMMAND")
+
+    create = sub.add_parser("create", parents=[common], help="create an instance")
+    create.add_argument("name")
+    create.add_argument("--profile", required=True, help="resource profile name")
+    create.add_argument("--template", default=None, help="template volume ID or filename")
+    create.add_argument(
+        "--volume", action="append", metavar="NAME:PATH",
+        help="attach a persistent volume (repeatable)",
+    )
+    create.add_argument(
+        "--gpu", nargs="?", const="auto", default=None, metavar="ID",
+        help="attach a GPU (optional id/lease id, default: any available)",
+    )
+    create.add_argument("--cores", type=int, default=None)
+    create.add_argument("--memory", type=int, default=None, metavar="MB")
+    create.add_argument("--ip", default=None, help="'dhcp', 'manual' or CIDR (default from config)")
+    create.add_argument("--onboot", action="store_true", default=None)
+    create.add_argument("--no-start", action="store_true", help="create but do not start")
+    create.add_argument("--tags", default=None)
+    create.add_argument("--dry-run", action="store_true", help="print the argv, do nothing")
+    create.set_defaults(func=cmd_create)
+
+    for name in ("list", "ls"):
+        listing = sub.add_parser(name, parents=[common], help="list mvm instances")
+        listing.set_defaults(func=cmd_list)
+
+    nodes = sub.add_parser("nodes", parents=[common], help="cluster nodes and capacity")
+    nodes.set_defaults(func=cmd_nodes)
+
+    guests = sub.add_parser("guests", parents=[common],
+                            help="all cluster guests (mvm-owned and infra)")
+    guests.set_defaults(func=cmd_guests)
+
+    inspect = sub.add_parser("inspect", parents=[common], aliases=["show"],
+                             help="show one instance")
+    inspect.add_argument("name")
+    inspect.set_defaults(func=cmd_inspect)
+
+    for action in ("start", "stop", "restart"):
+        power = sub.add_parser(action, parents=[common], help=f"{action} an instance")
+        power.add_argument("name")
+        power.set_defaults(func=cmd_power(action))
+
+    destroy = sub.add_parser("destroy", parents=[common], aliases=["rm"],
+                             help="destroy an mvm-owned instance")
+    destroy.add_argument("name")
+    destroy.add_argument("--force", action="store_true", help="purge backup/replication jobs")
+    destroy.add_argument("--dry-run", action="store_true", help="print the argv, do nothing")
+    destroy.set_defaults(func=cmd_destroy)
+
+    enter = sub.add_parser("enter", parents=[common],
+                           help="interactive console for any guest (pct enter)")
+    enter.add_argument("guest", help="mvm instance name, PVE hostname, or VMID")
+    enter.add_argument("--dry-run", action="store_true",
+                       help="only resolve the guest and print the pct argv")
+    enter.set_defaults(func=cmd_enter)
+
+    shell = sub.add_parser("shell", parents=[common],
+                           help="alias of enter (managed instances)")
+    shell.add_argument("guest", help="mvm instance name, PVE hostname, or VMID")
+    shell.add_argument("--dry-run", action="store_true")
+    shell.set_defaults(func=cmd_enter)
+
+    execute = sub.add_parser("exec", parents=[common],
+                             help="run a command in any guest (mvm instance or infra)")
+    execute.add_argument("guest", help="mvm instance name, PVE hostname, or VMID")
+    execute.add_argument("--timeout", type=int, default=120)
+    execute.add_argument("command", nargs=argparse.REMAINDER)
+    execute.set_defaults(func=cmd_exec)
+
+    logs = sub.add_parser("logs", parents=[common], help="container journal logs")
+    logs.add_argument("guest")
+    logs.add_argument("--lines", type=int, default=100)
+    logs.set_defaults(func=cmd_logs)
+
+    gpu = sub.add_parser("gpu", help="GPU inventory")
+    gpu_sub = gpu.add_subparsers(dest="gpu_command", metavar="ACTION")
+    gpu_list = gpu_sub.add_parser("list", parents=[common], help="list GPUs and leases")
+    gpu_list.set_defaults(func=cmd_gpu_list)
+
+    volume = sub.add_parser("volume", help="persistent volume management")
+    volume_sub = volume.add_subparsers(dest="volume_action", metavar="ACTION")
+    volume_create = volume_sub.add_parser("create", parents=[common], help="create a volume")
+    volume_create.add_argument("name")
+    volume_create.add_argument("--size-hint", default="")
+    volume_create.set_defaults(func=cmd_volume)
+    volume_adopt = volume_sub.add_parser(
+        "adopt", parents=[common],
+        help="register an existing directory as a volume (no copy)",
+    )
+    volume_adopt.add_argument("source", help="name under volumes_root, or an absolute path")
+    volume_adopt.add_argument("--name", default="", help="volume name (default: basename)")
+    volume_adopt.add_argument("--size-hint", default="")
+    volume_adopt.set_defaults(func=cmd_volume)
+    volume_list = volume_sub.add_parser("ls", parents=[common], aliases=["list"],
+                                        help="list volumes")
+    volume_list.set_defaults(func=cmd_volume)
+    volume_inspect = volume_sub.add_parser("inspect", parents=[common], aliases=["show"],
+                                           help="show a volume")
+    volume_inspect.add_argument("name")
+    volume_inspect.set_defaults(func=cmd_volume)
+    volume_attach = volume_sub.add_parser("attach", parents=[common],
+                                          help="attach a volume (defaults to /workspace)")
+    volume_attach.add_argument("name")
+    volume_attach.add_argument("instance", nargs="?", default=None,
+                               help="instance to attach to (positional)")
+    volume_attach.add_argument("--instance", dest="instance_opt", default=None,
+                               help=argparse.SUPPRESS)
+    volume_attach.add_argument("--path", default=None,
+                               help="mount path (default: /workspace, configurable)")
+    volume_attach.add_argument("--no-restart", action="store_true",
+                               help="refuse instead of restarting a running container")
+    volume_attach.add_argument("--shared", action="store_true",
+                               help="keep other attachments in place (mount the same"
+                                    " volume into several containers)")
+    volume_attach.set_defaults(func=cmd_volume)
+    volume_detach = volume_sub.add_parser("detach", parents=[common],
+                                          help="detach a volume (instance inferred)")
+    volume_detach.add_argument("name")
+    volume_detach.add_argument("instance", nargs="?", default=None)
+    volume_detach.add_argument("--instance", dest="instance_opt", default=None,
+                               help=argparse.SUPPRESS)
+    volume_detach.add_argument("--no-restart", action="store_true")
+    volume_detach.set_defaults(func=cmd_volume)
+    volume_rm = volume_sub.add_parser("rm", parents=[common], aliases=["remove"],
+                                      help="remove a volume")
+    volume_rm.add_argument("name")
+    volume_rm.add_argument("--force", action="store_true", help="delete non-empty directory")
+    volume_rm.add_argument("--keep-directory", action="store_true")
+    volume_rm.set_defaults(func=cmd_volume)
+
+    profile = sub.add_parser("profile", help="resource profiles")
+    profile_sub = profile.add_subparsers(dest="profile_action", metavar="ACTION")
+    profile_list = profile_sub.add_parser("list", parents=[common], help="list profiles")
+    profile_list.set_defaults(func=cmd_profile_list)
+
+    reconcile = sub.add_parser("reconcile", parents=[common],
+                               help="compare database with live Proxmox state")
+    reconcile.add_argument("--fix", action="store_true",
+                           help="release stale leases and mark missing instances LOST")
+    reconcile.set_defaults(func=cmd_reconcile)
+
+    operations = sub.add_parser("operations", parents=[common],
+                                help="show the operations log")
+    operations.add_argument("-n", "--limit", type=int, default=50)
+    operations.set_defaults(func=cmd_operations)
+
+    api = sub.add_parser("api", help="REST API")
+    api_sub = api.add_subparsers(dest="api_action", metavar="ACTION")
+    api_serve = api_sub.add_parser("serve", help="run the REST API")
+    api_serve.add_argument("--host", default=None)
+    api_serve.add_argument("--port", type=int, default=None)
+    api_serve.set_defaults(func=cmd_api_serve)
+
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not getattr(args, "func", None):
+        parser.print_help()
+        return 2
+
+    try:
+        cfg = load_config(args.config or default_config_path())
+        if getattr(args, "mode", None):
+            cfg["mode"] = args.mode
+    except ConfigError as exc:
+        print(f"mvm: error: {exc}", file=sys.stderr)
+        return 1
+
+    try:
+        return int(args.func(cfg, args) or 0)
+    except ApiClientError as exc:
+        print(f"mvm: API error {exc.status}: {exc}", file=sys.stderr)
+        return 1
+    except (
+        CliError,
+        ProvisionError,
+        VolumeError,
+        DbError,
+        PveError,
+        ConfigError,
+        gpu_mod.GpuError,
+        ValueError,
+        TypeError,
+    ) as exc:
+        print(f"mvm: error: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("mvm: interrupted", file=sys.stderr)
+        return 130
+    except BrokenPipeError:
+        return 0
+
+
+if __name__ == "__main__":  # pragma: no cover
+    sys.exit(main())

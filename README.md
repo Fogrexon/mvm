@@ -1,0 +1,363 @@
+# mvm — managed virtual environment control plane
+
+`mvm` (v0.2.0) manages unprivileged LXC containers across a Proxmox VE cluster.
+It owns the full lifecycle (`create / start / stop / restart / destroy`), node
+placement, resource profiles, persistent volumes, GPU leases, reconciliation with
+live Proxmox state, a SQLite state database and a small bearer-token REST API.
+It also gives you a keyless way into **any** container on the node — mvm-managed
+or hand-managed infra — with `mvm enter` / `mvm exec` (no sshd, no guest keys).
+
+The implementation is Python 3 standard library only; PyYAML is the single
+third-party dependency. It talks to Proxmox exclusively through `pct`, `pvesm`
+and `pvesh` — it never edits `/etc/pve`, storage configuration or container
+config files.
+
+```
+/opt/mvm/
+├── README.md                 this file
+├── config.yaml               reference config (installed to /etc/mvm/config.yaml)
+├── mvm-api.service           systemd unit (installed to /etc/systemd/system/)
+├── bin/mvm                   CLI wrapper (installed to /usr/local/bin/mvm)
+└── mvm/                      the Python package
+    ├── __main__.py           python3 -m mvm
+    ├── config.py             YAML config, node pool, token handling
+    ├── db.py                 SQLite schema, node migration
+    ├── pve.py                node-aware pct / pvesm / pvesh adapter
+    ├── profiles.py           resource profiles
+    ├── gpu.py                per-node GPU inventory + safe attach plans
+    ├── volumes.py            persistent volumes, move/restart semantics
+    ├── provision.py          placement, lifecycle, guest resolution
+    ├── reconcile.py          cluster-wide DB ↔ Proxmox drift report and --fix
+    ├── api.py                ThreadingHTTPServer REST API
+    └── cli.py                argparse CLI (api or direct backend)
+```
+
+Installed paths:
+
+| Path | Purpose |
+| --- | --- |
+| `/opt/mvm` | package (root-owned) |
+| `/usr/local/bin/mvm` | thin wrapper: `PYTHONPATH=/opt/mvm python3 -m mvm` |
+| `/etc/mvm/config.yaml` | configuration |
+| `/etc/mvm/token` | API bearer token, mode `0600`, generated on first use |
+| `/etc/systemd/system/mvm-api.service` | API service (root, `Type=simple`, restart on failure) |
+| `/var/lib/mvm/mvm.db` | SQLite state (mode `0600`) |
+| `/var/lib/mvm/volumes/` | default volumes root |
+
+## Architecture
+
+Two layers of truth:
+
+* **Proxmox is the source of truth for what exists.** Guests are read from the
+  cluster API (`pvesh get /cluster/resources --type vm`), node capacity from
+  `pvesh get /nodes`, storage from `pvesh get /nodes/{node}/storage`.
+* **The mvm database is the source of truth for ownership and leases.** Each
+  `instances` row records the node it was placed on; `destroy` refuses anything
+  not recorded in `instances`; GPU leases and volume attachments live only in
+  SQLite.
+
+`Provisioner` builds a complete *plan* before touching anything: node placement,
+VMID allocation, the exact create argv, GPU device options and volume mount
+points. `--dry-run` prints that plan and exits without DB writes or Proxmox
+calls. Every mutating operation appends a row to `operations` (action, target,
+node, result, detail including the executed argv).
+
+### Multi-node model
+
+* The placement pool is every node from `pvesh get /nodes` (`nodes: auto`) or the
+  explicit `nodes:` list. `node: X` is a backwards-compatible single-node alias.
+* **Placement** filters out offline nodes, nodes without the rootfs/template
+  storage, nodes that cannot fit the requested cores/memory/disk (with
+  configurable reserves), and (for GPU requests) nodes without a matching GPU.
+  Remaining candidates are scored by proportional free capacity
+  (`0.5*free_cpu + 0.3*free_mem + 0.2*free_disk` by default) and the best wins.
+  With exactly one online node this trivially selects it.
+* **All lifecycle operations are routed to the instance's own node** from the
+  `node` column: start/stop/restart/exec/destroy/config, volume `mp` changes.
+* **Dispatch**: on the local node (`hostname`) mvm uses `pct`; on remote nodes it
+  uses the cluster API (`pvesh create /nodes/{node}/lxc/{vmid}/status/start`,
+  `pvesh delete /nodes/{node}/lxc/{vmid}`, ...). Remote calls are real node-scoped
+  API calls, not local shortcuts.
+* **Interactive access limitation**: `pct exec`/`pct enter`/`journalctl` have no
+  remote API equivalent, so `mvm enter`, `mvm shell`, `mvm exec` and `mvm logs`
+  work for guests on the **local node** and refuse with an explicit error for
+  guests on a remote node (run mvm on that node, or add a node-local agent).
+  Plain lifecycle operations on remote nodes still work through the API.
+* **Storage locality**: the LXC template must exist on the target node's
+  `storage.templates` storage (per-node `local` storage is not shared); placement
+  checks this per node.
+* **GPU**: on the local node device nodes are inspected directly (majors/minors
+  from `stat`). On remote nodes GPU presence is detected via
+  `pvesh get /nodes/{node}/hardware/pci` (vendor 10de/1002, display classes) and
+  attachment uses configured device-path candidates; PVE resolves major/minor
+  and the exact cgroup allowlist on the owning node at container start. The plan
+  says so (`resolved_on_node: true`) and dry runs warn about it.
+
+### How a second node joins
+
+On the new host install Proxmox, set a unique hostname, then join the existing
+cluster (e.g. `pvecm add <existing-node-ip>` on the new node, or
+`pvecm create`/`pvecm add` depending on direction), copy `mvm-base.tar.zst` into
+that node's `local` template storage, and make sure `local-lvm` (or whatever
+`storage.rootfs` names) exists there. No mvm config change is needed with
+`nodes: auto`: on the next `pvesh get /nodes` poll the node appears in the pool,
+placement starts scoring it, and new instances may be created there. Existing
+instances are untouched (they stay on their recorded node). If a node is
+reachable but should never host mvm guests, set `nodes: [pve1]` instead of
+`auto`. `mvm nodes` shows each node's capacity, guest count, GPU availability and
+whether placement will use it.
+
+### Database schema
+
+```sql
+instances(name PK, vmid UNIQUE, profile, template, gpu_id, gpu_mode,
+          created_at, state, tags, node)
+volumes(name PK, path, size_hint, created_at, node)
+volume_attachments(volume, instance, mount_path, PRIMARY KEY(volume, instance))
+gpu_leases(gpu_id PK, instance, mode, acquired_at)
+operations(id PK, ts, action, target, result, detail)
+```
+
+Older databases are migrated in place: `node` columns are added and existing
+rows are backfilled with the configured/only node on first use. GPU lease ids are
+`<node>:<gpu-id>` (e.g. `pve1:nvidia-gpu0`); pre-multi-node leases are
+prefixed automatically.
+
+## Security invariants
+
+1. **Unprivileged containers by default.** Every profile sets
+   `unprivileged: true`; `pct create` always receives `--unprivileged 1`.
+2. **Never a wildcard device allow.** GPU attachment produces one
+   `lxc.cgroup2.devices.allow: c <major>:<minor> rwm` line per device node and
+   one bind mount per device node; `gpu.assert_allowlist_safe()` rejects anything
+   that is not an exact device pair, so `a` or `*:*` can never be emitted.
+3. **Destroy is ownership-checked.** `destroy` requires a row in `instances` and
+   re-checks that the live container at that VMID/node still has the `mvm-`
+   hostname prefix (protects against VMID reuse). `reconcile --fix` never
+   destroys anything.
+4. **Volume locality is enforced.** A directory volume can only be attached to a
+   container on the node that owns the directory. Cross-node attach fails with a
+   clear error unless `volumes_shared: true` declares a shared filesystem at the
+   same path on every node. mvm never copies or moves volume data.
+5. **No shell.** All Proxmox invocations receive argv lists.
+6. **No sshd requirement for access.** `enter`/`exec` use `pct enter`/`pct exec`
+   through the privileged local socket; no guest ssh, keys or password needed.
+7. **GPU leases** default to `exclusive` (one holder at a time, per node id).
+
+### PVE 9 device passthrough note
+
+On PVE 9, `pct create`/`pct set` validate options against the PVE API schema and
+reject raw `lxc.mount.entry` / `lxc.cgroup2.*` options, and `/etc/pve` is outside
+this component's write scope. mvm therefore applies GPU devices with PVE 9's
+native `--devN path=/dev/...,mode=...` passthrough, which internally writes
+exactly the per-device allowlist and binds the device node into the container at
+startup. `gpu.plan_attach()` still produces the canonical `lxc.mount.entry` /
+allowlist lines and every dry run prints them, so the intended configuration is
+auditable. Volume attachment uses `mp[n]` with a host directory, which PVE renders
+as an `lxc.mount.entry` bind mount at start; volume directories are chowned to
+`volume_uid:volume_gid` (default `100000:100000`) for unprivileged containers.
+
+## Configuration
+
+`/etc/mvm/config.yaml` — every key is optional; defaults live in
+`mvm/config.py`. The installed reference config documents each key. The most
+important ones:
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `nodes` | `auto` | placement pool: `auto`, a node name, or a list |
+| `node` | — | legacy alias: single node, discovery disabled |
+| `mode` | `api` | CLI backend: `api` (fallback to direct) or `direct` |
+| `db_path` | `/var/lib/mvm/mvm.db` | SQLite state |
+| `token_file` | `/etc/mvm/token` | API bearer token, `0600` |
+| `api.host` / `api.port` | `127.0.0.1` / `8787` | API bind address |
+| `storage.rootfs` | `local-lvm` | storage for instance rootfs |
+| `storage.templates` | `local` | storage holding the LXC template |
+| `template` | `local:vztmpl/mvm-base.tar.zst` | default LXC template |
+| `vmid_pool.start` / `.end` | `350` / `399` | VMID allocation range owned by mvm |
+| `instance_prefix` | `mvm-` | hostname prefix marking managed guests |
+| `volumes_root` | `/var/lib/mvm/volumes` | persistent volume root |
+| `volume_node` | local node | node that owns `volumes_root` |
+| `volumes_shared` | `false` | allow cross-node attach on a shared filesystem |
+| `volume_default_mount` | `/workspace` | default mount path for `volume attach` |
+| `placement.reserve_mem_mb` / `_disk_gb` | `512` / `2` | headroom kept free |
+| `placement.weights` | 0.5/0.3/0.2 | CPU/memory/disk scoring weights |
+| `network.bridge` | `vmbr0` | container bridge |
+| `network.default_ip` | `dhcp` | `--ip` fallback: `dhcp`, `manual`, or CIDR |
+| `gpu.mode` | `exclusive` | `exclusive` or `shared` |
+| `gpu.device_mode` | `0666` | device node mode inside the container |
+| `gpu.vendors.*.candidates` / `globs` | — | local inventory sources (stat'ed) |
+
+Profiles (`profiles:`): `lightweight` 2c/2G, `standard` 4c/8G, `heavy` 8c/24G,
+`gpu` 8c/24G + 1 GPU, `xl` 16c/48G. Each defines `cores`, `memory_mb`,
+`swap_mb`, `disk_gb`, `gpu`, `unprivileged`, `features`, `description`.
+
+### Token
+
+On API startup (and on `mvm api serve`) `/etc/mvm/token` is generated with
+`secrets.token_hex(32)` if missing and forced to mode `0600`. Rotate by deleting
+the file and restarting `mvm-api`.
+
+## REST API
+
+`mvm-api.service` runs `mvm api serve` as root on `127.0.0.1:8787`.
+All endpoints require `Authorization: Bearer $(sudo cat /etc/mvm/token)`.
+Responses are JSON; errors use a non-200 status and `{"error": "..."}`.
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/v1/health` | service, nodes, PVE reachability, DB counts |
+| GET | `/v1/nodes` | per-node capacity, guests, GPUs, storages, placement flag |
+| GET | `/v1/gpus` | GPU inventory (per node) + leases |
+| GET | `/v1/profiles` | resource profiles |
+| GET | `/v1/guests` | all cluster guests with mvm ownership flag |
+| POST | `/v1/exec` | exec in any guest (`{"guest":"301","command":["hostname"]}`) |
+| POST | `/v1/instances` | create (`dry_run` supported; response includes node) |
+| GET | `/v1/instances` | list owned instances (includes node) |
+| GET | `/v1/instances/{name}` | inspect (DB + live config + node) |
+| DELETE | `/v1/instances/{name}` | destroy (`?dry_run=true`, `?force=true`) |
+| POST | `/v1/instances/{name}/start` | start |
+| POST | `/v1/instances/{name}/stop` | stop |
+| POST | `/v1/instances/{name}/restart` | restart |
+| POST | `/v1/instances/{name}/exec` | exec in a managed instance |
+| POST | `/v1/volumes` | create volume (size is metadata only) |
+| GET | `/v1/volumes` | list volumes |
+| GET | `/v1/volumes/{name}` | inspect volume (source, usage, attachments) |
+| DELETE | `/v1/volumes/{name}` | remove (`?force=true`, `?keep_directory=true`) |
+| POST | `/v1/volumes/{name}/attach` | attach (`instance`, optional `mount_path`, `no_restart`) |
+| POST | `/v1/volumes/{name}/detach` | detach (`instance` optional, `no_restart`) |
+| POST | `/v1/reconcile` | drift report (`{"fix": true}` for fixes) |
+| GET | `/v1/operations?limit=N` | operations log |
+
+Examples:
+
+```sh
+TOKEN=$(sudo cat /etc/mvm/token)
+H="Authorization: Bearer $TOKEN"
+
+curl -s -H "$H" http://127.0.0.1:8787/v1/health | python3 -m json.tool
+curl -s -H "$H" http://127.0.0.1:8787/v1/nodes
+
+curl -s -X POST -H "$H" -H 'Content-Type: application/json' \
+  -d '{"guest":"301","command":["hostname"]}' \
+  http://127.0.0.1:8787/v1/exec
+
+curl -s -X POST -H "$H" -H 'Content-Type: application/json' \
+  -d '{"name":"dev1","profile":"standard"}' \
+  http://127.0.0.1:8787/v1/instances
+```
+
+## CLI
+
+`mvm` is a thin wrapper (`/usr/local/bin/mvm`). It talks to the API when
+`mode: api` and the API is reachable, otherwise it operates directly and says so
+on stderr. Direct operation needs `sudo`; `mvm --help`, `--version` and
+`profile list` do not.
+
+```sh
+mvm --version
+mvm nodes                     # capacity / guests / GPUs / placement per node
+mvm guests                    # every cluster guest, with mvm ownership flag
+mvm profile list
+mvm gpu list                  # per-node GPU inventory and leases
+mvm gpu list -o json
+
+# keys / volumes (positional instance, /workspace default)
+mvm volume create data
+mvm volume attach data myinst              # running CT is stopped, mounted, started
+mvm volume attach data myinst --path /data
+mvm volume attach data otherinst           # moves it: detaches from myinst first
+mvm volume detach data                     # instance inferred
+mvm volume detach data myinst --no-restart # refuse instead of cycling
+mvm volume ls                              # NAME SIZE NODE ATTACHED-TO MOUNT CREATED
+mvm volume inspect data
+mvm volume rm data --force
+
+# lifecycle / placement
+mvm create dev1 --profile standard --volume data:/workspace
+mvm create gpu1 --profile gpu --gpu nvidia-gpu0
+mvm create dev2 --profile lightweight --dry-run   # prints placement + pct argv
+mvm list                      # includes NODE column
+mvm inspect dev1
+mvm start dev1 && mvm stop dev1 && mvm restart dev1
+mvm destroy dev1 --dry-run && mvm destroy dev1
+
+# access: no ssh, works for mvm instances and infra containers
+mvm enter 301                 # pct enter, any guest by vmid
+mvm enter my-container           # ... or by PVE hostname
+mvm enter dev1 --dry-run      # resolve only, print the pct argv
+mvm shell dev1                # alias of enter
+mvm exec my-container -- hostname
+mvm exec 301 -- uname -a
+mvm logs 301 --lines 200
+
+mvm reconcile                 # cluster-wide drift report
+mvm reconcile --fix
+mvm operations -n 20
+mvm api serve                 # normally run by systemd
+```
+
+Global options: `-o table|json`, `--config PATH`, `--mode api|direct`.
+`--dry-run` on `create`/`destroy` prints the exact argv it would run, including
+the selected node, placement score, skipped nodes with reasons, and the GPU
+allowlist when applicable.
+
+### Volume ergonomics details
+
+* `volume attach` defaults the mount path to `volume_default_mount`
+  (`/workspace`).
+* Attaching a volume that is attached elsewhere automatically detaches it first,
+  then attaches it to the new instance (reported as `moved from`).
+* PVE cannot hot-remove or hot-add a container mount point, so attach/detach on a
+  **running** instance stops it, applies the `mp[n]` change and starts it again,
+  reporting `restarted: true`. If the start fails, the config change is rolled
+  back, the container is started again, and the command fails loudly with both
+  errors. `--no-restart` refuses instead of cycling a running container.
+* Volume sizes are metadata only; enforce quotas with filesystem/storage
+  policy. `volume inspect` shows the source directory, node, on-disk usage and
+  free space.
+
+## Reconciliation semantics
+
+`mvm reconcile` compares the database with the whole cluster:
+
+* **DB-only** — owned but absent from every node. `--fix` marks `state=LOST`.
+* **Proxmox-only mvm-named orphans** — guests that both carry the `mvm-`
+  hostname prefix **and** sit inside `vmid_pool` but are not owned by mvm.
+  Reported only; never touched.
+* **Ignored** — every other guest (e.g. the hand-managed infra containers
+  301-308 and the `mvm-base` template container at vmid 900, which is outside the
+  pool). Listed for visibility, never touched, and does not count as drift.
+* **State drift** — cached `state` differs from live status; `--fix` refreshes.
+* **Node drift** — the guest moved to another node; `--fix` updates the recorded
+  node.
+* **Stale GPU leases** — instance vanished or moved to another node than the
+  leased GPU; `--fix` releases them.
+* **Stale volume attachments** — instance vanished; rows are dropped only when
+  the instance is gone from the database entirely.
+* **Missing volume directories** — DB volume whose directory is gone (checked
+  where the path is stat-able, i.e. the local/shared filesystem).
+
+Proxmox guests are never deleted by reconcile.
+
+## Service management
+
+```sh
+sudo systemctl status mvm-api
+sudo systemctl restart mvm-api
+sudo journalctl -u mvm-api -f
+```
+
+## Operational notes
+
+* The API binds to `127.0.0.1` by default; expose it only through a protected
+  proxy.
+* `pct`, `pvesm`, `pvesh`, `journalctl` are called with absolute paths under
+  `/usr/{s,}bin`; when the caller is not root, commands are prefixed with
+  `sudo -n` (never prompts).
+* `mvm create` refuses duplicate names, duplicate live hostnames and duplicate
+  VMIDs, and skips VMIDs used by Proxmox even outside the DB.
+* If create succeeds but start fails, the instance is already recorded in the
+  database (state `stopped`) so it can be inspected, started or destroyed.
+* GPU lease ids are node-qualified (`node:gpu-id`) so the same GPU model on two
+  nodes never collides.

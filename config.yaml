@@ -1,0 +1,158 @@
+# mvm control plane configuration
+# Installed at /etc/mvm/config.yaml. Partial files are fine: every key falls
+# back to a built-in default (see mvm/config.py).
+
+# Placement pool. "auto" discovers every node in the cluster via
+# `pvesh get /nodes`; a list restricts placement to those nodes.
+# Legacy alias: `node: pve-a` means nodes: [pve-a] (single node, no discovery).
+nodes: auto
+
+db_path: /var/lib/mvm/mvm.db
+token_file: /etc/mvm/token
+
+# api  -> CLI prefers the REST API and falls back to direct mode when it is down
+# direct -> CLI always operates on Proxmox/SQLite locally (requires root)
+mode: api
+
+api:
+  host: 127.0.0.1
+  port: 8787
+  max_body_bytes: 1048576
+
+storage:
+  rootfs: local-lvm      # lvmthin, instance rootfs
+  templates: local       # dir storage holding vztmpl
+  backups: pve-backup    # dir storage for backups
+
+# Template used for new instances. The Lead provides mvm-base.tar.zst in
+# /var/lib/vz/template/cache/ (volume ID local:vztmpl/mvm-base.tar.zst).
+template: local:vztmpl/mvm-base.tar.zst
+template_name: mvm-base.tar.zst
+
+# VMID pool owned by mvm. Proxmox guests outside this range are never touched.
+# Infra containers 301-308 are hand-managed; keep the mvm pool clear of them.
+vmid_pool:
+  start: 350
+  end: 399
+
+# Hostname prefix used to mark managed guests: mvm-<name>
+instance_prefix: mvm-
+
+volumes_root: /var/lib/mvm/volumes
+# Node that physically owns volumes_root. Empty = the node mvm runs on.
+volume_node: ""
+# Directory volumes are node-local. Set true only when volumes_root is a shared
+# filesystem mounted at the same path on every node; cross-node attach is
+# refused otherwise (mvm never moves data).
+volumes_shared: false
+volume_default_mount: /workspace
+# Unprivileged containers map container root to host uid 100000; volume
+# directories are chowned to this mapping so they are writable in the guest.
+volume_uid: 100000
+volume_gid: 100000
+
+network:
+  bridge: vmbr0
+  default_ip: dhcp      # 'dhcp', 'manual' or a CIDR used when --ip is omitted
+  gateway: ""
+  nameserver: ""
+  firewall: 0
+
+defaults:
+  ostype: debian
+  swap_mb: 512
+  features: nesting=1,keyctl=1
+  onboot: 0
+  start: true
+  # Optional host path to an authorized_keys file injected at create time.
+  ssh_public_keys: ""
+
+placement:
+  # Headroom kept free on the chosen node.
+  reserve_mem_mb: 512
+  reserve_disk_gb: 2
+  # Score = w_cpu*free_cpu_ratio + w_mem*free_mem_ratio + w_disk*free_disk_ratio
+  weights:
+    cpu: 0.5
+    mem: 0.3
+    disk: 0.2
+
+gpu:
+  # exclusive: one instance may hold a GPU at a time (default)
+  # shared:    multiple instances may hold it (recorded as shared leases)
+  mode: exclusive
+  # Mode applied to the device node inside the container (PVE 9 --devN mode=).
+  device_mode: "0666"
+  vendors:
+    nvidia:
+      id: nvidia-gpu0
+      candidates:
+        - /dev/nvidia0
+        - /dev/nvidiactl
+        - /dev/nvidia-uvm
+        - /dev/nvidia-uvm-tools
+        - /dev/nvidia-modeset
+      globs:
+        - /dev/nvidia-caps/*
+        - /dev/dri/card*
+        - /dev/dri/renderD*
+      model_sources:
+        - /proc/driver/nvidia/gpus/*/information
+      pci_vendor: "10de"
+    amd:
+      id: amd-igpu0
+      candidates:
+        - /dev/kfd
+      globs:
+        - /dev/dri/card*
+        - /dev/dri/renderD*
+      model_sources:
+        - /sys/class/drm/card*/device/product_name
+      pci_vendor: "1002"
+
+profiles:
+  lightweight:
+    description: Small always-on services
+    cores: 2
+    memory_mb: 2048
+    swap_mb: 512
+    disk_gb: 8
+    gpu: false
+    unprivileged: true
+    features: nesting=1,keyctl=1
+  standard:
+    description: General purpose development container
+    cores: 4
+    memory_mb: 8192
+    swap_mb: 512
+    disk_gb: 20
+    gpu: false
+    unprivileged: true
+    features: nesting=1,keyctl=1
+  heavy:
+    description: CPU heavy workloads
+    cores: 8
+    memory_mb: 24576
+    swap_mb: 1024
+    disk_gb: 40
+    gpu: false
+    unprivileged: true
+    features: nesting=1,keyctl=1
+  gpu:
+    description: GPU workload (one GPU lease)
+    cores: 8
+    memory_mb: 24576
+    swap_mb: 1024
+    disk_gb: 40
+    gpu: true
+    unprivileged: true
+    features: nesting=1,keyctl=1
+  xl:
+    description: Very large workloads
+    cores: 16
+    memory_mb: 49152
+    swap_mb: 2048
+    disk_gb: 80
+    gpu: false
+    unprivileged: true
+    features: nesting=1,keyctl=1

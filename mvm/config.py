@@ -1,0 +1,338 @@
+"""Configuration loading for mvm.
+
+The canonical config lives at /etc/mvm/config.yaml.  The defaults below are
+merged underneath whatever the file provides, so a partial config is valid and
+future keys keep working.
+
+Node configuration supports three forms:
+
+* ``nodes: auto`` (default) - discover the placement pool from
+  ``pvesh get /nodes``.
+* ``nodes: [pve-a, pve-b]`` - explicit placement pool.
+* ``node: pve-a`` - legacy single-node alias, equivalent to ``nodes: [pve-a]``
+  with discovery disabled.
+"""
+
+from __future__ import annotations
+
+import copy
+import os
+import secrets
+from typing import Any
+
+import yaml
+
+DEFAULT_CONFIG_PATH = "/etc/mvm/config.yaml"
+
+DEFAULTS: dict[str, Any] = {
+    # Node placement pool. "auto" discovers every node in the cluster; a list
+    # restricts placement.  ``node:`` (legacy alias) means that single node.
+    "nodes": "auto",
+    "node": "",
+    "db_path": "/var/lib/mvm/mvm.db",
+    "token_file": "/etc/mvm/token",
+    # api: CLI prefers the REST API, falling back to direct operation.
+    # direct: CLI always operates locally (requires root).
+    "mode": "api",
+    "api": {
+        "host": "127.0.0.1",
+        "port": 8787,
+        "max_body_bytes": 1048576,
+    },
+    "storage": {
+        "rootfs": "local-lvm",
+        "templates": "local",
+        "backups": "pve-backup",
+    },
+    "template": "local:vztmpl/mvm-base.tar.zst",
+    "template_name": "mvm-base.tar.zst",
+    "vmid_pool": {"start": 350, "end": 399},
+    "instance_prefix": "mvm-",
+    "volumes_root": "/var/lib/mvm/volumes",
+    # Node that physically owns the volumes root.  Empty = the local node mvm
+    # runs on.  Set this when volumes_root is a shared filesystem.
+    "volume_node": "",
+    # Directory volumes are node-local.  Set true when volumes_root is a shared
+    # filesystem mounted at the same path on every node; cross-node attach is
+    # refused otherwise.
+    "volumes_shared": False,
+    "volume_default_mount": "/workspace",
+    # unprivileged containers map CT root -> host uid 100000 by default.
+    "volume_uid": 100000,
+    "volume_gid": 100000,
+    "network": {
+        "bridge": "vmbr0",
+        "default_ip": "dhcp",
+        "gateway": "",
+        "nameserver": "",
+        "firewall": 0,
+    },
+    "defaults": {
+        "ostype": "debian",
+        "swap_mb": 512,
+        "features": "nesting=1,keyctl=1",
+        "onboot": 0,
+        "start": True,
+        "ssh_public_keys": "",
+    },
+    "placement": {
+        "reserve_mem_mb": 512,
+        "reserve_disk_gb": 2,
+        "weights": {"cpu": 0.5, "mem": 0.3, "disk": 0.2},
+    },
+    "gpu": {
+        # exclusive: one instance at a time (default). shared: many at once.
+        "mode": "exclusive",
+        "device_mode": "0666",
+        "vendors": {
+            "nvidia": {
+                "id": "nvidia-gpu0",
+                "candidates": [
+                    "/dev/nvidia0",
+                    "/dev/nvidiactl",
+                    "/dev/nvidia-uvm",
+                    "/dev/nvidia-uvm-tools",
+                    "/dev/nvidia-modeset",
+                ],
+                "globs": ["/dev/nvidia-caps/*", "/dev/dri/card*", "/dev/dri/renderD*"],
+                "model_sources": ["/proc/driver/nvidia/gpus/*/information"],
+                "pci_vendor": "10de",
+            },
+            "amd": {
+                "id": "amd-igpu0",
+                "candidates": ["/dev/kfd"],
+                "globs": ["/dev/dri/card*", "/dev/dri/renderD*"],
+                "model_sources": ["/sys/class/drm/card*/device/product_name"],
+                "pci_vendor": "1002",
+            },
+        },
+    },
+    "profiles": {
+        "lightweight": {
+            "description": "Small always-on services",
+            "cores": 2,
+            "memory_mb": 2048,
+            "swap_mb": 512,
+            "disk_gb": 8,
+            "gpu": False,
+            "unprivileged": True,
+            "features": "nesting=1,keyctl=1",
+        },
+        "standard": {
+            "description": "General purpose development container",
+            "cores": 4,
+            "memory_mb": 8192,
+            "swap_mb": 512,
+            "disk_gb": 20,
+            "gpu": False,
+            "unprivileged": True,
+            "features": "nesting=1,keyctl=1",
+        },
+        "heavy": {
+            "description": "CPU heavy workloads",
+            "cores": 8,
+            "memory_mb": 24576,
+            "swap_mb": 1024,
+            "disk_gb": 40,
+            "gpu": False,
+            "unprivileged": True,
+            "features": "nesting=1,keyctl=1",
+        },
+        "gpu": {
+            "description": "GPU workload (one GPU lease)",
+            "cores": 8,
+            "memory_mb": 24576,
+            "swap_mb": 1024,
+            "disk_gb": 40,
+            "gpu": True,
+            "unprivileged": True,
+            "features": "nesting=1,keyctl=1",
+        },
+        "xl": {
+            "description": "Very large workloads",
+            "cores": 16,
+            "memory_mb": 49152,
+            "swap_mb": 2048,
+            "disk_gb": 80,
+            "gpu": False,
+            "unprivileged": True,
+            "features": "nesting=1,keyctl=1",
+        },
+    },
+}
+
+CONFIG_PATH_ENV = "MVM_CONFIG"
+
+
+class ConfigError(RuntimeError):
+    pass
+
+
+def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    out = copy.deepcopy(base)
+    for key, value in (override or {}).items():
+        if isinstance(value, dict) and isinstance(out.get(key), dict):
+            out[key] = _deep_merge(out[key], value)
+        else:
+            out[key] = copy.deepcopy(value)
+    return out
+
+
+def default_config_path() -> str:
+    return os.environ.get(CONFIG_PATH_ENV) or DEFAULT_CONFIG_PATH
+
+
+def load_config(path: str | None = None) -> dict[str, Any]:
+    """Load and normalize configuration.
+
+    A missing file is not fatal for read-only commands such as ``--help`` or
+    ``profile list``: defaults are returned.  Callers that need a real config
+    should call :func:`require_config_file` first.
+    """
+    path = path or default_config_path()
+    data: dict[str, Any] = {}
+    if os.path.exists(path):
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                loaded = yaml.safe_load(fh) or {}
+        except OSError as exc:
+            raise ConfigError(f"cannot read config {path}: {exc}") from exc
+        except yaml.YAMLError as exc:
+            raise ConfigError(f"invalid YAML in {path}: {exc}") from exc
+        if not isinstance(loaded, dict):
+            raise ConfigError(f"config {path} must be a YAML mapping")
+        data = loaded
+    cfg = _deep_merge(DEFAULTS, data)
+    # Legacy single-node alias: node: X means nodes: [X] and no discovery.
+    if "nodes" not in data and data.get("node"):
+        cfg["nodes"] = [str(data["node"])]
+    elif "nodes" not in data and not data.get("node"):
+        cfg["nodes"] = "auto"
+    if not cfg.get("node"):
+        cfg["node"] = ""
+    cfg["_path"] = path
+    return cfg
+
+
+def require_config_file(path: str | None = None) -> str:
+    path = path or default_config_path()
+    if not os.path.exists(path):
+        raise ConfigError(
+            f"configuration file not found: {path} (install one at {DEFAULT_CONFIG_PATH})"
+        )
+    return path
+
+
+def configured_nodes(cfg: dict[str, Any]) -> list[str] | None:
+    """Return the explicit placement pool, or None for auto-discovery."""
+    spec = cfg.get("nodes", "auto")
+    if spec is None:
+        return None
+    if isinstance(spec, str):
+        text = spec.strip()
+        if not text or text.lower() == "auto":
+            return None
+        return [text]
+    if isinstance(spec, (list, tuple)):
+        nodes = [str(item).strip() for item in spec if str(item).strip()]
+        if not nodes:
+            raise ConfigError("nodes list is empty (use 'auto' or list at least one node)")
+        return nodes
+    raise ConfigError("nodes must be 'auto', a node name, or a list of node names")
+
+
+def vmid_pool(cfg: dict[str, Any]) -> tuple[int, int]:
+    pool = cfg.get("vmid_pool") or {}
+    try:
+        start = int(pool.get("start"))
+        end = int(pool.get("end"))
+    except (TypeError, ValueError) as exc:
+        raise ConfigError("vmid_pool.start and vmid_pool.end must be integers") from exc
+    if not (100 <= start <= end <= 999999999):
+        raise ConfigError(f"invalid vmid pool range {start}-{end}")
+    return start, end
+
+
+def instance_name(cfg: dict[str, Any], name: str) -> str:
+    """Proxmox hostname for an mvm instance name."""
+    return f"{cfg.get('instance_prefix', 'mvm-')}{name}"
+
+
+def is_managed_name(cfg: dict[str, Any], hostname: str) -> bool:
+    prefix = cfg.get("instance_prefix", "mvm-")
+    return bool(hostname) and hostname.startswith(prefix)
+
+
+def storage_rootfs(cfg: dict[str, Any]) -> str:
+    return cfg["storage"]["rootfs"]
+
+
+def template_volid(cfg: dict[str, Any], template: str | None = None) -> str:
+    if template:
+        if ":" in template:
+            return template
+        return f"{cfg['storage']['templates']}:vztmpl/{template}"
+    return cfg["template"]
+
+
+def volumes_settings(cfg: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "root": str(cfg.get("volumes_root") or "/var/lib/mvm/volumes"),
+        "node": str(cfg.get("volume_node") or ""),
+        "shared": bool(cfg.get("volumes_shared", False)),
+        "default_mount": str(cfg.get("volume_default_mount") or "/workspace"),
+        "uid": int(cfg.get("volume_uid", 100000)),
+        "gid": int(cfg.get("volume_gid", 100000)),
+    }
+
+
+def placement_settings(cfg: dict[str, Any]) -> dict[str, Any]:
+    placement = cfg.get("placement") or {}
+    weights = placement.get("weights") or {}
+    try:
+        w_cpu = float(weights.get("cpu", 0.5))
+        w_mem = float(weights.get("mem", 0.3))
+        w_disk = float(weights.get("disk", 0.2))
+    except (TypeError, ValueError) as exc:
+        raise ConfigError("placement.weights values must be numbers") from exc
+    total = w_cpu + w_mem + w_disk
+    if total <= 0:
+        raise ConfigError("placement.weights must sum to a positive number")
+    return {
+        "reserve_mem_mb": int(placement.get("reserve_mem_mb", 512)),
+        "reserve_disk_gb": int(placement.get("reserve_disk_gb", 2)),
+        "cpu": w_cpu / total,
+        "mem": w_mem / total,
+        "disk": w_disk / total,
+    }
+
+
+def ensure_token_file(path: str) -> str:
+    """Return the API bearer token, creating it (mode 0600) on first use."""
+    if os.path.exists(path):
+        with open(path, "r", encoding="utf-8") as fh:
+            token = fh.read().strip()
+        if token:
+            return token
+    token = secrets.token_hex(32)
+    directory = os.path.dirname(path) or "."
+    os.makedirs(directory, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, (token + "\n").encode("utf-8"))
+    finally:
+        os.close(fd)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+    return token
+
+
+def read_token_file(path: str) -> str | None:
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            token = fh.read().strip()
+    except OSError:
+        return None
+    return token or None

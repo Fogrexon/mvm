@@ -1,0 +1,1003 @@
+"""Instance lifecycle orchestration and placement.
+
+``create`` builds a complete plan first (placement, vmid allocation, create argv,
+GPU attach plan, volume mounts) and only then executes it.  ``--dry-run`` prints
+that plan without touching Proxmox or the database.
+
+Placement picks a node from the cluster pool: every node reported by
+``pvesh get /nodes`` (or the explicit ``nodes:`` list) is a candidate.  A node is
+eligible when it is online, has enough CPU/memory, the configured rootfs and
+template storages, enough disk, and -- when a GPU is requested -- a GPU.  The
+winner is the node with the most proportional free capacity.
+
+All lifecycle actions are routed to the node recorded on the instance.  On the
+local node ``pct`` is used; on remote nodes the cluster API is used (see
+``pve.py``).  ``exec``/``enter`` need ``pct`` and therefore only work on the
+local node; for a remote guest mvm refuses with an explicit error instead of
+pretending.
+
+Ownership safety: mvm may only destroy guests recorded in its own database, and
+it re-checks the live hostname before doing so.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+from dataclasses import dataclass, field
+from typing import Any, Sequence
+
+from . import gpu as gpu_mod
+from .config import (
+    ConfigError,
+    configured_nodes,
+    instance_name,
+    is_managed_name,
+    placement_settings,
+    template_volid,
+    volumes_settings,
+)
+from .db import Database
+from .profiles import get_profile, load_profiles
+from .pve import PCT, PVESH, Pve, PveError, shell_join
+from .volumes import VolumeError, Volumes, validate_mount_path
+
+_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,37}$")
+MIB = 1024 * 1024
+GIB = 1024 * MIB
+
+
+class ProvisionError(RuntimeError):
+    pass
+
+
+def validate_instance_name(name: str) -> str:
+    if not _NAME_RE.match(name or ""):
+        raise ProvisionError(
+            f"invalid instance name {name!r}: lowercase letters, digits and '-' only,"
+            " max 38 chars, must start with a letter or digit"
+        )
+    return name
+
+
+def _network_opts(cfg: dict[str, Any], ip: str | None) -> tuple[str, list[tuple[str, str]]]:
+    net = cfg.get("network") or {}
+    bridge = str(net.get("bridge", "vmbr0"))
+    firewall = int(net.get("firewall", 0))
+    ip_spec = (ip or str(net.get("default_ip") or "dhcp")).strip()
+    extra: list[tuple[str, str]] = []
+
+    if ip_spec in {"dhcp", "manual"}:
+        ip_value = ip_spec
+    else:
+        if "/" not in ip_spec:
+            raise ProvisionError(f"invalid --ip {ip_spec!r}: expected CIDR such as 10.0.0.5/24")
+        ip_value = ip_spec
+    nameserver = str(net.get("nameserver") or "")
+    if nameserver:
+        extra.append(("--nameserver", nameserver))
+    parts = [
+        "name=eth0",
+        f"bridge={bridge}",
+        f"ip={ip_value}",
+        f"firewall={firewall}",
+        "type=veth",
+    ]
+    if ip_value not in {"dhcp", "manual"} and str(net.get("gateway") or ""):
+        parts.append(f"gw={net['gateway']}")
+    return ",".join(parts), extra
+
+
+def _start_argv(node: str, vmid: int, pve: Pve) -> list[str]:
+    if pve.is_local(node):
+        return [PCT, "start", str(int(vmid))]
+    return [PVESH, "create", f"/nodes/{node}/lxc/{int(vmid)}/status/start"]
+
+
+def _stop_argv(node: str, vmid: int, pve: Pve) -> list[str]:
+    if pve.is_local(node):
+        return [PCT, "stop", str(int(vmid))]
+    return [PVESH, "create", f"/nodes/{node}/lxc/{int(vmid)}/status/stop"]
+
+
+def _destroy_argv(node: str, vmid: int, pve: Pve, *, purge: bool = False) -> list[str]:
+    if pve.is_local(node):
+        argv = [PCT, "destroy", str(int(vmid)), "--force"]
+        if purge:
+            argv.append("--purge")
+        return argv
+    argv = [PVESH, "delete", f"/nodes/{node}/lxc/{int(vmid)}", "--force", "1"]
+    if purge:
+        argv.extend(["--purge", "1"])
+    return argv
+
+
+def _create_argv(node: str, vmid: int, template: str,
+                 options: Sequence[tuple[str, str]], pve: Pve) -> list[str]:
+    if pve.is_local(node):
+        argv = [PCT, "create", str(int(vmid)), template]
+        for key, value in options:
+            argv.extend([key, value])
+        return argv
+    argv = [PVESH, "create", f"/nodes/{node}/lxc",
+            "--vmid", str(int(vmid)), "--ostemplate", template]
+    for key, value in options:
+        argv.extend([key, value])
+    return argv
+
+
+@dataclass
+class NodeCandidate:
+    node: str
+    status: str
+    score: float
+    cpu_free_ratio: float
+    mem_free_ratio: float
+    disk_free_ratio: float
+    storage: dict[str, Any] | None
+    gpus: list[Any] = field(default_factory=list)
+    guests: int = 0
+    details: dict[str, Any] = field(default_factory=dict)
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "node": self.node,
+            "status": self.status,
+            "score": round(self.score, 4),
+            "cpu_free_ratio": round(self.cpu_free_ratio, 4),
+            "mem_free_ratio": round(self.mem_free_ratio, 4),
+            "disk_free_ratio": round(self.disk_free_ratio, 4),
+            "guests": self.guests,
+            "gpus": [
+                {"id": gpu.id, "lease_id": gpu.lease_id, "vendor": gpu.vendor,
+                 "model": gpu.model}
+                for gpu in self.gpus
+            ],
+            "storage": (self.storage or {}).get("storage"),
+            "storage_avail_bytes": (self.storage or {}).get("avail"),
+        }
+
+
+class Provisioner:
+    def __init__(self, cfg: dict[str, Any], db: Database, pve: Pve | None = None):
+        self.cfg = cfg
+        self.db = db
+        self.pve = pve or Pve()
+        self.volumes = Volumes(cfg, db, self.pve)
+        self._migrated = False
+        self._migrate_state()
+
+    # -- state migration ----------------------------------------------
+    def default_node(self) -> str:
+        configured = configured_nodes(self.cfg)
+        if configured:
+            if self.pve.local_node in configured:
+                return self.pve.local_node
+            return configured[0]
+        return self.pve.local_node
+
+    def _migrate_state(self) -> None:
+        if self._migrated:
+            return
+        default = self.default_node()
+        try:
+            if self.db.count_unnoded_rows():
+                self.db.backfill_instance_nodes(default)
+                self.db.backfill_volume_nodes(default)
+            self.db.migrate_gpu_lease_ids(default)
+        except Exception:  # noqa: BLE001 - migration must never break read-only use
+            pass
+        self._migrated = True
+
+    # -- discovery / placement ----------------------------------------
+    def nodes_overview(self) -> dict[str, Any]:
+        configured = configured_nodes(self.cfg)
+        nodes = self.pve.nodes()
+        guests = self.pve.cluster_guests()
+        guest_counts: dict[str, int] = {}
+        for guest in guests:
+            guest_counts[guest["node"]] = guest_counts.get(guest["node"], 0) + 1
+        rootfs_storage = str(self.cfg["storage"]["rootfs"])
+        try:
+            gpus = gpu_mod.inventory_all(self.cfg, self.pve)
+        except (gpu_mod.GpuError, ConfigError):
+            gpus = []
+        gpus_by_node: dict[str, list[Any]] = {}
+        for gpu in gpus:
+            gpus_by_node.setdefault(gpu.node, []).append(gpu)
+        overview = []
+        for row in nodes:
+            node = row["node"]
+            storage = self.pve.storage_for(node, rootfs_storage)
+            node_gpus = gpus_by_node.get(node, [])
+            overview.append(
+                {
+                    **row,
+                    "configured": configured is None or node in configured,
+                    "placement": (
+                        row["status"] == "online"
+                        and (configured is None or node in configured)
+                    ),
+                    "guests": guest_counts.get(node, 0),
+                    "rootfs_storage": {
+                        "storage": rootfs_storage,
+                        "active": bool(storage and storage.get("active")),
+                        "avail": int((storage or {}).get("avail") or 0),
+                        "total": int((storage or {}).get("total") or 0),
+                    },
+                    "gpus": [
+                        {
+                            "id": gpu.id,
+                            "lease_id": gpu.lease_id,
+                            "vendor": gpu.vendor,
+                            "model": gpu.model,
+                            "online": gpu.online,
+                            "remote": gpu.remote,
+                            "detachable": True,
+                            "device_count": len(gpu.devices),
+                        }
+                        for gpu in node_gpus
+                    ],
+                    "storages": self.pve.node_storage(node),
+                }
+            )
+        return {
+            "local_node": self.pve.local_node,
+            "nodes_spec": self.cfg.get("nodes", "auto"),
+            "configured_nodes": configured,
+            "nodes": overview,
+        }
+
+    def _gpu_matches(self, gpu: Any, reference: str | None) -> bool:
+        if not reference or reference in {"auto", "*"}:
+            return True
+        return reference in (
+            gpu.id, gpu.lease_id, f"{gpu.node}/{gpu.id}", f"{gpu.node}:{gpu.id}"
+        )
+
+    def place(
+        self,
+        *,
+        cores: int,
+        memory_mb: int,
+        disk_gb: int,
+        gpu_reference: str | None = None,
+        template: str | None = None,
+    ) -> dict[str, Any]:
+        settings = placement_settings(self.cfg)
+        configured = configured_nodes(self.cfg)
+        nodes = self.pve.nodes()
+        if not nodes:
+            raise ProvisionError("no Proxmox nodes discovered (is pvesh working?)")
+        by_name = {row["node"]: row for row in nodes}
+        if configured:
+            unknown = [name for name in configured if name not in by_name]
+            if unknown and len(unknown) == len(configured):
+                raise ProvisionError(
+                    f"configured nodes {configured} are not present in the cluster"
+                    f" (discovered: {sorted(by_name)})"
+                )
+        storage_id = str(self.cfg["storage"]["rootfs"])
+        templates_storage = str(self.cfg["storage"]["templates"])
+        volid = template_volid(self.cfg, template or None)
+        guests = self.pve.cluster_guests()
+        guest_counts: dict[str, int] = {}
+        for guest in guests:
+            guest_counts[guest["node"]] = guest_counts.get(guest["node"], 0) + 1
+        gpu_required = gpu_reference is not None
+        gpus = gpu_mod.inventory_all(self.cfg, self.pve) if gpu_required else []
+
+        candidates: list[NodeCandidate] = []
+        excluded: list[dict[str, Any]] = []
+        for row in nodes:
+            node = row["node"]
+            if configured is not None and node not in configured:
+                continue
+            reasons: list[str] = []
+            if row["status"] != "online":
+                reasons.append(f"node is {row['status']}")
+            maxcpu = int(row["maxcpu"] or 0)
+            if maxcpu and cores > maxcpu:
+                reasons.append(f"requests {cores} cores but node has {maxcpu}")
+            maxmem = int(row["maxmem"] or 0)
+            free_mem = max(maxmem - int(row["mem"] or 0), 0)
+            if memory_mb + settings["reserve_mem_mb"] > free_mem // MIB:
+                reasons.append(
+                    f"insufficient memory: wants {memory_mb} MiB +"
+                    f" {settings['reserve_mem_mb']} MiB reserve,"
+                    f" {free_mem // MIB} MiB free"
+                )
+            storage = self.pve.storage_for(node, storage_id)
+            if not storage:
+                reasons.append(f"storage {storage_id!r} is not available on node")
+            else:
+                if not storage.get("active", True) or not storage.get("enabled", True):
+                    reasons.append(f"storage {storage_id!r} is not active/enabled")
+                content = str(storage.get("content") or "")
+                if content and not (
+                    "rootdir" in content or "images" in content
+                ):
+                    reasons.append(
+                        f"storage {storage_id!r} does not accept container rootfs"
+                    )
+                avail_gb = int(storage.get("avail") or 0) // GIB
+                if disk_gb + settings["reserve_disk_gb"] > avail_gb:
+                    reasons.append(
+                        f"insufficient disk: wants {disk_gb} GiB +"
+                        f" {settings['reserve_disk_gb']} GiB reserve, {avail_gb} GiB free"
+                    )
+            template_storage = self.pve.storage_for(node, templates_storage)
+            if not template_storage:
+                reasons.append(f"template storage {templates_storage!r} not on node")
+            elif not self.pve.template_exists(volid, node):
+                reasons.append(f"template {volid!r} is not available on node")
+            node_gpus = [
+                gpu for gpu in gpus
+                if gpu.node == node and gpu.online and self._gpu_matches(gpu, gpu_reference)
+            ]
+            if gpu_required and not node_gpus:
+                reasons.append("no matching GPU")
+            if reasons:
+                excluded.append({"node": node, "reasons": reasons})
+                continue
+            cpu_free_ratio = max(0.0, 1.0 - min(float(row["cpu"] or 0.0), 1.0))
+            mem_free_ratio = (free_mem / maxmem) if maxmem else 0.0
+            disk_free_ratio = 0.0
+            if storage and int(storage.get("total") or 0):
+                disk_free_ratio = int(storage.get("avail") or 0) / int(storage["total"])
+            score = (
+                settings["cpu"] * cpu_free_ratio
+                + settings["mem"] * mem_free_ratio
+                + settings["disk"] * disk_free_ratio
+            )
+            candidates.append(
+                NodeCandidate(
+                    node=node,
+                    status=row["status"],
+                    score=score,
+                    cpu_free_ratio=cpu_free_ratio,
+                    mem_free_ratio=mem_free_ratio,
+                    disk_free_ratio=disk_free_ratio,
+                    storage=storage,
+                    gpus=node_gpus,
+                    guests=guest_counts.get(node, 0),
+                    details={"row": row, "template_storage": templates_storage},
+                )
+            )
+        candidates.sort(key=lambda candidate: (-candidate.score, candidate.node))
+        if not candidates:
+            lines = [
+                f"{entry['node']}: " + "; ".join(entry["reasons"])
+                for entry in excluded
+            ] or ["no nodes matched the placement filter"]
+            raise ProvisionError(
+                "no node can host this instance:\n  " + "\n  ".join(lines)
+            )
+        return {
+            "chosen": candidates[0],
+            "candidates": candidates,
+            "excluded": excluded,
+            "template": volid,
+            "gpu_required": gpu_required,
+        }
+
+    # -- vmid allocation ----------------------------------------------
+    def used_vmids(self) -> set[int]:
+        used = {int(row["vmid"]) for row in self.db.list_instances()}
+        try:
+            used |= self.db.list_reserved_vmids()
+        except Exception:
+            pass
+        try:
+            used.update(int(guest["vmid"]) for guest in self.pve.cluster_guests())
+        except PveError as exc:
+            raise ProvisionError(f"cannot list Proxmox guests: {exc}") from exc
+        return used
+
+    def allocate_vmid(self) -> int:
+        start = int(self.cfg["vmid_pool"]["start"])
+        end = int(self.cfg["vmid_pool"]["end"])
+        used = self.used_vmids()
+        for vmid in range(start, end + 1):
+            if vmid not in used:
+                return vmid
+        raise ProvisionError(
+            f"no free vmid in pool {start}-{end}; destroy an instance or widen vmid_pool"
+        )
+
+    # -- planning ------------------------------------------------------
+    def plan_create(
+        self,
+        name: str,
+        profile_name: str,
+        *,
+        template: str | None = None,
+        volumes: Sequence[tuple[str, str]] = (),
+        gpu_id: str | None = None,
+        cores: int | None = None,
+        memory: int | None = None,
+        ip: str | None = None,
+        onboot: bool | None = None,
+        tags: str | None = None,
+        start: bool = True,
+    ) -> dict[str, Any]:
+        validate_instance_name(name)
+        hostname = instance_name(self.cfg, name)
+        if len(hostname) > 63:
+            raise ProvisionError(
+                f"hostname {hostname!r} is longer than 63 characters; shorten the name"
+            )
+        if self.db.get_instance(name):
+            raise ProvisionError(f"instance {name!r} already exists (owned by mvm)")
+        for guest in self.pve.cluster_guests():
+            if guest.get("name") == hostname:
+                raise ProvisionError(
+                    f"a container named {hostname!r} already exists on node"
+                    f" {guest['node']} (vmid {guest['vmid']}) but is not owned by mvm"
+                )
+
+        profile = get_profile(self.cfg, profile_name)
+        defaults = self.cfg.get("defaults") or {}
+        effective_cores = int(cores or profile.cores)
+        effective_memory = int(memory or profile.memory_mb)
+        if effective_cores <= 0 or effective_memory < 16:
+            raise ProvisionError("cores must be > 0 and memory >= 16 MB")
+        onboot_value = bool(defaults.get("onboot", 0)) if onboot is None else bool(onboot)
+        volid = template_volid(self.cfg, template or None)
+
+        want_gpu = bool(profile.gpu or gpu_id)
+        gpu_reference = gpu_id if gpu_id else ("auto" if want_gpu else None)
+        placement = self.place(
+            cores=effective_cores,
+            memory_mb=effective_memory,
+            disk_gb=int(profile.disk_gb),
+            gpu_reference=gpu_reference,
+            template=template,
+        )
+        chosen: NodeCandidate = placement["chosen"]
+        node = chosen.node
+
+        gpu_plan: dict[str, Any] | None = None
+        resolved_gpu_id: str | None = None
+        gpu_mode = str((self.cfg.get("gpu") or {}).get("mode", "exclusive"))
+        if want_gpu:
+            gpu = chosen.gpus[0] if chosen.gpus else gpu_mod.for_node(
+                self.cfg, self.pve, node, gpu_reference
+            )
+            lease = self.db.get_lease(gpu.lease_id)
+            if lease and (lease["mode"] == "exclusive" or gpu_mode == "exclusive"):
+                raise ProvisionError(
+                    f"GPU {gpu.lease_id} is leased to {lease['instance']}"
+                    f" ({lease['mode']}, since {lease['acquired_at']})"
+                )
+            resolved_gpu_id = gpu.lease_id
+            gpu_plan = gpu_mod.plan_attach(gpu, self.cfg, start_index=0)
+
+        volume_settings = volumes_settings(self.cfg)
+        volume_plan: list[dict[str, Any]] = []
+        used_mounts: set[str] = set()
+        for index, (volume_name, mount_path) in enumerate(volumes):
+            volume = self.db.get_volume(volume_name)
+            if not volume:
+                raise ProvisionError(f"unknown volume: {volume_name}")
+            normalised = validate_mount_path(mount_path)
+            if normalised in used_mounts:
+                raise ProvisionError(f"duplicate mount path in create request: {normalised}")
+            used_mounts.add(normalised)
+            if self.db.get_attachment(volume_name, name):
+                raise ProvisionError(f"volume {volume_name} is already attached to {name}")
+            volume_node = str(volume.get("node") or self.default_node())
+            if volume_node != node and not volume_settings["shared"]:
+                raise ProvisionError(
+                    f"volume {volume_name!r} lives on node {volume_node!r} but the"
+                    f" instance was placed on {node!r}; directory volumes are"
+                    " node-local. Set volumes_shared: true only for a shared"
+                    " filesystem, or target that node explicitly."
+                )
+            if volume_node == self.pve.local_node and not os.path.isdir(volume["path"]):
+                raise ProvisionError(f"volume directory is missing on disk: {volume['path']}")
+            volume_plan.append(
+                {
+                    "volume": volume_name,
+                    "host_path": volume["path"],
+                    "mount_path": normalised,
+                    "node": volume_node,
+                    "mp": f"mp{index}",
+                }
+            )
+
+        net0, net_extra = _network_opts(self.cfg, ip)
+        features = profile.features or str(defaults.get("features", "nesting=1,keyctl=1"))
+        description = (
+            f"mvm-managed instance={name} profile={profile_name}"
+            f" created_by=mvm node={node} vmid_pool={self.cfg['vmid_pool']['start']}-"
+            f"{self.cfg['vmid_pool']['end']}"
+        )
+        tag_list = tags if tags is not None else f"mvm,{profile_name}"
+
+        options: list[tuple[str, str]] = [
+            ("--hostname", hostname),
+            ("--cores", str(effective_cores)),
+            ("--memory", str(effective_memory)),
+            ("--swap", str(int(profile.swap_mb))),
+            ("--unprivileged", "1" if profile.unprivileged else "0"),
+            ("--features", features),
+            ("--rootfs", f"{self.cfg['storage']['rootfs']}:{int(profile.disk_gb)}"),
+            ("--net0", net0),
+            ("--ostype", str(defaults.get("ostype", "debian"))),
+            ("--onboot", "1" if onboot_value else "0"),
+            ("--description", description),
+        ]
+        if tag_list:
+            options.append(("--tags", tag_list))
+        ssh_keys = str(defaults.get("ssh_public_keys") or "")
+        if ssh_keys:
+            if not os.path.exists(ssh_keys):
+                raise ProvisionError(f"defaults.ssh_public_keys does not exist: {ssh_keys}")
+            options.append(("--ssh-public-keys", ssh_keys))
+        options.extend(net_extra)
+        for volume in volume_plan:
+            options.append(
+                (f"--{volume['mp']}", f"{volume['host_path']},mp={volume['mount_path']}")
+            )
+        if gpu_plan:
+            options.extend(gpu_plan["pct_devs"])
+
+        vmid = self.allocate_vmid()
+        create_argv = _create_argv(node, vmid, volid, options, self.pve)
+        commands: list[dict[str, Any]] = [
+            {"description": f"create container {vmid} on node {node} from {volid}",
+             "argv": create_argv}
+        ]
+        if start:
+            commands.append(
+                {"description": f"start container {vmid} on node {node}",
+                 "argv": _start_argv(node, vmid, self.pve)}
+            )
+
+        warnings: list[str] = list((gpu_plan or {}).get("warnings") or [])
+
+        return {
+            "name": name,
+            "hostname": hostname,
+            "vmid": vmid,
+            "node": node,
+            "placement": {
+                "chosen": chosen.as_dict(),
+                "candidates": [candidate.as_dict() for candidate in placement["candidates"]],
+                "excluded": placement["excluded"],
+            },
+            "profile": profile.as_dict(),
+            "template": volid,
+            "cores": effective_cores,
+            "memory_mb": effective_memory,
+            "swap_mb": int(profile.swap_mb),
+            "disk_gb": int(profile.disk_gb),
+            "unprivileged": bool(profile.unprivileged),
+            "features": features,
+            "onboot": onboot_value,
+            "start": start,
+            "gpu_id": resolved_gpu_id,
+            "gpu_mode": gpu_mode if resolved_gpu_id else None,
+            "gpu_plan": gpu_plan,
+            "volumes": volume_plan,
+            "options": options,
+            "commands": commands,
+            "warnings": warnings,
+            "tags": tag_list,
+        }
+
+    # -- create --------------------------------------------------------
+    def create(self, *args: Any, dry_run: bool = False, **kwargs: Any) -> dict[str, Any]:
+        plan = self.plan_create(*args, **kwargs)
+        plan["dry_run"] = dry_run
+        if dry_run:
+            plan["result"] = "dry-run"
+            return plan
+
+        node = plan["node"]
+        # Atomically claim the vmid so concurrent `create` calls cannot collide.
+        vmid = 0
+        for _attempt in range(8):
+            candidate = int(plan["vmid"])
+            if self.db.reserve_vmid(candidate, plan["name"]):
+                vmid = candidate
+                break
+            plan = self.plan_create(*args, **kwargs)
+        else:
+            raise ProvisionError(
+                "could not reserve a vmid after 8 attempts; retry or widen vmid_pool"
+            )
+        node = plan["node"]
+        recorded = False
+        try:
+            if plan["gpu_id"]:
+                self.db.acquire_lease(plan["gpu_id"], plan["name"], plan["gpu_mode"] or "exclusive")
+            for volume in plan["volumes"]:
+                if volume["node"] == self.pve.local_node:
+                    self.volumes._chown_for_containers(volume["host_path"])
+            self.db.record_op(
+                "instance.create",
+                plan["name"],
+                "started",
+                f"vmid={vmid} node={node} profile={plan['profile']['name']}"
+                f" template={plan['template']}"
+                f" argv={shell_join(plan['commands'][0]['argv'])}",
+            )
+            self.pve.create(node, vmid, plan["template"], plan["options"])
+            # Ownership is recorded immediately after the container exists, so a
+            # failed start still leaves mvm able to clean the guest up.
+            self.db.insert_instance(
+                name=plan["name"],
+                vmid=vmid,
+                profile=plan["profile"]["name"],
+                template=plan["template"],
+                gpu_id=plan["gpu_id"],
+                gpu_mode=plan["gpu_mode"],
+                state="stopped",
+                node=node,
+                tags=plan["tags"] or "",
+            )
+            recorded = True
+            self.db.release_vmid(vmid)
+            for volume in plan["volumes"]:
+                self.db.insert_attachment(
+                    volume=volume["volume"],
+                    instance=plan["name"],
+                    mount_path=volume["mount_path"],
+                )
+                self.db.record_op(
+                    "volume.attach",
+                    volume["volume"],
+                    "ok",
+                    f"instance={plan['name']} node={node} vmid={vmid}"
+                    f" {volume['mp']} {volume['mount_path']} (at create)",
+                )
+            if plan["gpu_id"]:
+                self.db.record_op(
+                    "gpu.lease.acquire",
+                    plan["gpu_id"],
+                    "ok",
+                    f"instance={plan['name']} mode={plan['gpu_mode']} node={node}",
+                )
+            state = "stopped"
+            if plan["start"]:
+                try:
+                    self.pve.start(node, vmid)
+                except PveError as exc:
+                    self.db.record_op(
+                        "instance.start",
+                        plan["name"],
+                        "failed",
+                        f"vmid={vmid} node={node} error={exc}",
+                    )
+                    raise ProvisionError(
+                        f"container {plan['name']} was created on {node} (vmid {vmid})"
+                        f" but failed to start: {exc}"
+                    ) from exc
+                state = "running"
+                self.db.update_instance_state(plan["name"], state)
+                self.db.record_op(
+                    "instance.start", plan["name"], "ok", f"vmid={vmid} node={node}"
+                )
+            self.db.record_op(
+                "instance.create",
+                plan["name"],
+                "ok",
+                f"vmid={vmid} node={node} state={state}",
+            )
+        except Exception as exc:
+            if not recorded:
+                try:
+                    self.db.release_vmid(vmid)
+                except Exception:
+                    pass
+            if not recorded and plan["gpu_id"]:
+                self.db.release_lease(plan["gpu_id"])
+            if isinstance(exc, (ProvisionError, VolumeError, ConfigError)):
+                self.db.record_op(
+                    "instance.create", plan["name"], "failed",
+                    f"vmid={vmid} node={node} error={exc}",
+                )
+                raise
+            self.db.record_op(
+                "instance.create", plan["name"], "failed",
+                f"vmid={vmid} node={node} error={exc}",
+            )
+            if isinstance(exc, PveError):
+                raise ProvisionError(
+                    f"container create failed for {plan['name']} on {node}"
+                    f" (vmid {vmid}): {exc}"
+                ) from exc
+            raise ProvisionError(f"container create failed: {exc}") from exc
+
+        plan["result"] = "created"
+        return plan
+
+    # -- destroy -------------------------------------------------------
+    def plan_destroy(self, name: str, *, force: bool = False) -> dict[str, Any]:
+        inst = self.db.get_instance(name)
+        if not inst:
+            raise ProvisionError(
+                f"refusing to destroy {name!r}: not owned by mvm"
+                " (only instances recorded in the mvm database may be destroyed)"
+            )
+        node = str(inst.get("node") or self.default_node())
+        vmid = int(inst["vmid"])
+        guest = self.pve.guest(node, vmid)
+        if guest and not is_managed_name(self.cfg, str(guest.get("name") or "")):
+            raise ProvisionError(
+                f"refusing to destroy: vmid {vmid} on {node} currently hosts container"
+                f" {guest.get('name')!r}, which is not an mvm-managed guest"
+            )
+        commands: list[dict[str, Any]] = []
+        state = self.pve.status(node, vmid) if guest else "absent"
+        if guest and state == "running":
+            commands.append(
+                {"description": f"stop container {vmid} on {node}",
+                 "argv": _stop_argv(node, vmid, self.pve)}
+            )
+        if guest:
+            commands.append(
+                {"description": f"destroy container {vmid} on {node}",
+                 "argv": _destroy_argv(node, vmid, self.pve, purge=force)}
+            )
+        return {
+            "name": name,
+            "vmid": vmid,
+            "node": node,
+            "instance": inst,
+            "gpu_id": inst.get("gpu_id"),
+            "attachments": self.db.list_attachments(name),
+            "commands": commands,
+            "container_present": bool(guest),
+        }
+
+    def destroy(self, name: str, *, dry_run: bool = False, force: bool = False) -> dict[str, Any]:
+        plan = self.plan_destroy(name, force=force)
+        plan["dry_run"] = dry_run
+        if dry_run:
+            plan["result"] = "dry-run"
+            return plan
+        node = plan["node"]
+        vmid = int(plan["vmid"])
+        guest = self.pve.guest(node, vmid)
+        try:
+            if guest and str(guest.get("status")) == "running":
+                self.pve.stop(node, vmid, force=True)
+            if guest:
+                self.pve.destroy(node, vmid, force=True, purge=force)
+        except PveError as exc:
+            self.db.record_op(
+                "instance.destroy", name, "failed", f"vmid={vmid} node={node} error={exc}"
+            )
+            raise ProvisionError(
+                f"failed to destroy {name} (vmid {vmid} on {node}): {exc}"
+            ) from exc
+        released = self.db.release_leases_for_instance(name)
+        self.db.delete_attachments_for_instance(name)
+        self.db.delete_instance(name)
+        self.db.record_op(
+            "instance.destroy",
+            name,
+            "ok",
+            f"vmid={vmid} node={node} gpu_leases_released={released} purge={force}"
+            f" container_present={guest is not None}",
+        )
+        plan["result"] = "destroyed"
+        return plan
+
+    # -- power / exec --------------------------------------------------
+    def _owned(self, name: str) -> dict[str, Any]:
+        inst = self.db.get_instance(name)
+        if not inst:
+            raise ProvisionError(f"unknown instance: {name} (not owned by mvm)")
+        if not inst.get("node"):
+            inst["node"] = self.default_node()
+        return inst
+
+    def start(self, name: str) -> dict[str, Any]:
+        inst = self._owned(name)
+        node, vmid = str(inst["node"]), int(inst["vmid"])
+        try:
+            self.pve.start(node, vmid)
+        except PveError as exc:
+            self.db.record_op("instance.start", name, "failed", f"node={node} {exc}")
+            raise ProvisionError(f"failed to start {name}: {exc}") from exc
+        self.db.update_instance_state(name, "running")
+        self.db.record_op("instance.start", name, "ok", f"vmid={vmid} node={node}")
+        return {"name": name, "vmid": vmid, "node": node, "state": "running"}
+
+    def stop(self, name: str) -> dict[str, Any]:
+        inst = self._owned(name)
+        node, vmid = str(inst["node"]), int(inst["vmid"])
+        try:
+            self.pve.stop(node, vmid)
+        except PveError as exc:
+            self.db.record_op("instance.stop", name, "failed", f"node={node} {exc}")
+            raise ProvisionError(f"failed to stop {name}: {exc}") from exc
+        self.db.update_instance_state(name, "stopped")
+        self.db.record_op("instance.stop", name, "ok", f"vmid={vmid} node={node}")
+        return {"name": name, "vmid": vmid, "node": node, "state": "stopped"}
+
+    def restart(self, name: str) -> dict[str, Any]:
+        inst = self._owned(name)
+        node, vmid = str(inst["node"]), int(inst["vmid"])
+        try:
+            self.pve.reboot(node, vmid)
+        except PveError as exc:
+            self.db.record_op("instance.restart", name, "failed", f"node={node} {exc}")
+            raise ProvisionError(f"failed to restart {name}: {exc}") from exc
+        self.db.update_instance_state(name, "running")
+        self.db.record_op("instance.restart", name, "ok", f"vmid={vmid} node={node}")
+        return {"name": name, "vmid": vmid, "node": node, "state": "running"}
+
+    # -- guest resolution (managed + infra) ---------------------------
+    def resolve_guest(self, reference: str) -> dict[str, Any]:
+        """Resolve an mvm instance name or any Proxmox guest (vmid/hostname)."""
+        ref = str(reference).strip()
+        if not ref:
+            raise ProvisionError("empty guest reference")
+        inst = self.db.get_instance(ref)
+        if inst:
+            return {
+                "kind": "managed",
+                "node": str(inst.get("node") or self.default_node()),
+                "vmid": int(inst["vmid"]),
+                "name": inst["name"],
+                "instance": inst,
+                "state": str(inst.get("state") or "unknown"),
+            }
+        matches = self.pve.find_guest(ref)
+        if not matches:
+            raise ProvisionError(
+                f"unknown guest {ref!r}: not an mvm instance and not a Proxmox"
+                " guest name or VMID"
+            )
+        if len(matches) > 1:
+            listing = ", ".join(
+                f"{guest['vmid']} ({guest['name']}@{guest['node']})" for guest in matches
+            )
+            raise ProvisionError(
+                f"guest reference {ref!r} is ambiguous across nodes: {listing};"
+                " use the VMID instead"
+            )
+        guest = matches[0]
+        if guest["type"] != "lxc":
+            raise ProvisionError(
+                f"guest {ref!r} is a QEMU VM (vmid {guest['vmid']}); mvm uses pct"
+                " and only supports LXC containers"
+            )
+        owned = self.db.get_instance_by_vmid(int(guest["vmid"]))
+        if owned and str(owned.get("node") or self.default_node()) == guest["node"]:
+            return {
+                "kind": "managed",
+                "node": guest["node"],
+                "vmid": int(guest["vmid"]),
+                "name": owned["name"],
+                "instance": owned,
+                "state": str(guest.get("status") or owned.get("state")),
+            }
+        return {
+            "kind": "infra",
+            "node": guest["node"],
+            "vmid": int(guest["vmid"]),
+            "name": guest.get("name") or "",
+            "instance": None,
+            "state": str(guest.get("status") or "unknown"),
+        }
+
+    def exec(self, reference: str, command: Sequence[str], *, timeout: int = 120) -> dict[str, Any]:
+        guest = self.resolve_guest(reference)
+        result = self.pve.exec(guest["node"], guest["vmid"], command, timeout=timeout)
+        label = f"{guest['name'] or guest['vmid']}@{guest['node']}"
+        self.db.record_op(
+            "guest.exec",
+            label,
+            "ok" if result["success"] else "failed",
+            f"kind={guest['kind']} vmid={result['vmid']} rc={result['returncode']}"
+            f" argv={shell_join(command)}",
+        )
+        result["kind"] = guest["kind"]
+        result["name"] = guest["name"]
+        return result
+
+    def enter(self, reference: str) -> int:
+        guest = self.resolve_guest(reference)
+        label = f"{guest['name'] or guest['vmid']}@{guest['node']}"
+        self.db.record_op(
+            "guest.enter", label, "ok", f"kind={guest['kind']} vmid={guest['vmid']}"
+        )
+        return self.pve.enter(guest["node"], guest["vmid"])
+
+    def logs(self, reference: str, lines: int = 100) -> dict[str, Any]:
+        guest = self.resolve_guest(reference)
+        return {
+            "name": guest["name"],
+            "vmid": guest["vmid"],
+            "node": guest["node"],
+            "kind": guest["kind"],
+            "log": self.pve.journal(guest["node"], guest["vmid"], lines),
+        }
+
+    def shell(self, name: str) -> int:
+        return self.enter(name)
+
+    # -- read views ----------------------------------------------------
+    def status(self, name: str) -> dict[str, Any]:
+        inst = self._owned(name)
+        node, vmid = str(inst["node"]), int(inst["vmid"])
+        guest = self.pve.guest(node, vmid)
+        return {
+            "name": name,
+            "vmid": vmid,
+            "node": node,
+            "db_state": inst["state"],
+            "live": guest,
+            "state": guest["status"] if guest else "missing",
+        }
+
+    def inspect(self, name: str) -> dict[str, Any]:
+        inst = self._owned(name)
+        node, vmid = str(inst["node"]), int(inst["vmid"])
+        guest = self.pve.guest(node, vmid)
+        config: dict[str, Any] | str
+        try:
+            config = self.pve.config(node, vmid) if guest else {}
+        except PveError as exc:
+            config = f"<unavailable: {exc}>"
+        lease = self.db.get_lease(inst["gpu_id"]) if inst.get("gpu_id") else None
+        return {
+            "instance": inst,
+            "node": node,
+            "live": guest,
+            "state": guest["status"] if guest else "missing",
+            "config": config,
+            "gpu_lease": lease,
+            "volumes": self.db.list_attachments(name),
+        }
+
+    def list_instances(self) -> list[dict[str, Any]]:
+        try:
+            live = {guest["vmid"]: guest for guest in self.pve.cluster_guests()}
+            live_error = None
+        except PveError as exc:
+            live = {}
+            live_error = str(exc)
+        rows = []
+        for inst in self.db.list_instances():
+            node = str(inst.get("node") or self.default_node())
+            guest = live.get(int(inst["vmid"]))
+            entry = dict(inst)
+            entry["node"] = node
+            entry["live"] = guest
+            entry["state"] = guest["status"] if guest else inst["state"]
+            entry["gpu_lease"] = (
+                self.db.get_lease(inst["gpu_id"]) if inst.get("gpu_id") else None
+            )
+            rows.append(entry)
+        return rows
+
+    def profiles(self) -> list[dict[str, Any]]:
+        profiles = load_profiles(self.cfg)
+        return [profiles[name].as_dict() for name in sorted(profiles)]
+
+    # -- inventory -----------------------------------------------------
+    def gpus(self) -> dict[str, Any]:
+        leases = {lease["gpu_id"]: lease for lease in self.db.list_leases()}
+        return {
+            "mode": str((self.cfg.get("gpu") or {}).get("mode", "exclusive")),
+            "gpus": gpu_mod.describe(self.cfg, self.pve, leases),
+        }
+
+    def infra_guests(self) -> dict[str, Any]:
+        """All cluster guests with mvm ownership classification."""
+        owned = {int(row["vmid"]): row for row in self.db.list_instances()}
+        out = []
+        for guest in self.pve.cluster_guests():
+            row = dict(guest)
+            inst = owned.get(int(guest["vmid"]))
+            row["managed"] = bool(inst)
+            row["mvm_name"] = inst["name"] if inst else None
+            out.append(row)
+        return {"guests": out}
