@@ -63,6 +63,11 @@ async function loadOne(name) {
   const loader = LOADERS[name];
   if (!loader) return false;
   inFlight.add(name);
+  // Stamp the request start, not its completion: a slow API response must not
+  // push the next poll past its cadence (that would silently halve the rate of
+  // the fast endpoints). Failures are stamped too, so a broken slow endpoint is
+  // retried on its cadence instead of hammered on every tick.
+  lastLoaded[name] = Date.now();
   try {
     state[name] = await loader();
     clearError(name);
@@ -72,9 +77,6 @@ async function loadOne(name) {
     return false;
   } finally {
     inFlight.delete(name);
-    // Timestamp failures too, so a broken slow endpoint is retried on its
-    // cadence instead of hammered on every 2.5 s tick.
-    lastLoaded[name] = Date.now();
   }
 }
 

@@ -137,7 +137,9 @@ function paintRow(tr, entry, view) {
 
   setText(refs.name, instance.name);
   refs.nameButton.dataset.name = instance.name;
-  refs.nameButton.title = `Select / expand ${instance.name}`;
+  refs.nameButton.dataset.expand = instance.name;
+  refs.nameButton.title = `Expand details for ${instance.name}`;
+  refs.nameButton.setAttribute("aria-expanded", expanded ? "true" : "false");
 
   refs.expand.dataset.expand = instance.name;
   refs.expand.setAttribute("aria-label", `${expanded ? "Collapse" : "Expand"} details for ${instance.name}`);
@@ -145,6 +147,7 @@ function paintRow(tr, entry, view) {
 
   refs.check.checked = selected;
   refs.check.dataset.name = instance.name;
+  refs.check.setAttribute("aria-label", `Select ${instance.name}`);
 
   refs.state.className = `pf-label state-pill ${stateTone(stateText)}`;
   setText(refs.state, stateText);
@@ -152,7 +155,7 @@ function paintRow(tr, entry, view) {
   setText(refs.vmid, instance.vmid === undefined || instance.vmid === null ? "—" : String(instance.vmid));
   setText(refs.profile, instance.profile || "—");
   setText(refs.node, instance.node || "—");
-  setText(refs.provider, instance.provider || "—");
+  setText(refs.provider, instance.provider || "local");
   refs.provider.title = entry.problem && String(entry.problem).startsWith("provider") ? entry.problem : instance.provider || "";
   refs.provider.dataset.down = entry.problem && String(entry.problem).startsWith("provider") ? "true" : "false";
 
@@ -310,6 +313,7 @@ export function createTable(handlers = {}) {
     return [
       view.page,
       view.perPage,
+      view.rows.length,
       view.sortKey,
       view.sortDir,
       view.groupBy,

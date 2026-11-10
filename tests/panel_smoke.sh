@@ -54,7 +54,7 @@ esac
 
 echo
 echo "[3] assets and content types"
-for asset in css/base.css css/components.css css/views.css js/app.js js/api.js js/ui.js js/bg.js \
+for asset in css/base.css css/components.css css/views.css js/app.js js/api.js js/ui.js \
              js/views/overview.js js/views/instances.js js/views/volumes.js js/views/create.js favicon.svg; do
   code="$(status_of "${BASE}/${asset}")"
   ctype="$(content_type_of "${BASE}/${asset}")"

@@ -185,7 +185,7 @@ function compareEntries(a, b, key) {
 export function groupKeyFor(instance, groupBy) {
   switch (groupBy) {
     case "provider":
-      return instance.provider || "unknown provider";
+      return instance.provider || "local";
     case "node":
       return instance.node || "unknown node";
     case "profile":
