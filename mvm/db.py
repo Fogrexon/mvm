@@ -107,6 +107,14 @@ CREATE TABLE IF NOT EXISTS spaces (
 );
 
 CREATE INDEX IF NOT EXISTS idx_spaces_vmid ON spaces(vmid);
+
+-- Host directories mounted into a Space (one row per mount point).
+CREATE TABLE IF NOT EXISTS space_volumes (
+    space      TEXT NOT NULL,
+    volume     TEXT NOT NULL,
+    mount_path TEXT NOT NULL,
+    PRIMARY KEY (space, volume)
+);
 """
 
 # Columns added after the first release; applied with ALTER TABLE when missing.
@@ -618,6 +626,38 @@ class Database:
     def delete_space(self, name: str) -> None:
         with self.transaction() as conn:
             conn.execute("DELETE FROM spaces WHERE name = ?", (str(name),))
+
+    # -- space volumes --------------------------------------------------
+    def list_space_volumes(self, space: str | None = None) -> list[dict[str, Any]]:
+        if space is None:
+            cur = self.conn.execute(
+                "SELECT * FROM space_volumes ORDER BY space, volume")
+        else:
+            cur = self.conn.execute(
+                "SELECT * FROM space_volumes WHERE space = ? ORDER BY volume",
+                (str(space),),
+            )
+        return [dict(row) for row in cur.fetchall()]
+
+    def insert_space_volume(self, *, space: str, volume: str,
+                            mount_path: str) -> None:
+        with self.transaction() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO space_volumes(space, volume, mount_path)"
+                " VALUES (?,?,?)",
+                (str(space), str(volume), str(mount_path)),
+            )
+
+    def delete_space_volume(self, space: str, volume: str) -> None:
+        with self.transaction() as conn:
+            conn.execute(
+                "DELETE FROM space_volumes WHERE space = ? AND volume = ?",
+                (str(space), str(volume)),
+            )
+
+    def delete_space_volumes(self, space: str) -> None:
+        with self.transaction() as conn:
+            conn.execute("DELETE FROM space_volumes WHERE space = ?", (str(space),))
 
     # -- misc ----------------------------------------------------------
     def counts(self) -> dict[str, int]:

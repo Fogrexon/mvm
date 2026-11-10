@@ -147,6 +147,11 @@ class Api:
         routes.add("POST", r"/v1/spaces/autogrow", self.spaces_autogrow)
         routes.add(
             "POST",
+            rf"/v1/spaces/(?P<name>{_REF})/volumes/(?P<action>attach|detach)",
+            self.space_volume,
+        )
+        routes.add(
+            "POST",
             rf"/v1/spaces/(?P<name>{_REF})/resize",
             self.space_resize,
         )
@@ -541,6 +546,19 @@ class Api:
         ports = body.get("ports")
         if ports is not None and not isinstance(ports, list):
             raise ApiError(400, "ports must be a list of integers")
+        raw_volumes = body.get("volumes") or []
+        if not isinstance(raw_volumes, list):
+            raise ApiError(400, "volumes must be a list")
+        volumes: list[tuple[str, str]] = []
+        for item in raw_volumes:
+            if isinstance(item, str):
+                name_part, _, mount = item.partition(":")
+                volumes.append((name_part, mount or "/workspace"))
+            elif isinstance(item, dict):
+                volumes.append((str(self._require(item, "name")),
+                                str(item.get("mount_path") or "/workspace")))
+            else:
+                raise ApiError(400, "volume entries must be strings or objects")
         spaces = Spaces(self.cfg, db, pve, log=LOG.warning)
         result = spaces.create(
             str(self._require(body, "name")),
@@ -549,6 +567,7 @@ class Api:
             memory_mb=body.get("memory_mb"),
             disk_gb=body.get("disk_size_gb") or body.get("disk_gb"),
             env={str(key): str(value) for key, value in env.items()},
+            volumes=volumes or None,
             ports=[int(port) for port in ports] if ports else None,
             ready_timeout_secs=body.get("ready_timeout_secs"),
             dry_run=self._bool(body.get("dry_run"), False),
@@ -641,6 +660,29 @@ class Api:
         if params["action"] == "publish":
             return 200, spaces.publish(params["name"])
         return 200, spaces.unpublish(params["name"])
+
+    def space_volume(
+        self,
+        *,
+        db: Database,
+        pve: Pve,
+        params: dict[str, str],
+        body: dict[str, Any],
+        **_kwargs: Any,
+    ) -> tuple[int, dict[str, Any]]:
+        spaces = Spaces(self.cfg, db, pve, log=LOG.warning)
+        volume = str(self._require(body, "volume"))
+        if params["action"] == "attach":
+            return 200, spaces.attach_volume(
+                params["name"], volume,
+                body.get("mount_path") or None,
+                read_only=self._bool(body.get("read_only"), False),
+                no_restart=self._bool(body.get("no_restart"), False),
+            )
+        return 200, spaces.detach_volume(
+            params["name"], volume,
+            no_restart=self._bool(body.get("no_restart"), False),
+        )
 
     def spaces_autogrow(
         self, *, db: Database, pve: Pve, body: dict[str, Any], **_kwargs: Any

@@ -237,6 +237,12 @@ DEFAULTS: dict[str, Any] = {
         # Publishing a Space to the Cua relay (so other signed-in devices can
         # open it) is done by the `cua` CLI of the user who owns ~/.cua: mvm
         # calls it as that user. Empty = publishing is unavailable.
+        # Per-Space persistent storage: the Space is disposable, its data is
+        # not.  Each Space gets <volumes_root>/spaces/<name> mounted at
+        # volume_mount (a plain host directory, like mvm volumes).
+        "volume_per_space": True,
+        "volume_mount": "/workspace",
+        "volume_keep_on_delete": True,
         "cua_user": "",
         "cua_bin": "cua",
     },
@@ -587,6 +593,9 @@ def spaces_settings(cfg: dict[str, Any]) -> dict[str, Any]:
                 "min_free_percent", 15)),
             "step_gb": int((block.get("autogrow") or {}).get("step_gb", 8)),
         },
+        "volume_per_space": bool(block.get("volume_per_space", True)),
+        "volume_mount": str(block.get("volume_mount") or "/workspace"),
+        "volume_keep_on_delete": bool(block.get("volume_keep_on_delete", True)),
         "cua_user": str(block.get("cua_user") or ""),
         "cua_bin": str(block.get("cua_bin") or "cua"),
     }

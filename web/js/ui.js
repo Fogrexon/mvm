@@ -503,3 +503,116 @@ export function fieldValue(form, name) {
   if (!control) return "";
   return String(control.value ?? "").trim();
 }
+
+/* -- menu ---------------------------------------------------------------- */
+/*
+ * Lightweight PatternFly-style dropdown menu used by the bulk selector and the
+ * row kebab. One menu is open at a time; it closes on outside click, Escape,
+ * scroll or resize and returns focus to its trigger.
+ */
+let openMenuState = null;
+
+export function closeMenu() {
+  if (!openMenuState) return;
+  const current = openMenuState;
+  openMenuState = null;
+  document.removeEventListener("pointerdown", current.onPointerDown, true);
+  document.removeEventListener("keydown", current.onKeydown, true);
+  window.removeEventListener("resize", current.close, true);
+  window.removeEventListener("scroll", current.close, true);
+  current.menu.remove();
+  current.anchor.setAttribute("aria-expanded", "false");
+  if (current.anchor.isConnected) current.anchor.focus({ preventScroll: true });
+  if (current.onClose) current.onClose();
+}
+
+/**
+ * Open a dropdown menu anchored to `anchor`.
+ * `items` entries: { label, iconName, danger, disabled, onClick } or
+ * { separator: true }.
+ */
+export function openMenu(anchor, items, { align = "start", label = null } = {}) {
+  if (!anchor) return null;
+  closeMenu();
+
+  const menu = el("div", {
+    class: "pf-menu",
+    attrs: { role: "menu", ...(label ? { "aria-label": label } : {}) },
+  });
+
+  for (const item of items || []) {
+    if (!item) continue;
+    if (item.separator) {
+      menu.append(el("div", { class: "pf-menu-sep", attrs: { role: "separator" } }));
+      continue;
+    }
+    const button = el(
+      "button",
+      {
+        class: `pf-menu-item${item.danger ? " pf-m-danger" : ""}`,
+        type: "button",
+        attrs: { role: "menuitem", disabled: item.disabled ? "" : null },
+      },
+      [item.iconName ? icon(item.iconName) : el("span", { class: "pf-menu-spacer", attrs: { "aria-hidden": "true" } }), el("span", { text: item.label })],
+    );
+    button.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      closeMenu();
+      if (item.onClick) item.onClick();
+    });
+    menu.append(button);
+  }
+
+  document.body.append(menu);
+  anchor.setAttribute("aria-expanded", "true");
+  anchor.setAttribute("aria-haspopup", "menu");
+
+  const rect = anchor.getBoundingClientRect();
+  const menuRect = menu.getBoundingClientRect();
+  let left = align === "end" ? rect.right - menuRect.width : rect.left;
+  left = Math.max(8, Math.min(window.innerWidth - menuRect.width - 8, left));
+  let top = rect.bottom + 4;
+  if (top + menuRect.height > window.innerHeight - 8) {
+    top = Math.max(8, rect.top - menuRect.height - 4);
+  }
+  menu.style.left = `${left}px`;
+  menu.style.top = `${top}px`;
+  menu.style.minWidth = `${Math.max(180, rect.width)}px`;
+
+  const close = () => closeMenu();
+  const onPointerDown = (event) => {
+    if (menu.contains(event.target) || anchor.contains(event.target)) return;
+    closeMenu();
+  };
+  const onKeydown = (event) => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      closeMenu();
+      return;
+    }
+    if (event.key !== "ArrowDown" && event.key !== "ArrowUp" && event.key !== "Home" && event.key !== "End") return;
+    const focusable = Array.from(menu.querySelectorAll(".pf-menu-item:not([disabled])"));
+    if (!focusable.length) return;
+    event.preventDefault();
+    const index = focusable.indexOf(document.activeElement);
+    let next = index;
+    if (event.key === "ArrowDown") next = index < 0 ? 0 : (index + 1) % focusable.length;
+    else if (event.key === "ArrowUp") next = index <= 0 ? focusable.length - 1 : index - 1;
+    else if (event.key === "Home") next = 0;
+    else next = focusable.length - 1;
+    focusable[next].focus({ preventScroll: true });
+  };
+
+  document.addEventListener("pointerdown", onPointerDown, true);
+  document.addEventListener("keydown", onKeydown, true);
+  window.addEventListener("resize", close, true);
+  window.addEventListener("scroll", close, true);
+
+  openMenuState = { anchor, menu, close, onPointerDown, onKeydown, onClose: null };
+
+  const first = menu.querySelector(".pf-menu-item:not([disabled])");
+  if (first) first.focus({ preventScroll: true });
+  return { close: closeMenu, menu };
+}

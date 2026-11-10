@@ -172,9 +172,9 @@ function renderDetail(detail, volume, extra) {
 export const volumesView = {
   mounted: false,
   endpoints: [
-    { name: "volumes", every: 1 },
-    { name: "instances", every: 2 },
-    { name: "health", every: 5 },
+    { name: "volumes", maxAgeMs: 5000 },
+    { name: "instances", maxAgeMs: 5000 },
+    { name: "health", maxAgeMs: 15000 },
   ],
 
   mount(root) {

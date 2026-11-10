@@ -15,6 +15,8 @@ API equivalent, so a Space is placed on the node mvm runs on.
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import json
 import os
 import re
@@ -24,12 +26,16 @@ import subprocess
 import time
 from typing import Any, Sequence
 
-from .config import spaces_settings
+from .config import spaces_settings, volumes_settings
 from .db import Database
 from .images import ImageError, Images
 from .pve import PCT, Pve, PveError, shell_join
 
 _NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,37}$")
+# Proxmox locks the template container while it clones from it, so parallel
+# `create` calls must take turns.  One clone takes about a second, so a lock is
+# cheaper than spreading copies of the template around.
+CLONE_LOCK_PATH = "/var/lock/mvm-space-clone.lock"
 MIB = 1024 * 1024
 
 
@@ -71,6 +77,109 @@ class Spaces:
         if not host:
             return None
         return {"host": host, "ports": {str(self._port()): self._port()}}
+
+    @contextlib.contextmanager
+    def _clone_lock(self):
+        directory = os.path.dirname(CLONE_LOCK_PATH)
+        os.makedirs(directory, exist_ok=True)
+        handle = os.open(CLONE_LOCK_PATH, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            yield
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+            os.close(handle)
+
+    def _clone_space(self, template_vmid: int, vmid: int, hostname: str) -> None:
+        """Clone the template, one at a time, and wait out a Proxmox lock."""
+        deadline = time.time() + 240
+        while True:
+            try:
+                with self._clone_lock():
+                    try:
+                        self.pve.run(
+                            [PCT, "clone", str(template_vmid), str(vmid),
+                             "--hostname", hostname, "--full", "0"],
+                            timeout=300,
+                        )
+                        return
+                    except PveError as exc:
+                        if "Linked clone" in str(exc):
+                            self.log("linked clone unavailable; copying the"
+                                     " template in full")
+                            self.pve.run(
+                                [PCT, "clone", str(template_vmid), str(vmid),
+                                 "--hostname", hostname, "--full", "1"],
+                                timeout=900,
+                            )
+                            return
+                        raise
+            except PveError as exc:
+                if "locked" not in str(exc).lower():
+                    raise
+                if time.time() > deadline:
+                    raise SpaceError(
+                        f"template {template_vmid} stayed locked for 4 minutes;"
+                        f" another operation holds it: {exc}"
+                    ) from exc
+                time.sleep(1.0)
+
+    # -- host directories mounted into the Space -----------------------
+    def _volume_root(self) -> str:
+        return str(volumes_settings(self.cfg)["root"])
+
+    def _volume_path(self, volume: str) -> str:
+        return os.path.join(self._volume_root(), volume)
+
+    def _prepare_volume(self, volume: str, *, create: bool = True) -> str:
+        """Resolve the host directory and give it the unprivileged mapping.
+
+        ``create=False`` (attaching to an existing Space) refuses a name that
+        does not exist instead of silently making an empty directory.
+        """
+        registered = self.db.get_volume(volume)
+        path = str(registered["path"]) if registered else self._volume_path(volume)
+        if create:
+            os.makedirs(path, exist_ok=True)
+        elif not os.path.isdir(path):
+            raise SpaceError(
+                f"no volume directory {path}: create it with `mvm volume create"
+                f" {volume}` or `mvm space create --volume {volume}` first"
+            )
+        settings = volumes_settings(self.cfg)
+        try:
+            os.chown(path, int(settings["uid"]), int(settings["gid"]))
+        except OSError as exc:
+            self.log(f"chown {path} failed: {exc}")
+        return path
+
+    def _free_mp_slot(self, vmid: int) -> str:
+        conf = self.pve.config(self.pve.local_node, int(vmid))
+        for index in range(32):
+            if f"mp{index}" not in conf:
+                return f"mp{index}"
+        raise SpaceError(
+            f"space guest {vmid} has no free mount point (mp0..mp31)")
+
+    def _attach_mp(self, vmid: int, host_path: str, mount_path: str, *,
+                   ro: bool = False) -> str:
+        slot = self._free_mp_slot(vmid)
+        option = f"{host_path},mp={mount_path}" + (",ro=1" if ro else "")
+        self.pve.set(self.pve.local_node, int(vmid), [(f"--{slot}", option)])
+        return slot
+
+    def _requested_volumes(self, name: str,
+                           volumes: Sequence[Any] | None) -> list[tuple[str, str]]:
+        items: list[tuple[str, str]] = []
+        for item in volumes or []:
+            if isinstance(item, str):
+                volume, _, mount = item.partition(":")
+                items.append((volume, mount or str(self.settings["volume_mount"])))
+            elif isinstance(item, (list, tuple)) and len(item) == 2:
+                items.append((str(item[0]), str(item[1])))
+        if not items and self.settings["volume_per_space"]:
+            items.append((f"spaces/{name}", str(self.settings["volume_mount"])))
+        return items
 
     def _used_vmids(self) -> set[int]:
         used: set[int] = set()
@@ -154,9 +263,25 @@ class Spaces:
         finally:
             if mounted_here:
                 self.pve.run([PCT, "unmount", str(int(vmid))], check=False)
+            try:
+                os.chmod(f"/var/lib/lxc/{int(vmid)}", 0o755)
+            except OSError:
+                pass
+
+    def _kick_dhcp(self, vmid: int) -> None:
+        """Ask the guest to retry DHCP after a crowded simultaneous boot."""
+        try:
+            self.pve.exec(self.pve.local_node, int(vmid),
+                          ["systemctl", "restart", "systemd-networkd"],
+                          timeout=30)
+        except PveError as exc:
+            self.log(f"space guest {vmid}: DHCP retry failed: {exc}")
 
     def _wait_ready(self, vmid: int, deadline: float) -> str:
         last_error = ""
+        next_kick = time.time() + 20
+        kicks = 0
+        no_ip_since: float | None = None
         while time.time() < deadline:
             try:
                 status = self.pve.status(self.pve.local_node, vmid)
@@ -168,6 +293,25 @@ class Spaces:
                 if ip and self._tcp_ready(ip, self._port()):
                     return ip
                 last_error = f"spacesd not answering yet (ip={ip or '-'})"
+                # Many guests booting at once can lose the DHCP race; nudge
+                # systemd-networkd a couple of times instead of giving up.
+                if not ip:
+                    if no_ip_since is None:
+                        no_ip_since = time.time()
+                    elif kicks >= 3 and time.time() - no_ip_since > 60:
+                        raise SpaceError(
+                            f"space guest {vmid} got no DHCP address after"
+                            " 3 retries (60s). The DHCP pool may be exhausted"
+                            " or firewalled; check the DHCP server, or give"
+                            " spaces a static address."
+                        )
+                else:
+                    no_ip_since = None
+                if not ip and kicks < 3 and time.time() >= next_kick:
+                    self.log(f"space guest {vmid}: no IP yet, retrying DHCP")
+                    self._kick_dhcp(vmid)
+                    kicks += 1
+                    next_kick = time.time() + 20
             time.sleep(2)
         raise SpaceError(
             f"space guest {vmid} did not become ready in time: {last_error}"
@@ -202,6 +346,10 @@ class Spaces:
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
             "error": row.get("error") or "",
+            "volumes": [
+                {"volume": item["volume"], "mount_path": item["mount_path"]}
+                for item in self.db.list_space_volumes(row["name"])
+            ],
             "published": bool(row.get("published")),
             "relay": (
                 {
@@ -253,6 +401,7 @@ class Spaces:
         memory_mb: int | None = None,
         disk_gb: int | None = None,
         env: dict[str, str] | None = None,
+        volumes: Sequence[Any] | None = None,
         ports: Sequence[int] | None = None,
         ready_timeout_secs: int | None = None,
         dry_run: bool = False,
@@ -325,6 +474,9 @@ class Spaces:
                      if settings.get("nameserver") else
                      "# no spaces.nameserver configured (guest inherits the host"
                      " resolv.conf)"),
+                    *[shell_join([PCT, "set", "<vmid>", "--mp0",
+                                  f"{self._volume_path(v)},{'mp='}{m}"])
+                      for v, m in self._requested_volumes(name, volumes)],
                     shell_join([PCT, "mount", "<vmid>"]),
                     "# write /etc/cua/env-token (0600, chown 100000+uid)",
                     shell_join([PCT, "unmount", "<vmid>"]),
@@ -337,29 +489,27 @@ class Spaces:
         token = str((env or {}).get("CUA_ENV_TOKEN") or "") or secrets.token_hex(32)
         template_vmid = int(image_row["template_vmid"])
         vmid = self._allocate_vmid(name)
-        created = False
         try:
-            self.log(f"cloning template {template_vmid} -> {vmid}")
             # A template container created with `pct template` is backed by
             # base-<vmid>-disk-0 and clones are linked (~1s, no disk copy).
-            # Older templates (or a template flag without the rename) cannot
-            # linked-clone; fall back to a full copy instead of failing.
-            try:
-                self.pve.run(
-                    [PCT, "clone", str(template_vmid), str(vmid),
-                     "--hostname", hostname, "--full", "0"],
-                    timeout=300,
-                )
-            except PveError as exc:
-                if "Linked clone" not in str(exc):
-                    raise
-                self.log("linked clone unavailable; copying the template in full")
-                self.pve.run(
-                    [PCT, "clone", str(template_vmid), str(vmid),
-                     "--hostname", hostname, "--full", "1"],
-                    timeout=900,
-                )
-            created = True
+            # Proxmox locks the template for the duration of a clone, so this
+            # serializes concurrent creates and waits out other locks.
+            self._clone_space(int(template_vmid), int(vmid), hostname)
+            # Record ownership *before* configuring/booting, so a crash or a
+            # service restart can never leave a booted container unowned.
+            self.db.insert_space(
+                name=name,
+                vmid=vmid,
+                node=node,
+                hostname=hostname,
+                image_ref=str(image_row["reference"]),
+                image_digest=str(image_row["digest"]),
+                template_vmid=template_vmid,
+                cpus=effective_cpus,
+                memory_mb=effective_memory,
+                disk_gb=effective_disk,
+                status="provisioning",
+            )
             self.pve.set(node, vmid, [
                 ("--cores", str(effective_cpus)),
                 ("--memory", str(effective_memory)),
@@ -381,6 +531,18 @@ class Spaces:
                     self.pve.run([PCT, "set", str(vmid), *extra], timeout=120)
                 except PveError as exc:
                     self.log(f"nameserver set skipped: {exc}")
+            attached: list[dict[str, Any]] = []
+            for volume, mount in self._requested_volumes(name, volumes):
+                path = self._prepare_volume(volume)
+                slot = self._attach_mp(vmid, path, mount)
+                self.db.insert_space_volume(space=name, volume=volume,
+                                            mount_path=mount)
+                attached.append({"volume": volume, "mount_path": mount,
+                                 "mp": slot})
+            if attached:
+                self.log(f"space {name}: mounted "
+                         + ", ".join(f"{a['volume']}->{a['mount_path']}"
+                                     for a in attached))
             if effective_disk > int(settings["template_disk_gb"]):
                 try:
                     self.pve.run(
@@ -390,24 +552,20 @@ class Spaces:
                 except PveError as exc:
                     self.log(f"resize skipped: {exc}")
             self._write_token(vmid, token)
+            # `pct mount` leaves /var/lib/lxc/<vmid> at 0700, and an
+            # unprivileged LXC cannot start from a directory its mapped root
+            # cannot traverse: make it world-searchable before booting.
+            try:
+                os.chmod(f"/var/lib/lxc/{int(vmid)}", 0o755)
+            except OSError as exc:
+                self.log(f"chmod /var/lib/lxc/{vmid} failed: {exc}")
             self.pve.start(node, vmid)
             deadline = time.time() + timeout
             ip = self._wait_ready(vmid, deadline)
             endpoints = self._endpoints(ip)
-            self.db.insert_space(
-                name=name,
-                vmid=vmid,
-                node=node,
-                hostname=hostname,
-                image_ref=str(image_row["reference"]),
-                image_digest=str(image_row["digest"]),
-                template_vmid=template_vmid,
-                cpus=effective_cpus,
-                memory_mb=effective_memory,
-                disk_gb=effective_disk,
-                status="running",
-                endpoints=json.dumps(endpoints) if endpoints else "",
-            )
+            self.db.update_space(name, status="running",
+                                 endpoints=json.dumps(endpoints) if endpoints else "",
+                                 error="")
             self.db.record_op(
                 "space-create", name, "ok",
                 f"vmid={vmid} node={node} image={image_row['digest']}",
@@ -415,22 +573,13 @@ class Spaces:
             row = self.db.get_space(name)
             assert row is not None
             return self._row_to_view(row, live_status="running")
-        except (SpaceError, PveError, ImageError) as exc:
-            if created:
-                # Record what exists so it can be inspected, stopped or deleted.
-                try:
-                    self.db.insert_space(
-                        name=name, vmid=vmid, node=node, hostname=hostname,
-                        image_ref=str(image_row["reference"]),
-                        image_digest=str(image_row["digest"]),
-                        template_vmid=template_vmid, cpus=effective_cpus,
-                        memory_mb=effective_memory, disk_gb=effective_disk,
-                        status="error", error=str(exc)[:2000],
-                    )
-                    self.db.record_op("space-create", name, "error",
-                                      f"vmid={vmid} {exc}")
-                except Exception:  # noqa: BLE001 - keep the original error
-                    pass
+        except Exception as exc:  # noqa: BLE001 - keep ownership, then re-raise
+            row = self.db.get_space(name)
+            if row:
+                self.db.update_space(name, status="error",
+                                     error=str(exc)[:2000])
+                self.db.record_op("space-create", name, "error",
+                                  f"vmid={vmid} {exc}")
             raise
         finally:
             if not self.db.get_space(name):
@@ -485,6 +634,19 @@ class Spaces:
         except PveError:
             pass
         self.pve.destroy(node, vmid, force=force)
+        volumes = self.db.list_space_volumes(name)
+        if not self.settings["volume_keep_on_delete"]:
+            for item in volumes:
+                volume = str(item["volume"])
+                if not volume.startswith("spaces/"):
+                    continue  # never delete a hand-made volume automatically
+                path = self._volume_path(volume)
+                try:
+                    if os.path.isdir(path) and not os.listdir(path):
+                        os.rmdir(path)
+                except OSError as exc:
+                    self.log(f"space {name}: cannot remove {path}: {exc}")
+        self.db.delete_space_volumes(name)
         self.db.delete_space(name)
         self.db.release_vmid(vmid)
         self.db.record_op("space-delete", name, "ok", f"vmid={vmid} node={node}")
@@ -706,6 +868,87 @@ class Spaces:
                                   relay_url="")
         self.db.record_op("space-unpublish", name, "ok", relay_ref)
         return {"name": name, "relay_space": relay_ref, "unpublished": True}
+
+    # -- volumes of a running/stopped Space ----------------------------
+    def attach_volume(self, name: str, volume: str,
+                      mount_path: str | None = None, *, read_only: bool = False,
+                      no_restart: bool = False) -> dict[str, Any]:
+        row = self.db.get_space(name)
+        if not row:
+            raise SpaceNotFound(f"no such space: {name}")
+        mount = mount_path or str(self.settings["volume_mount"])
+        path = self._prepare_volume(volume, create=False)
+        node = str(row["node"])
+        vmid = int(row["vmid"])
+        state = self.pve.status(node, vmid)
+        if state == "running":
+            if no_restart:
+                raise SpaceError(
+                    f"space {name} is running; a container mount cannot be added"
+                    " live. Stop it first or drop --no-restart"
+                )
+            self.pve.stop(node, vmid)
+            try:
+                slot = self._attach_mp(vmid, path, mount, ro=read_only)
+            except Exception:
+                self.pve.start(node, vmid)
+                raise
+            self.pve.start(node, vmid)
+            ip = self._wait_ready(vmid, time.time()
+                                  + int(self.settings["ready_timeout_secs"]))
+            endpoints = self._endpoints(ip)
+            self.db.update_space(name, status="running",
+                                 endpoints=json.dumps(endpoints) if endpoints else "")
+        else:
+            slot = self._attach_mp(vmid, path, mount, ro=read_only)
+        self.db.insert_space_volume(space=name, volume=volume, mount_path=mount)
+        self.db.record_op("space-volume.attach", name, "ok",
+                          f"{volume} -> {mount} ({slot})")
+        result = self.get(name)
+        result["attached"] = {"volume": volume, "mount_path": mount, "mp": slot}
+        return result
+
+    def detach_volume(self, name: str, volume: str, *,
+                      no_restart: bool = False) -> dict[str, Any]:
+        row = self.db.get_space(name)
+        if not row:
+            raise SpaceNotFound(f"no such space: {name}")
+        node = str(row["node"])
+        vmid = int(row["vmid"])
+        conf = self.pve.config(node, vmid)
+        slot = None
+        for key, raw in conf.items():
+            if not re.fullmatch(r"mp\d+", str(key)):
+                continue
+            values = raw if isinstance(raw, list) else [raw]
+            for value in values:
+                if str(value).startswith(self._volume_path(volume) + ","):
+                    slot = str(key)
+                    break
+        if slot is None:
+            raise SpaceError(f"space {name} has no mount for volume {volume}")
+        state = self.pve.status(node, vmid)
+        if state == "running":
+            if no_restart:
+                raise SpaceError(
+                    f"space {name} is running; stop it first or drop --no-restart")
+            self.pve.stop(node, vmid)
+            try:
+                self.pve.set(node, vmid, [], delete=[slot])
+            except Exception:
+                self.pve.start(node, vmid)
+                raise
+            self.pve.start(node, vmid)
+            ip = self._wait_ready(vmid, time.time()
+                                  + int(self.settings["ready_timeout_secs"]))
+            endpoints = self._endpoints(ip)
+            self.db.update_space(name, status="running",
+                                 endpoints=json.dumps(endpoints) if endpoints else "")
+        else:
+            self.pve.set(node, vmid, [], delete=[slot])
+        self.db.delete_space_volume(name, volume)
+        self.db.record_op("space-volume.detach", name, "ok", f"{volume} ({slot})")
+        return self.get(name)
 
     # -- guest commands ------------------------------------------------
     def exec(self, name: str, argv: Sequence[str], *,

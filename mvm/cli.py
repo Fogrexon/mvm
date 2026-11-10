@@ -319,6 +319,16 @@ class ApiBackend:
     def space_publish(self, name: str, action: str) -> dict[str, Any]:
         return self._request("POST", f"/v1/spaces/{name}/{action}", timeout=300)
 
+    def space_volume(self, name: str, action: str, volume: str,
+                     *, mount_path: str | None, read_only: bool,
+                     no_restart: bool) -> dict[str, Any]:
+        body: dict[str, Any] = {"volume": volume, "read_only": read_only,
+                                "no_restart": no_restart}
+        if mount_path:
+            body["mount_path"] = mount_path
+        return self._request("POST", f"/v1/spaces/{name}/volumes/{action}", body,
+                             timeout=900)
+
     def space_resize(self, name: str, *, disk_gb: int | None,
                      grow_gb: int | None, dry_run: bool) -> dict[str, Any]:
         body: dict[str, Any] = {"dry_run": dry_run}
@@ -473,6 +483,16 @@ class DirectBackend:
                      grow_gb: int | None, dry_run: bool) -> dict[str, Any]:
         return self._spaces().resize(name, disk_gb=disk_gb, grow_gb=grow_gb,
                                      dry_run=dry_run)
+
+    def space_volume(self, name: str, action: str, volume: str,
+                     *, mount_path: str | None, read_only: bool,
+                     no_restart: bool) -> dict[str, Any]:
+        spaces = self._spaces()
+        if action == "attach":
+            return spaces.attach_volume(name, volume, mount_path,
+                                        read_only=read_only,
+                                        no_restart=no_restart)
+        return spaces.detach_volume(name, volume, no_restart=no_restart)
 
     def spaces_autogrow(self, *, dry_run: bool) -> dict[str, Any]:
         return self._spaces().autogrow(dry_run=dry_run)
@@ -1376,6 +1396,7 @@ def cmd_space(cfg: dict[str, Any], args: argparse.Namespace) -> int:
             memory_mb=args.memory,
             disk_gb=args.disk,
             env=_parse_env(args.env),
+            volumes=list(args.volume or []),
             ready_timeout_secs=args.ready_timeout,
             dry_run=args.dry_run,
         )
@@ -1417,6 +1438,9 @@ def cmd_space(cfg: dict[str, Any], args: argparse.Namespace) -> int:
                     ("cpus", result.get("cpus")),
                     ("memory_mb", result.get("memory_mb")),
                     ("endpoint", endpoints.get("host", "-")),
+                    ("volumes", ", ".join(
+                        f"{item['volume']}->{item['mount_path']}"
+                        for item in result.get("volumes") or []) or "-"),
                     ("published", "yes" if result.get("published") else "no"),
                     ("relay", ((result.get("relay") or {}).get("url") or "-")),
                     ("created_at", result.get("created_at")),
@@ -1454,6 +1478,25 @@ def cmd_space(cfg: dict[str, Any], args: argparse.Namespace) -> int:
         if result.get("stderr"):
             sys.stderr.write(result["stderr"])
         return int(result.get("returncode") or 0)
+
+    if action in {"volume-attach", "volume-detach"}:
+        result = backend.space_volume(
+            args.name,
+            "attach" if action == "volume-attach" else "detach",
+            args.volume,
+            mount_path=getattr(args, "path", None),
+            read_only=getattr(args, "read_only", False),
+            no_restart=getattr(args, "no_restart", False),
+        )
+        if args.output == "json":
+            _emit_json(result)
+        elif action == "volume-attach":
+            attached = result.get("attached") or {}
+            print(f"attached volume {args.volume} to {result['name']} at"
+                  f" {attached.get('mount_path')} ({attached.get('mp')})")
+        else:
+            print(f"detached volume {args.volume} from {result['name']}")
+        return 0
 
     if action == "resize":
         result = backend.space_resize(
@@ -1782,6 +1825,10 @@ def build_parser() -> argparse.ArgumentParser:
     space_create.add_argument("--disk", type=int, default=None, help="GiB")
     space_create.add_argument("--env", action="append", default=[],
                               metavar="KEY=VALUE")
+    space_create.add_argument("--volume", action="append", default=[],
+                              metavar="NAME[:/mount]",
+                              help="host directory under volumes_root (default:"
+                                   " one per Space at /workspace)")
     space_create.add_argument("--ready-timeout", type=int, default=None)
     space_create.add_argument("--dry-run", action="store_true")
     space_create.set_defaults(func=cmd_space)
@@ -1805,6 +1852,20 @@ def build_parser() -> argparse.ArgumentParser:
     space_exec.add_argument("--timeout", type=int, default=120)
     space_exec.add_argument("command", nargs=argparse.REMAINDER)
     space_exec.set_defaults(func=cmd_space)
+    volume_attach = space_sub.add_parser("volume-attach", parents=[common],
+                                        help="mount a host volume into a space")
+    volume_attach.add_argument("name")
+    volume_attach.add_argument("volume")
+    volume_attach.add_argument("--path", default=None, help="mount path in the guest")
+    volume_attach.add_argument("--read-only", action="store_true")
+    volume_attach.add_argument("--no-restart", action="store_true")
+    volume_attach.set_defaults(func=cmd_space)
+    volume_detach = space_sub.add_parser("volume-detach", parents=[common],
+                                        help="unmount a host volume from a space")
+    volume_detach.add_argument("name")
+    volume_detach.add_argument("volume")
+    volume_detach.add_argument("--no-restart", action="store_true")
+    volume_detach.set_defaults(func=cmd_space)
     space_resize = space_sub.add_parser("resize", parents=[common],
                                         help="grow a space's disk (online)")
     space_resize.add_argument("name")

@@ -160,13 +160,13 @@ function leaseForGpu(gpu) {
 export const overviewView = {
   mounted: false,
   endpoints: [
-    { name: "health", every: 4 },
-    { name: "nodes", every: 2 },
-    { name: "gpus", every: 3 },
-    { name: "guests", every: 3 },
-    { name: "instances", every: 2 },
-    { name: "volumes", every: 3 },
-    { name: "operations", every: 2 },
+    { name: "health", maxAgeMs: 5000 },
+    { name: "instances", maxAgeMs: 5000 },
+    { name: "nodes", maxAgeMs: 15000 },
+    { name: "gpus", maxAgeMs: 20000 },
+    { name: "guests", maxAgeMs: 20000 },
+    { name: "volumes", maxAgeMs: 20000 },
+    { name: "operations", maxAgeMs: 10000 },
   ],
 
   mount(root) {

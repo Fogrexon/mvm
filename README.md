@@ -342,6 +342,8 @@ mvm space inspect dev-a
 mvm space exec dev-a -- hostname
 mvm space stop dev-a && mvm space start dev-a
 mvm space rm dev-a
+mvm space volume-attach demo data --path /data  # host volume into a Space
+mvm space volume-detach demo data
 mvm space resize demo --grow 8                 # grow 16G -> 24G (online, ~1s)
 mvm space resize demo --disk 32                # target size (grow only)
 mvm space autogrow [--dry-run]                 # grow spaces with <15% free
@@ -436,6 +438,26 @@ minutes and `mvm space start` checks once more when a Space boots.
 (stdout/stderr are base64 in the REST API). v1 is local-node only: cloning,
 `pct mount` and `pct exec` have no remote API equivalent.
 
+### Per-Space persistent storage
+
+A Space is disposable; its data does not have to be. Every Space gets a host
+directory mounted at `/workspace` by default (`spaces.volume_per_space: true`,
+under `<volumes_root>/spaces/<name>`, chowned to the unprivileged mapping):
+
+```bash
+sudo mvm space create dev-a --volume data:/workspace   # explicit volume
+sudo mvm space create dev-b                             # -> spaces/dev-b:/workspace
+sudo mvm space volume-attach dev-b models --path /models --read-only
+sudo mvm space volume-detach dev-b models
+sudo mvm space inspect dev-b        # shows the mounted volumes
+```
+
+The directory is a plain host directory (same mechanism as `mvm volume`), so it
+is **not** part of the container rootfs: `mvm space rm` deletes the container but
+keeps the volume (`spaces.volume_keep_on_delete: true`), and a new Space can
+mount the same directory again. Attaching to a running Space costs one
+stop/start (~9 s); adding a mount at create time costs nothing.
+
 ### Publishing a Space to the Cua relay (open it from other devices)
 
 A Space lives on this network. To open it from another computer, phone or the
@@ -486,6 +508,9 @@ account tokens`.
 | `spaces.cache_dir` | `/var/lib/mvm/images` | conversion workspace |
 | `spaces.crane` | `/usr/local/bin/crane` | static OCI client |
 | `spaces.hostname_prefix` | `cua-` | guest hostname prefix |
+| `spaces.volume_per_space` | `true` | give every Space a volume at `volume_mount` |
+| `spaces.volume_mount` | `/workspace` | guest mount path for that volume |
+| `spaces.volume_keep_on_delete` | `true` | keep the directory when a Space is deleted |
 | `spaces.cua_user` | (empty) | user whose `~/.cua` is signed in (enables publish) |
 | `spaces.cua_bin` | `cua` | `cua` CLI used for publishing |
 
