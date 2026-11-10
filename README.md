@@ -312,6 +312,9 @@ mvm space inspect dev-a
 mvm space exec dev-a -- hostname
 mvm space stop dev-a && mvm space start dev-a
 mvm space rm dev-a
+mvm space resize demo --grow 8                 # grow 16G -> 24G (online, ~1s)
+mvm space resize demo --disk 32                # target size (grow only)
+mvm space autogrow [--dry-run]                 # grow spaces with <15% free
 mvm space publish relay-test                  # publish to the Cua relay (URL for other devices)
 mvm space unpublish relay-test
 mvm space images                              # OCI digest -> template container
@@ -389,6 +392,15 @@ on the thin pool), applies cores/memory, writes the `cua-spacesd` token to
 starts it, waits for the guest IP and a TCP connect to `3211`, then records the
 row in `spaces` with its endpoint.
 
+Disks are thin-provisioned and start at `spaces.default_disk_gb` (16 GiB, of
+which the image uses about 3.3 GiB), so an idle Space costs only its real data.
+Growing is **online and takes about a second** (`mvm space resize NAME --grow 8`,
+`--disk 32`); shrinking is not possible (ext4 on LVM-thin). `mvm space autogrow`
+grows any running Space whose free space fell below
+`spaces.autogrow.min_free_percent` (15%) by `spaces.autogrow.step_gb` (8) up to
+`spaces.max_disk_gb` (64); the `mvm-space-autogrow.timer` runs it every 15
+minutes and `mvm space start` checks once more when a Space boots.
+
 `status` is read live from Proxmox, `stop`/`start` map to `pct stop`/`start`,
 `delete` stops and destroys the container. `exec` runs through `pct exec`
 (stdout/stderr are base64 in the REST API). v1 is local-node only: cloning,
@@ -433,8 +445,10 @@ account tokens`.
 | `spaces.template_storage` | `local` | storage holding the rootfs tarball |
 | `spaces.template_rootfs_storage` | `local-lvm` | storage for template containers |
 | `spaces.template_vmid_start` / `_end` | `940` / `949` | template container vmid range |
-| `spaces.template_disk_gb` | `24` | template/Space rootfs size |
-| `spaces.default_cpus` / `_memory_mb` / `_disk_gb` | 4 / 8192 / 32 | per-Space defaults |
+| `spaces.template_disk_gb` | `16` | template/Space rootfs size (thin) |
+| `spaces.default_cpus` / `_memory_mb` / `_disk_gb` | 4 / 8192 / 16 | per-Space defaults |
+| `spaces.max_disk_gb` | `64` | hard ceiling for growth |
+| `spaces.autogrow.min_free_percent` / `.step_gb` | 15 / 8 | grow when free space drops below this |
 | `spaces.max_cpus` / `_max_memory_mb` | 16 / 49152 | limits refused before any pct call |
 | `spaces.desktop_user` / `_uid` | `cua` / `1000` | guest user that runs the desktop |
 | `spaces.spacesd_port` | `3211` | published guest port (cua-spacesd) |

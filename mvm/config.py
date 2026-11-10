@@ -178,13 +178,20 @@ DEFAULTS: dict[str, Any] = {
         # Template containers live outside the instance vmid pool.
         "template_vmid_start": 940,
         "template_vmid_end": 949,
-        "template_disk_gb": 32,
+        "template_disk_gb": 16,
         # Per-Space defaults and limits.
         "default_cpus": 4,
         "default_memory_mb": 8192,
-        "default_disk_gb": 32,
+        "default_disk_gb": 16,
         "max_cpus": 16,
         "max_memory_mb": 49152,
+        # Spaces are thin-provisioned: start small and grow online (about one
+        # second) when the guest actually needs it.  Shrinking is not possible.
+        "max_disk_gb": 64,
+        "autogrow": {
+            "min_free_percent": 15,
+            "step_gb": 8,
+        },
         "desktop_user": "cua",
         "desktop_uid": 1000,
         "spacesd_port": 3211,
@@ -421,10 +428,11 @@ def spaces_settings(cfg: dict[str, Any]) -> dict[str, Any]:
         "template_rootfs_storage": str(rootfs_storage),
         "template_vmid_start": template_start,
         "template_vmid_end": template_end,
-        "template_disk_gb": int(block.get("template_disk_gb", 32)),
+        "template_disk_gb": int(block.get("template_disk_gb", 16)),
         "default_cpus": int(block.get("default_cpus", 4)),
         "default_memory_mb": int(block.get("default_memory_mb", 8192)),
-        "default_disk_gb": int(block.get("default_disk_gb", 32)),
+        "default_disk_gb": int(block.get("default_disk_gb", 16)),
+        "max_disk_gb": int(block.get("max_disk_gb", 64)),
         "max_cpus": int(block.get("max_cpus", 16)),
         "max_memory_mb": int(block.get("max_memory_mb", 49152)),
         "desktop_user": str(block.get("desktop_user") or "cua"),
@@ -437,6 +445,11 @@ def spaces_settings(cfg: dict[str, Any]) -> dict[str, Any]:
         "nameserver": str(block.get("nameserver")
                           or (cfg.get("network") or {}).get("nameserver") or ""),
         "searchdomain": str(block.get("searchdomain") or ""),
+        "autogrow": {
+            "min_free_percent": int((block.get("autogrow") or {}).get(
+                "min_free_percent", 15)),
+            "step_gb": int((block.get("autogrow") or {}).get("step_gb", 8)),
+        },
         "cua_user": str(block.get("cua_user") or ""),
         "cua_bin": str(block.get("cua_bin") or "cua"),
     }

@@ -449,6 +449,13 @@ class Spaces:
         endpoints = self._endpoints(ip)
         self.db.update_space(name, status="running",
                              endpoints=json.dumps(endpoints) if endpoints else "")
+        try:
+            action = self._autogrow_one(row)
+            if action:
+                self.log(f"space {name}: autogrow {action['from_gb']}G"
+                         f" -> {action['to_gb']}G (used {action['used_percent']}%)")
+        except (SpaceError, PveError) as exc:
+            self.log(f"space {name}: autogrow skipped: {exc}")
         if row.get("published"):
             # The relay drops a Space's tunnel when it stops; publish it again.
             try:
@@ -482,6 +489,109 @@ class Spaces:
         self.db.release_vmid(vmid)
         self.db.record_op("space-delete", name, "ok", f"vmid={vmid} node={node}")
         return {"name": name, "vmid": vmid, "deleted": True}
+
+    # -- disk growth ---------------------------------------------------
+    def _guest_usage(self, vmid: int) -> dict[str, Any] | None:
+        """`df -kP /` inside the guest (POSIX output, no locale surprises)."""
+        result = self.pve.exec(self.pve.local_node, int(vmid),
+                               ["df", "-kP", "/"], timeout=30)
+        if result.get("returncode") != 0:
+            return None
+        lines = [line for line in (result.get("stdout") or "").splitlines()
+                 if line.strip()]
+        if len(lines) < 2:
+            return None
+        parts = lines[-1].split()
+        if len(parts) < 6:
+            return None
+        try:
+            return {
+                "size_kb": int(parts[1]),
+                "used_kb": int(parts[2]),
+                "avail_kb": int(parts[3]),
+                "used_percent": int(str(parts[4]).rstrip("%")),
+            }
+        except ValueError:
+            return None
+
+    def resize(self, name: str, *, disk_gb: int | None = None,
+               grow_gb: int | None = None, dry_run: bool = False) -> dict[str, Any]:
+        """Grow a Space's rootfs. Growth is online and takes about a second."""
+        row = self.db.get_space(name)
+        if not row:
+            raise SpaceNotFound(f"no such space: {name}")
+        current = int(row.get("disk_gb") or self.settings["template_disk_gb"])
+        if disk_gb is not None:
+            target = int(disk_gb)
+        elif grow_gb:
+            target = current + int(grow_gb)
+        else:
+            raise SpaceError("resize needs --disk <GB> or --grow <GB>")
+        if target <= current:
+            raise SpaceError(
+                f"space {name} is {current}G; a Space disk cannot shrink"
+                f" (asked for {target}G)"
+            )
+        if target > int(self.settings["max_disk_gb"]):
+            raise SpaceError(
+                f"{target}G is above spaces.max_disk_gb="
+                f"{self.settings['max_disk_gb']}G; raise it in the mvm config first"
+            )
+        status = self.pve.status(str(row["node"]), int(row["vmid"]))
+        if dry_run:
+            return {"dry_run": True, "name": name, "vmid": int(row["vmid"]),
+                    "status": status, "from_gb": current, "to_gb": target}
+        self.pve.run(
+            [PCT, "resize", str(int(row["vmid"])), "rootfs", f"{target}G"],
+            timeout=600,
+        )
+        self.db.update_space(name, disk_gb=target)
+        self.db.record_op("space-resize", name, "ok",
+                          f"rootfs {current}G->{target}G (status={status})")
+        return self.get(name)
+
+    def _autogrow_one(self, row: dict[str, Any], *, dry_run: bool = False
+                      ) -> dict[str, Any] | None:
+        settings = self.settings["autogrow"]
+        if self.pve.status(str(row["node"]), int(row["vmid"])) != "running":
+            return None
+        usage = self._guest_usage(int(row["vmid"]))
+        if not usage:
+            return None
+        threshold = 100 - int(settings["min_free_percent"])
+        if usage["used_percent"] < threshold:
+            return None
+        current = int(row.get("disk_gb") or self.settings["template_disk_gb"])
+        target = min(current + int(settings["step_gb"]),
+                     int(self.settings["max_disk_gb"]))
+        if target <= current:
+            return None
+        action = {
+            "name": row["name"],
+            "from_gb": current,
+            "to_gb": target,
+            "used_percent": usage["used_percent"],
+            "avail_kb": usage["avail_kb"],
+        }
+        if dry_run:
+            return action
+        self.resize(str(row["name"]), disk_gb=target)
+        return action
+
+    def autogrow(self, *, dry_run: bool = False) -> dict[str, Any]:
+        """Grow every running Space whose free space dropped below the threshold."""
+        actions: list[dict[str, Any]] = []
+        for row in self.db.list_spaces():
+            try:
+                action = self._autogrow_one(row, dry_run=dry_run)
+            except (SpaceError, PveError) as exc:
+                self.log(f"autogrow {row['name']}: {exc}")
+                continue
+            if action:
+                actions.append(action)
+        return {"dry_run": dry_run, "actions": actions,
+                "min_free_percent": int(self.settings["autogrow"]["min_free_percent"]),
+                "step_gb": int(self.settings["autogrow"]["step_gb"])}
 
     # -- Cua relay publication -----------------------------------------
     def _cua(self, argv: Sequence[str], *, env: dict[str, str] | None = None,

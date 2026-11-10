@@ -316,6 +316,19 @@ class ApiBackend:
     def space_publish(self, name: str, action: str) -> dict[str, Any]:
         return self._request("POST", f"/v1/spaces/{name}/{action}", timeout=300)
 
+    def space_resize(self, name: str, *, disk_gb: int | None,
+                     grow_gb: int | None, dry_run: bool) -> dict[str, Any]:
+        body: dict[str, Any] = {"dry_run": dry_run}
+        if disk_gb is not None:
+            body["disk_gb"] = disk_gb
+        if grow_gb is not None:
+            body["grow_gb"] = grow_gb
+        return self._request("POST", f"/v1/spaces/{name}/resize", body, timeout=600)
+
+    def spaces_autogrow(self, *, dry_run: bool) -> dict[str, Any]:
+        return self._request("POST", "/v1/spaces/autogrow",
+                             {"dry_run": dry_run}, timeout=900)
+
 
 
 class DirectBackend:
@@ -447,6 +460,14 @@ class DirectBackend:
     def space_publish(self, name: str, action: str) -> dict[str, Any]:
         spaces = self._spaces()
         return spaces.publish(name) if action == "publish" else spaces.unpublish(name)
+
+    def space_resize(self, name: str, *, disk_gb: int | None,
+                     grow_gb: int | None, dry_run: bool) -> dict[str, Any]:
+        return self._spaces().resize(name, disk_gb=disk_gb, grow_gb=grow_gb,
+                                     dry_run=dry_run)
+
+    def spaces_autogrow(self, *, dry_run: bool) -> dict[str, Any]:
+        return self._spaces().autogrow(dry_run=dry_run)
 
 
 
@@ -1239,6 +1260,37 @@ def cmd_space(cfg: dict[str, Any], args: argparse.Namespace) -> int:
             sys.stderr.write(result["stderr"])
         return int(result.get("returncode") or 0)
 
+    if action == "resize":
+        result = backend.space_resize(
+            args.name, disk_gb=args.disk, grow_gb=args.grow, dry_run=args.dry_run
+        )
+        if args.output == "json":
+            _emit_json(result)
+        elif result.get("dry_run"):
+            print(f"DRY-RUN  space={result['name']} vmid={result['vmid']}"
+                  f" {result['from_gb']}G -> {result['to_gb']}G"
+                  f" (status {result['status']})")
+        else:
+            print(f"resized space {result['name']} to {result['disk_gb']}G"
+                  f" (online, status {result['status']})")
+        return 0
+
+    if action == "autogrow":
+        result = backend.spaces_autogrow(dry_run=args.dry_run)
+        actions = result.get("actions") or []
+        if args.output == "json":
+            _emit_json(result)
+        else:
+            print(f"autogrow: threshold=free<{result.get('min_free_percent')}%"
+                  f" step={result.get('step_gb')}G"
+                  f" dry_run={result.get('dry_run')}")
+            if not actions:
+                print("  (no Space needed more disk)")
+            for row in actions:
+                print(f"  - {row['name']}: {row['from_gb']}G -> {row['to_gb']}G"
+                      f" (used {row['used_percent']}%)")
+        return 0
+
     if action in {"publish", "unpublish"}:
         result = backend.space_publish(args.name, action)
         if args.output == "json":
@@ -1528,6 +1580,19 @@ def build_parser() -> argparse.ArgumentParser:
     space_exec.add_argument("--timeout", type=int, default=120)
     space_exec.add_argument("command", nargs=argparse.REMAINDER)
     space_exec.set_defaults(func=cmd_space)
+    space_resize = space_sub.add_parser("resize", parents=[common],
+                                        help="grow a space's disk (online)")
+    space_resize.add_argument("name")
+    space_resize.add_argument("--disk", type=int, default=None,
+                              help="target size in GiB (grow only)")
+    space_resize.add_argument("--grow", type=int, default=None,
+                              help="add this many GiB")
+    space_resize.add_argument("--dry-run", action="store_true")
+    space_resize.set_defaults(func=cmd_space)
+    space_autogrow = space_sub.add_parser("autogrow", parents=[common],
+                                          help="grow spaces that are low on free disk")
+    space_autogrow.add_argument("--dry-run", action="store_true")
+    space_autogrow.set_defaults(func=cmd_space)
     for action, help_text in (
         ("publish", "publish a space to the Cua relay (open it from other devices)"),
         ("unpublish", "take a space off the Cua relay (it keeps running)"),

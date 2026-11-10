@@ -119,6 +119,12 @@ class Api:
         routes.add("POST", r"/v1/spaces", self.space_create)
         routes.add("GET", r"/v1/spaces/images", self.spaces_images)
         routes.add("POST", r"/v1/spaces/images", self.space_image_build)
+        routes.add("POST", r"/v1/spaces/autogrow", self.spaces_autogrow)
+        routes.add(
+            "POST",
+            rf"/v1/spaces/(?P<name>{_REF})/resize",
+            self.space_resize,
+        )
         routes.add("GET", rf"/v1/spaces/(?P<name>{_REF})", self.space_get)
         routes.add("DELETE", rf"/v1/spaces/(?P<name>{_REF})", self.space_delete)
         routes.add(
@@ -529,6 +535,29 @@ class Api:
         if params["action"] == "publish":
             return 200, spaces.publish(params["name"])
         return 200, spaces.unpublish(params["name"])
+
+    def spaces_autogrow(
+        self, *, db: Database, pve: Pve, body: dict[str, Any], **_kwargs: Any
+    ) -> tuple[int, dict[str, Any]]:
+        spaces = Spaces(self.cfg, db, pve, log=LOG.warning)
+        return 200, spaces.autogrow(dry_run=self._bool(body.get("dry_run"), False))
+
+    def space_resize(
+        self,
+        *,
+        db: Database,
+        pve: Pve,
+        params: dict[str, str],
+        body: dict[str, Any],
+        **_kwargs: Any,
+    ) -> tuple[int, dict[str, Any]]:
+        spaces = Spaces(self.cfg, db, pve, log=LOG.warning)
+        return 200, spaces.resize(
+            params["name"],
+            disk_gb=body.get("disk_gb"),
+            grow_gb=body.get("grow_gb"),
+            dry_run=self._bool(body.get("dry_run"), False),
+        )
 
     def spaces_images(
         self, *, db: Database, pve: Pve, **_kwargs: Any
