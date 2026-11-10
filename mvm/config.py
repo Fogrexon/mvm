@@ -159,6 +159,47 @@ DEFAULTS: dict[str, Any] = {
             "features": "nesting=1,keyctl=1",
         },
     },
+    # Cua Spaces: a Space is one unprivileged LXC booted from a per-image
+    # template container (linked clone).  cua-spacesd runs inside the guest and
+    # is reached on `spacesd_port`; mvm only owns the Proxmox side.
+    "spaces": {
+        "enabled": True,
+        "default_image": "ghcr.io/trycua/linux:24.04",
+        "images": [
+            {
+                "reference": "ghcr.io/trycua/linux:24.04",
+                "title": "Cua Linux 24.04 (Ubuntu desktop)",
+                "default": True,
+            }
+        ],
+        # Storage for the rootfs tarball and for the template container.
+        "template_storage": "local",
+        "template_rootfs_storage": "local-lvm",
+        # Template containers live outside the instance vmid pool.
+        "template_vmid_start": 940,
+        "template_vmid_end": 949,
+        "template_disk_gb": 32,
+        # Per-Space defaults and limits.
+        "default_cpus": 4,
+        "default_memory_mb": 8192,
+        "default_disk_gb": 32,
+        "max_cpus": 16,
+        "max_memory_mb": 49152,
+        "desktop_user": "cua",
+        "desktop_uid": 1000,
+        "spacesd_port": 3211,
+        "ready_timeout_secs": 600,
+        # OCI -> LXC conversion workspace and the static crane binary.
+        "cache_dir": "/var/lib/mvm/images",
+        "crane": "/usr/local/bin/crane",
+        "hostname_prefix": "cua-",
+        # DNS for the guest.  PVE copies the host's /etc/resolv.conf into a new
+        # container; on a host that uses Tailscale MagicDNS that points at
+        # 100.100.100.100, which a guest cannot reach, so set the LAN resolver
+        # here (empty = inherit the host, i.e. broken DNS on such a host).
+        "nameserver": "",
+        "searchdomain": "",
+    },
 }
 
 CONFIG_PATH_ENV = "MVM_CONFIG"
@@ -336,3 +377,59 @@ def read_token_file(path: str) -> str | None:
     except OSError:
         return None
     return token or None
+
+
+def spaces_settings(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Normalized Cua Spaces settings (``spaces:`` block)."""
+    block = cfg.get("spaces") or {}
+    images = block.get("images") or []
+    if not isinstance(images, list):
+        raise ConfigError("spaces.images must be a list")
+    try:
+        template_start = int(block.get("template_vmid_start", 940))
+        template_end = int(block.get("template_vmid_end", 949))
+    except (TypeError, ValueError) as exc:
+        raise ConfigError("spaces.template_vmid_start/end must be integers") from exc
+    if not (100 <= template_start <= template_end <= 999999999):
+        raise ConfigError(
+            f"invalid template vmid range {template_start}-{template_end}"
+        )
+    templates = block.get("template_storage") or cfg["storage"]["templates"]
+    rootfs_storage = block.get("template_rootfs_storage") or cfg["storage"]["rootfs"]
+    normalized_images: list[dict[str, Any]] = []
+    for item in images:
+        if isinstance(item, str):
+            normalized_images.append({"reference": item, "title": item, "default": False})
+        elif isinstance(item, dict) and item.get("reference"):
+            normalized_images.append(
+                {
+                    "reference": str(item["reference"]),
+                    "title": str(item.get("title") or item["reference"]),
+                    "default": bool(item.get("default", False)),
+                }
+            )
+    return {
+        "enabled": bool(block.get("enabled", True)),
+        "default_image": str(block.get("default_image") or "ghcr.io/trycua/linux:24.04"),
+        "images": normalized_images,
+        "template_storage": str(templates),
+        "template_rootfs_storage": str(rootfs_storage),
+        "template_vmid_start": template_start,
+        "template_vmid_end": template_end,
+        "template_disk_gb": int(block.get("template_disk_gb", 32)),
+        "default_cpus": int(block.get("default_cpus", 4)),
+        "default_memory_mb": int(block.get("default_memory_mb", 8192)),
+        "default_disk_gb": int(block.get("default_disk_gb", 32)),
+        "max_cpus": int(block.get("max_cpus", 16)),
+        "max_memory_mb": int(block.get("max_memory_mb", 49152)),
+        "desktop_user": str(block.get("desktop_user") or "cua"),
+        "desktop_uid": int(block.get("desktop_uid", 1000)),
+        "spacesd_port": int(block.get("spacesd_port", 3211)),
+        "ready_timeout_secs": int(block.get("ready_timeout_secs", 600)),
+        "cache_dir": str(block.get("cache_dir") or "/var/lib/mvm/images"),
+        "crane": str(block.get("crane") or "/usr/local/bin/crane"),
+        "hostname_prefix": str(block.get("hostname_prefix") or "cua-"),
+        "nameserver": str(block.get("nameserver")
+                          or (cfg.get("network") or {}).get("nameserver") or ""),
+        "searchdomain": str(block.get("searchdomain") or ""),
+    }

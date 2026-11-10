@@ -1,6 +1,8 @@
 # mvm — managed virtual environment control plane
 
-`mvm` (v0.2.0) manages unprivileged LXC containers across a Proxmox VE cluster.
+`mvm` (v0.3.0) manages unprivileged LXC containers across a Proxmox VE cluster,
+and **Cua Spaces**: a Space is one LXC, created and driven by the Cua Spaces
+runtime through a JSON provider (see “Cua Spaces” below).
 It owns the full lifecycle (`create / start / stop / restart / destroy`), node
 placement, resource profiles, persistent volumes, GPU leases, reconciliation with
 live Proxmox state, a SQLite state database and a small bearer-token REST API.
@@ -27,6 +29,8 @@ config files.
     ├── gpu.py                per-node GPU inventory + safe attach plans
     ├── volumes.py            persistent volumes, move/restart semantics
     ├── provision.py          placement, lifecycle, guest resolution
+    ├── images.py             OCI image -> LXC template containers (Cua Spaces)
+    ├── spaces.py             Cua Spaces: one Space == one Proxmox LXC
     ├── reconcile.py          cluster-wide DB ↔ Proxmox drift report and --fix
     ├── api.py                ThreadingHTTPServer REST API
     └── cli.py                argparse CLI (api or direct backend)
@@ -228,6 +232,15 @@ Responses are JSON; errors use a non-200 status and `{"error": "..."}`.
 | POST | `/v1/volumes/{name}/detach` | detach (`instance` optional, `no_restart`) |
 | POST | `/v1/reconcile` | drift report (`{"fix": true}` for fixes) |
 | GET | `/v1/operations?limit=N` | operations log |
+| GET | `/v1/spaces` | Cua Spaces (one Space = one LXC) |
+| POST | `/v1/spaces` | create a Space (image resolve + clone + boot + ready) |
+| GET | `/v1/spaces/{name}` | Space state and endpoints |
+| DELETE | `/v1/spaces/{name}` | destroy a Space (`?force=true`) |
+| POST | `/v1/spaces/{name}/start` \| `/stop` | power |
+| POST | `/v1/spaces/{name}/exec` | `{"argv":[...],"env":{}}` -> exit/stdout/stderr (base64) |
+| GET | `/v1/spaces/{name}/endpoints` | `{"host":"...","ports":{"3211":3211}}` |
+| GET | `/v1/spaces/images` | image cache (template containers) |
+| POST | `/v1/spaces/images` | build an OCI image into a template (`{"reference":"..."}`) |
 
 Examples:
 
@@ -291,6 +304,17 @@ mvm exec my-container -- hostname
 mvm exec 301 -- uname -a
 mvm logs 301 --lines 200
 
+# Cua Spaces (one Space = one LXC; cua-spacesd runs inside the guest)
+mvm space ls                                  # NAME VMID NODE STATUS CPUS MEM ENDPOINT IMAGE
+mvm space create dev-a --cpus 4 --memory 8192 --env CUA_ENV_TOKEN=...
+mvm space create dev-b --dry-run              # clone/set/mount/start plan, no changes
+mvm space inspect dev-a
+mvm space exec dev-a -- hostname
+mvm space stop dev-a && mvm space start dev-a
+mvm space rm dev-a
+mvm space images                              # OCI digest -> template container
+mvm space image-build ghcr.io/trycua/linux:24.04
+
 mvm reconcile                 # cluster-wide drift report
 mvm reconcile --fix
 mvm operations -n 20
@@ -316,6 +340,92 @@ allowlist when applicable.
 * Volume sizes are metadata only; enforce quotas with filesystem/storage
   policy. `volume inspect` shows the source directory, node, on-disk usage and
   free space.
+
+## Cua Spaces
+
+A **Space** is an isolated Linux machine that agents drive and people can
+watch. Cua Spaces normally runs them as Docker containers on a host; here each
+Space is an **unprivileged Proxmox LXC**, and Proxmox is operated by mvm.
+
+```
+cua CLI / SDK / app ──JSON protocol──> cua-runtime-proxmox ──HTTP──> mvm-api ──pct──> PVE
+                                        (external runtime provider)        └─ LXC = Space
+```
+
+The integration point on the Cua side is its **external runtime provider**
+protocol: an executable named `cua-runtime-<name>` in
+`$CUA_HOME/runtime-providers/` (or on `PATH`) answers `info / doctor / start /
+stop / resume / delete / status / endpoints / list / exec` as JSON on
+stdin/stdout. mvm ships the Proxmox half; the provider (`cua-runtime-proxmox`,
+installed separately) maps those verbs onto `/v1/spaces`.
+
+### Image pipeline (OCI -> LXC template container)
+
+`spaces` boots the canonical cua desktop image (Ubuntu 24.04 + XFCE +
+`cua-spacesd`). Proxmox cannot pull an OCI image, so mvm converts it **once per
+digest** with the static `crane` binary — no container engine, no daemon:
+
+1. `crane digest` pins the image, `crane config` gives os/arch/entrypoint/env
+2. `crane export` streams the flattened rootfs into a temporary directory
+3. the image already ships the systemd units a VM boot needs
+   (`/usr/lib/systemd/system/cua-*.service`); mvm enables them by creating the
+   `multi-user.target.wants` symlinks, masks `supervisor.service` (the container
+   variant's supervisor would start the desktop twice), empties
+   `/etc/machine-id`, writes `/etc/cua/desktop.env` **without `HOME`**, and adds
+   an `ExecStartPre` drop-in so `cua-spacesd` waits for the X display before it
+   starts (spacesd detects the desktop only at startup)
+4. the rootfs is packed to `local:vztmpl/cua-<os>-<arch>-<digest12>.tar.zst`
+5. a **template container** (vmid 940-949) is created from it and recorded in
+   `space_images`
+
+### Space lifecycle
+
+`mvm space create` copies the template container (`pct clone --full 1`: Proxmox
+cannot linked-clone a container, and the 3.4 GiB copy takes under ten seconds
+on the thin pool), applies cores/memory, writes the `cua-spacesd` token to
+`/etc/cua/env-token` (0600, guest uid 1000) **while the guest is still stopped**,
+starts it, waits for the guest IP and a TCP connect to `3211`, then records the
+row in `spaces` with its endpoint.
+
+`status` is read live from Proxmox, `stop`/`start` map to `pct stop`/`start`,
+`delete` stops and destroys the container. `exec` runs through `pct exec`
+(stdout/stderr are base64 in the REST API). v1 is local-node only: cloning,
+`pct mount` and `pct exec` have no remote API equivalent.
+
+### Configuration
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `spaces.enabled` | `true` | turn the Space API on |
+| `spaces.default_image` | `ghcr.io/trycua/linux:24.04` | image used when a Space names none |
+| `spaces.images` | one entry | images offered to Cua (`reference`, `title`, `default`) |
+| `spaces.template_storage` | `local` | storage holding the rootfs tarball |
+| `spaces.template_rootfs_storage` | `local-lvm` | storage for template containers |
+| `spaces.template_vmid_start` / `_end` | `940` / `949` | template container vmid range |
+| `spaces.template_disk_gb` | `24` | template/Space rootfs size |
+| `spaces.default_cpus` / `_memory_mb` / `_disk_gb` | 4 / 8192 / 32 | per-Space defaults |
+| `spaces.max_cpus` / `_max_memory_mb` | 16 / 49152 | limits refused before any pct call |
+| `spaces.desktop_user` / `_uid` | `cua` / `1000` | guest user that runs the desktop |
+| `spaces.spacesd_port` | `3211` | published guest port (cua-spacesd) |
+| `spaces.ready_timeout_secs` | `600` | boot + spacesd readiness budget |
+| `spaces.cache_dir` | `/var/lib/mvm/images` | conversion workspace |
+| `spaces.crane` | `/usr/local/bin/crane` | static OCI client |
+| `spaces.hostname_prefix` | `cua-` | guest hostname prefix |
+
+Spaces share the instance `vmid_pool` (350-399) through the same atomic
+reservation table, and the `spaces` table records ownership exactly like
+`instances` does: `mvm` only destroys what it created.
+
+### Safety notes
+
+* unprivileged containers with `nesting=1,keyctl=1`
+* the spacesd token lives only in `/etc/cua/env-token` inside the guest (never
+  on a command line, never logged)
+* `restrict_network` is not implemented yet: a Space is on the normal bridge and
+  can reach the LAN. Enforcing “internet only” through the PVE firewall is the
+  next step
+* the template container and the tarball are kept, so a rebuild is cheap and an
+  image can be re-cloned without a new export
 
 ## Reconciliation semantics
 

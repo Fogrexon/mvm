@@ -12,6 +12,7 @@ instance name, PVE hostname, or VMID).
 
 from __future__ import annotations
 
+import base64
 import hmac
 import json
 import logging
@@ -27,9 +28,11 @@ from urllib.parse import parse_qs, urlparse
 from . import __version__, gpu as gpu_mod
 from .config import ConfigError, ensure_token_file, read_token_file
 from .db import Database, DbError
+from .images import ImageError, Images
 from .provision import ProvisionError, Provisioner
 from .pve import Pve, PveError
 from .reconcile import Reconciler
+from .spaces import SpaceError, SpaceNotFound, Spaces
 from .volumes import VolumeError, Volumes
 
 LOG = logging.getLogger("mvm.api")
@@ -108,6 +111,24 @@ class Api:
             "POST",
             rf"/v1/volumes/(?P<name>{_REF})/detach",
             self.volume_detach,
+        )
+        # Cua Spaces: one Space == one Proxmox LXC (see mvm/spaces.py).
+        # The image routes are registered before /v1/spaces/{name} so "images"
+        # is never parsed as a space name.
+        routes.add("GET", r"/v1/spaces", self.spaces_list)
+        routes.add("POST", r"/v1/spaces", self.space_create)
+        routes.add("GET", r"/v1/spaces/images", self.spaces_images)
+        routes.add("POST", r"/v1/spaces/images", self.space_image_build)
+        routes.add("GET", rf"/v1/spaces/(?P<name>{_REF})", self.space_get)
+        routes.add("DELETE", rf"/v1/spaces/(?P<name>{_REF})", self.space_delete)
+        routes.add(
+            "POST",
+            rf"/v1/spaces/(?P<name>{_REF})/(?P<action>start|stop)",
+            self.space_power,
+        )
+        routes.add("POST", rf"/v1/spaces/(?P<name>{_REF})/exec", self.space_exec)
+        routes.add(
+            "GET", rf"/v1/spaces/(?P<name>{_REF})/endpoints", self.space_endpoints
         )
         routes.add("POST", r"/v1/reconcile", self.reconcile)
         routes.add("GET", r"/v1/operations", self.operations)
@@ -381,6 +402,138 @@ class Api:
             no_restart=self._bool(body.get("no_restart"), False),
         )
 
+    # -- Cua Spaces ----------------------------------------------------
+    def spaces_list(
+        self, *, db: Database, pve: Pve, **_kwargs: Any
+    ) -> tuple[int, dict[str, Any]]:
+        spaces = Spaces(self.cfg, db, pve, log=LOG.warning)
+        return 200, {"spaces": spaces.list()}
+
+    def space_get(
+        self, *, db: Database, pve: Pve, params: dict[str, str], **_kwargs: Any
+    ) -> tuple[int, dict[str, Any]]:
+        spaces = Spaces(self.cfg, db, pve, log=LOG.warning)
+        return 200, spaces.get(params["name"])
+
+    def space_create(
+        self, *, db: Database, pve: Pve, body: dict[str, Any], **_kwargs: Any
+    ) -> tuple[int, dict[str, Any]]:
+        env = body.get("env") or {}
+        if not isinstance(env, dict):
+            raise ApiError(400, "env must be an object")
+        ports = body.get("ports")
+        if ports is not None and not isinstance(ports, list):
+            raise ApiError(400, "ports must be a list of integers")
+        spaces = Spaces(self.cfg, db, pve, log=LOG.warning)
+        result = spaces.create(
+            str(self._require(body, "name")),
+            image=body.get("image") or None,
+            cpus=body.get("cpus"),
+            memory_mb=body.get("memory_mb"),
+            disk_gb=body.get("disk_size_gb") or body.get("disk_gb"),
+            env={str(key): str(value) for key, value in env.items()},
+            ports=[int(port) for port in ports] if ports else None,
+            ready_timeout_secs=body.get("ready_timeout_secs"),
+            dry_run=self._bool(body.get("dry_run"), False),
+        )
+        return 200, result
+
+    def space_power(
+        self,
+        *,
+        db: Database,
+        pve: Pve,
+        params: dict[str, str],
+        **_kwargs: Any,
+    ) -> tuple[int, dict[str, Any]]:
+        spaces = Spaces(self.cfg, db, pve, log=LOG.warning)
+        if params["action"] == "start":
+            return 200, spaces.start(params["name"])
+        return 200, spaces.stop(params["name"])
+
+    def space_delete(
+        self,
+        *,
+        db: Database,
+        pve: Pve,
+        params: dict[str, str],
+        query: dict[str, list[str]],
+        **_kwargs: Any,
+    ) -> tuple[int, dict[str, Any]]:
+        spaces = Spaces(self.cfg, db, pve, log=LOG.warning)
+        force = self._bool((query.get("force") or ["true"])[0], True)
+        return 200, spaces.delete(params["name"], force=force)
+
+    def space_endpoints(
+        self,
+        *,
+        db: Database,
+        pve: Pve,
+        params: dict[str, str],
+        **_kwargs: Any,
+    ) -> tuple[int, dict[str, Any]]:
+        spaces = Spaces(self.cfg, db, pve, log=LOG.warning)
+        return 200, spaces.endpoint(params["name"])
+
+    def space_exec(
+        self,
+        *,
+        db: Database,
+        pve: Pve,
+        params: dict[str, str],
+        body: dict[str, Any],
+        **_kwargs: Any,
+    ) -> tuple[int, dict[str, Any]]:
+        command = body.get("argv") or body.get("command") or body.get("cmd")
+        if isinstance(command, str):
+            argv = shlex.split(command)
+        elif isinstance(command, list) and command:
+            argv = [str(part) for part in command]
+        else:
+            raise ApiError(400, "body must contain 'argv' as a list or string")
+        env = body.get("env") or {}
+        if not isinstance(env, dict):
+            raise ApiError(400, "env must be an object")
+        spaces = Spaces(self.cfg, db, pve, log=LOG.warning)
+        result = spaces.exec(
+            params["name"],
+            argv,
+            env={str(key): str(value) for key, value in env.items()} or None,
+            timeout=int(body.get("timeout", 120)),
+            user=body.get("user") or None,
+        )
+        return 200, {
+            "exit_code": int(result.get("returncode", 1)),
+            "stdout_b64": base64.b64encode(
+                (result.get("stdout") or "").encode("utf-8")
+            ).decode("ascii"),
+            "stderr_b64": base64.b64encode(
+                (result.get("stderr") or "").encode("utf-8")
+            ).decode("ascii"),
+        }
+
+    def spaces_images(
+        self, *, db: Database, pve: Pve, **_kwargs: Any
+    ) -> tuple[int, dict[str, Any]]:
+        images = Images(self.cfg, db, pve, log=LOG.warning)
+        from .config import spaces_settings
+
+        settings = spaces_settings(self.cfg)
+        return 200, {
+            "images": images.list(),
+            "offered": settings["images"],
+            "default": settings["default_image"],
+        }
+
+    def space_image_build(
+        self, *, db: Database, pve: Pve, body: dict[str, Any], **_kwargs: Any
+    ) -> tuple[int, dict[str, Any]]:
+        images = Images(self.cfg, db, pve, log=LOG.warning)
+        reference = str(self._require(body, "reference"))
+        return 200, images.build(
+            reference, force=self._bool(body.get("force"), False)
+        )
+
     def reconcile(
         self, *, db: Database, pve: Pve, body: dict[str, Any], **_kwargs: Any
     ) -> tuple[int, dict[str, Any]]:
@@ -401,6 +554,9 @@ class Api:
 ERROR_STATUS = {
     ValueError: 400,
     TypeError: 400,
+    SpaceNotFound: 404,
+    SpaceError: 400,
+    ImageError: 400,
     ProvisionError: 400,
     VolumeError: 400,
     gpu_mod.GpuError: 400,

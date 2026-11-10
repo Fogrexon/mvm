@@ -71,6 +71,42 @@ CREATE TABLE IF NOT EXISTS operations (
 CREATE INDEX IF NOT EXISTS idx_operations_ts ON operations(ts);
 CREATE INDEX IF NOT EXISTS idx_attachments_instance ON volume_attachments(instance);
 CREATE INDEX IF NOT EXISTS idx_gpu_leases_instance ON gpu_leases(instance);
+
+-- Cua Spaces: one Space is one Proxmox LXC.  A template container per image
+-- digest is the linked-clone source; `spaces` records ownership exactly like
+-- `instances` does for the generic instance API.
+CREATE TABLE IF NOT EXISTS space_images (
+    digest         TEXT PRIMARY KEY,
+    reference      TEXT NOT NULL,
+    template_vmid  INTEGER NOT NULL UNIQUE,
+    node           TEXT NOT NULL DEFAULT '',
+    os             TEXT NOT NULL DEFAULT 'linux',
+    arch           TEXT NOT NULL DEFAULT 'amd64',
+    spacesd        INTEGER NOT NULL DEFAULT 1,
+    template_volid TEXT NOT NULL DEFAULT '',
+    config_json    TEXT NOT NULL DEFAULT '',
+    created_at     TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS spaces (
+    name          TEXT PRIMARY KEY,
+    vmid          INTEGER NOT NULL UNIQUE,
+    node          TEXT NOT NULL DEFAULT '',
+    hostname      TEXT NOT NULL DEFAULT '',
+    image_ref     TEXT NOT NULL,
+    image_digest  TEXT NOT NULL,
+    template_vmid INTEGER NOT NULL,
+    cpus          INTEGER NOT NULL,
+    memory_mb     INTEGER NOT NULL,
+    disk_gb       INTEGER,
+    status        TEXT NOT NULL,
+    endpoints     TEXT NOT NULL DEFAULT '',
+    created_at    TEXT NOT NULL,
+    updated_at    TEXT NOT NULL,
+    error         TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_spaces_vmid ON spaces(vmid);
 """
 
 # Columns added after the first release; applied with ALTER TABLE when missing.
@@ -424,6 +460,152 @@ class Database:
             changed += 1
         return changed
 
+    # -- space images (Cua Spaces) -------------------------------------
+    def get_space_image(self, digest: str) -> dict[str, Any] | None:
+        cur = self.conn.execute(
+            "SELECT * FROM space_images WHERE digest = ?", (str(digest),)
+        )
+        row = cur.fetchone()
+        return dict(row) if row else None
+
+    def get_space_image_by_reference(self, reference: str) -> dict[str, Any] | None:
+        cur = self.conn.execute(
+            "SELECT * FROM space_images WHERE reference = ? ORDER BY created_at DESC"
+            " LIMIT 1",
+            (str(reference),),
+        )
+        row = cur.fetchone()
+        return dict(row) if row else None
+
+    def list_space_images(self) -> list[dict[str, Any]]:
+        cur = self.conn.execute("SELECT * FROM space_images ORDER BY created_at")
+        return [dict(row) for row in cur.fetchall()]
+
+    def get_space_image_by_template(self, vmid: int) -> dict[str, Any] | None:
+        cur = self.conn.execute(
+            "SELECT * FROM space_images WHERE template_vmid = ?", (int(vmid),)
+        )
+        row = cur.fetchone()
+        return dict(row) if row else None
+
+    def insert_space_image(
+        self,
+        *,
+        digest: str,
+        reference: str,
+        template_vmid: int,
+        node: str,
+        os_name: str,
+        arch: str,
+        spacesd: bool,
+        template_volid: str,
+        config_json: str,
+    ) -> None:
+        if self.get_space_image(digest):
+            raise DbError(f"space image already exists: {digest}")
+        if self.get_space_image_by_template(template_vmid):
+            raise DbError(f"template vmid {template_vmid} is already used by an image")
+        with self.transaction() as conn:
+            conn.execute(
+                "INSERT INTO space_images(digest, reference, template_vmid, node, os,"
+                " arch, spacesd, template_volid, config_json, created_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (digest, reference, int(template_vmid), node, os_name, arch,
+                 1 if spacesd else 0, template_volid, config_json, utcnow()),
+            )
+
+    def delete_space_image(self, digest: str) -> None:
+        with self.transaction() as conn:
+            conn.execute("DELETE FROM space_images WHERE digest = ?", (str(digest),))
+
+    def list_template_vmids(self) -> set[int]:
+        rows = self.conn.execute("SELECT template_vmid FROM space_images").fetchall()
+        return {int(row["template_vmid"]) for row in rows}
+
+    # -- spaces --------------------------------------------------------
+    def get_space(self, name: str) -> dict[str, Any] | None:
+        cur = self.conn.execute("SELECT * FROM spaces WHERE name = ?", (str(name),))
+        row = cur.fetchone()
+        return dict(row) if row else None
+
+    def get_space_by_vmid(self, vmid: int) -> dict[str, Any] | None:
+        cur = self.conn.execute("SELECT * FROM spaces WHERE vmid = ?", (int(vmid),))
+        row = cur.fetchone()
+        return dict(row) if row else None
+
+    def list_spaces(self) -> list[dict[str, Any]]:
+        cur = self.conn.execute("SELECT * FROM spaces ORDER BY created_at, vmid")
+        return [dict(row) for row in cur.fetchall()]
+
+    def insert_space(
+        self,
+        *,
+        name: str,
+        vmid: int,
+        node: str,
+        hostname: str,
+        image_ref: str,
+        image_digest: str,
+        template_vmid: int,
+        cpus: int,
+        memory_mb: int,
+        disk_gb: int | None,
+        status: str,
+        endpoints: str = "",
+        error: str = "",
+    ) -> None:
+        if self.get_space(name):
+            raise DbError(f"space already exists in database: {name}")
+        if self.get_space_by_vmid(vmid):
+            raise DbError(f"vmid {vmid} already owned by another space")
+        now = utcnow()
+        with self.transaction() as conn:
+            conn.execute(
+                "INSERT INTO spaces(name, vmid, node, hostname, image_ref, image_digest,"
+                " template_vmid, cpus, memory_mb, disk_gb, status, endpoints, created_at,"
+                " updated_at, error) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (name, int(vmid), node, hostname, image_ref, image_digest,
+                 int(template_vmid), int(cpus), int(memory_mb),
+                 int(disk_gb) if disk_gb else None, status, endpoints, now, now, error),
+            )
+
+    def update_space(
+        self,
+        name: str,
+        *,
+        status: str | None = None,
+        endpoints: str | None = None,
+        error: str | None = None,
+        cpus: int | None = None,
+        memory_mb: int | None = None,
+        disk_gb: int | None = None,
+    ) -> None:
+        fields: list[str] = []
+        values: list[Any] = []
+        for column, value in (
+            ("status", status),
+            ("endpoints", endpoints),
+            ("error", error),
+            ("cpus", cpus),
+            ("memory_mb", memory_mb),
+            ("disk_gb", disk_gb),
+        ):
+            if value is None:
+                continue
+            fields.append(f"{column} = ?")
+            values.append(value)
+        if not fields:
+            return
+        fields.append("updated_at = ?")
+        values.append(utcnow())
+        values.append(str(name))
+        with self.transaction() as conn:
+            conn.execute(f"UPDATE spaces SET {', '.join(fields)} WHERE name = ?", values)
+
+    def delete_space(self, name: str) -> None:
+        with self.transaction() as conn:
+            conn.execute("DELETE FROM spaces WHERE name = ?", (str(name),))
+
     # -- misc ----------------------------------------------------------
     def counts(self) -> dict[str, int]:
         out = {}
@@ -433,6 +615,8 @@ class Database:
             "volume_attachments",
             "gpu_leases",
             "operations",
+            "spaces",
+            "space_images",
         ):
             cur = self.conn.execute(f"SELECT COUNT(*) AS n FROM {table}")
             out[table] = int(cur.fetchone()["n"])

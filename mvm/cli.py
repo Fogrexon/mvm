@@ -34,9 +34,11 @@ from .config import (
     require_config_file,
 )
 from .db import Database, DbError
+from .images import ImageError, Images
 from .provision import Provisioner, ProvisionError
 from .pve import Pve, PveError, shell_join
 from .reconcile import Reconciler
+from .spaces import SpaceError, Spaces
 from .volumes import VolumeError, Volumes
 
 
@@ -256,6 +258,62 @@ class ApiBackend:
     def operations(self, limit: int) -> list[dict[str, Any]]:
         return self._request("GET", f"/v1/operations?limit={limit}")["operations"]
 
+    # -- cua spaces ----------------------------------------------------
+    def spaces_list(self) -> list[dict[str, Any]]:
+        return self._request("GET", "/v1/spaces")["spaces"]
+
+    def space_get(self, name: str) -> dict[str, Any]:
+        return self._request("GET", f"/v1/spaces/{name}")
+
+    def space_create(self, name: str, **kwargs: Any) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "name": name,
+            "image": kwargs.get("image") or None,
+            "cpus": kwargs.get("cpus"),
+            "memory_mb": kwargs.get("memory_mb"),
+            "disk_size_gb": kwargs.get("disk_gb"),
+            "env": kwargs.get("env") or {},
+            "dry_run": bool(kwargs.get("dry_run")),
+        }
+        if kwargs.get("ready_timeout_secs"):
+            body["ready_timeout_secs"] = kwargs["ready_timeout_secs"]
+        return self._request("POST", "/v1/spaces", body,
+                             timeout=int(kwargs.get("timeout") or 3600))
+
+    def space_power(self, name: str, action: str) -> dict[str, Any]:
+        return self._request("POST", f"/v1/spaces/{name}/{action}", timeout=1800)
+
+    def space_delete(self, name: str) -> dict[str, Any]:
+        return self._request("DELETE", f"/v1/spaces/{name}?force=true", timeout=900)
+
+    def space_exec(self, name: str, argv: list[str],
+                   env: dict[str, str] | None = None,
+                   timeout: int = 120) -> dict[str, Any]:
+        import base64
+
+        result = self._request(
+            "POST",
+            f"/v1/spaces/{name}/exec",
+            {"argv": argv, "env": env or {}, "timeout": timeout},
+            timeout=timeout + 60,
+        )
+        return {
+            "name": name,
+            "returncode": int(result.get("exit_code", 1)),
+            "stdout": base64.b64decode(result.get("stdout_b64") or "").decode(
+                "utf-8", "replace"),
+            "stderr": base64.b64decode(result.get("stderr_b64") or "").decode(
+                "utf-8", "replace"),
+        }
+
+    def spaces_images(self) -> dict[str, Any]:
+        return self._request("GET", "/v1/spaces/images")
+
+    def space_image_build(self, reference: str) -> dict[str, Any]:
+        return self._request("POST", "/v1/spaces/images",
+                             {"reference": reference}, timeout=3600)
+
+
 
 class DirectBackend:
     def __init__(self, cfg: dict[str, Any]):
@@ -332,6 +390,57 @@ class DirectBackend:
 
     def operations(self, limit: int) -> list[dict[str, Any]]:
         return self.db.list_operations(limit)
+
+    # -- cua spaces ----------------------------------------------------
+    def _spaces(self) -> Spaces:
+        return Spaces(self.cfg, self.db, self.pve)
+
+    def _images(self) -> Images:
+        return Images(self.cfg, self.db, self.pve)
+
+    def spaces_list(self) -> list[dict[str, Any]]:
+        return self._spaces().list()
+
+    def space_get(self, name: str) -> dict[str, Any]:
+        return self._spaces().get(name)
+
+    def space_create(self, name: str, **kwargs: Any) -> dict[str, Any]:
+        return self._spaces().create(
+            name,
+            image=kwargs.get("image") or None,
+            cpus=kwargs.get("cpus"),
+            memory_mb=kwargs.get("memory_mb"),
+            disk_gb=kwargs.get("disk_gb"),
+            env=kwargs.get("env") or None,
+            ready_timeout_secs=kwargs.get("ready_timeout_secs"),
+            dry_run=bool(kwargs.get("dry_run")),
+        )
+
+    def space_power(self, name: str, action: str) -> dict[str, Any]:
+        spaces = self._spaces()
+        return spaces.start(name) if action == "start" else spaces.stop(name)
+
+    def space_delete(self, name: str) -> dict[str, Any]:
+        return self._spaces().delete(name)
+
+    def space_exec(self, name: str, argv: list[str],
+                   env: dict[str, str] | None = None,
+                   timeout: int = 120) -> dict[str, Any]:
+        return self._spaces().exec(name, argv, env=env, timeout=timeout)
+
+    def spaces_images(self) -> dict[str, Any]:
+        from .config import spaces_settings
+
+        settings = spaces_settings(self.cfg)
+        return {
+            "images": self._images().list(),
+            "offered": settings["images"],
+            "default": settings["default_image"],
+        }
+
+    def space_image_build(self, reference: str) -> dict[str, Any]:
+        return self._images().build(reference)
+
 
 
 def require_root() -> None:
@@ -918,9 +1027,16 @@ def cmd_reconcile(cfg: dict[str, Any], args: argparse.Namespace) -> int:
         ignored = report.get("ignored") or []
         print(f"\nUnowned containers ignored: {len(ignored)}")
         for row in ignored:
+            classification = row.get("classification")
+            if classification == "space-template":
+                note = "mvm Space image template (not an instance), left alone"
+            elif classification == "space":
+                note = "mvm Cua Space (see `mvm space ls`), left alone"
+            else:
+                note = "not mvm-managed, left untouched"
             print(
                 f"  - vmid {row['vmid']} {row['name']!r} @ {row['node']}"
-                f" ({row['status']}) -> not mvm-managed, left untouched"
+                f" ({row['status']}) -> {note}"
             )
         fixed = report.get("fixed") or []
         if report.get("fix"):
@@ -965,6 +1081,197 @@ def cmd_api_serve(cfg: dict[str, Any], args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 # argument parsing
 # ---------------------------------------------------------------------------
+
+
+# ---------------------------------------------------------------------------
+# cua spaces
+# ---------------------------------------------------------------------------
+
+def _space_rows(spaces: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    rows = []
+    for item in spaces:
+        endpoints = item.get("endpoints") or {}
+        rows.append(
+            {
+                "name": item.get("name", ""),
+                "vmid": item.get("vmid", ""),
+                "node": item.get("node", ""),
+                "status": item.get("status", ""),
+                "cpus": item.get("cpus", ""),
+                "memory_mb": item.get("memory_mb", ""),
+                "endpoint": endpoints.get("host", "-"),
+                "image": (item.get("image") or {}).get("reference", ""),
+                "created_at": item.get("created_at", ""),
+            }
+        )
+    return rows
+
+
+def _parse_env(values: Sequence[str] | None) -> dict[str, str]:
+    env: dict[str, str] = {}
+    for item in values or []:
+        if "=" not in item:
+            raise CliError(f"--env {item!r} must be KEY=VALUE")
+        key, value = item.split("=", 1)
+        if not key:
+            raise CliError(f"--env {item!r} has an empty key")
+        env[key] = value
+    return env
+
+
+def cmd_space(cfg: dict[str, Any], args: argparse.Namespace) -> int:
+    backend = get_backend(cfg)
+    action = args.space_action
+
+    if action in {"list", "ls"}:
+        spaces = backend.spaces_list()
+        if args.output == "json":
+            _emit_json(spaces)
+        else:
+            _emit_table(
+                _space_rows(spaces),
+                [
+                    ("name", "NAME"),
+                    ("vmid", "VMID"),
+                    ("node", "NODE"),
+                    ("status", "STATUS"),
+                    ("cpus", "CPUS"),
+                    ("memory_mb", "MEM-MB"),
+                    ("endpoint", "ENDPOINT"),
+                    ("image", "IMAGE"),
+                ],
+            )
+        return 0
+
+    if action == "create":
+        result = backend.space_create(
+            args.name,
+            image=args.image,
+            cpus=args.cpus,
+            memory_mb=args.memory,
+            disk_gb=args.disk,
+            env=_parse_env(args.env),
+            ready_timeout_secs=args.ready_timeout,
+            dry_run=args.dry_run,
+        )
+        if args.output == "json":
+            _emit_json(result)
+        elif args.dry_run:
+            print(
+                f"DRY-RUN  space={result['name']} image={result['image']}"
+                f" digest={result['image_digest']}"
+                f" template={result['template_vmid']} node={result['node']}"
+            )
+            print("  commands (nothing was executed):")
+            for command in result.get("commands") or []:
+                print(f"    {command}")
+        else:
+            endpoints = result.get("endpoints") or {}
+            print(
+                f"created space {result['name']} vmid={result['vmid']}"
+                f" node={result['node']} status={result['status']}"
+                f" endpoint={endpoints.get('host', '-')}"
+            )
+        return 0
+
+    if action in {"inspect", "show"}:
+        result = backend.space_get(args.name)
+        if args.output == "json":
+            _emit_json(result)
+        else:
+            endpoints = result.get("endpoints") or {}
+            _emit_kv(
+                [
+                    ("name", result["name"]),
+                    ("vmid", result["vmid"]),
+                    ("node", result["node"]),
+                    ("status", result["status"]),
+                    ("hostname", result.get("hostname") or "-"),
+                    ("image", (result.get("image") or {}).get("reference", "-")),
+                    ("digest", (result.get("image") or {}).get("digest", "-")),
+                    ("cpus", result.get("cpus")),
+                    ("memory_mb", result.get("memory_mb")),
+                    ("endpoint", endpoints.get("host", "-")),
+                    ("created_at", result.get("created_at")),
+                    ("error", result.get("error") or "-"),
+                ]
+            )
+        return 0
+
+    if action in {"start", "stop"}:
+        result = backend.space_power(args.name, action)
+        if args.output == "json":
+            _emit_json(result)
+        else:
+            print(f"{action}ed space {result['name']} (status {result['status']})")
+        return 0
+
+    if action in {"rm", "remove", "delete", "destroy"}:
+        result = backend.space_delete(args.name)
+        if args.output == "json":
+            _emit_json(result)
+        else:
+            print(f"deleted space {result['name']} (vmid {result['vmid']})")
+        return 0
+
+    if action == "exec":
+        command = list(args.command or [])
+        if command and command[0] == "--":
+            command = command[1:]
+        if not command:
+            raise CliError("space exec needs a command: mvm space exec NAME -- CMD ...")
+        result = backend.space_exec(
+            args.name, command, env=_parse_env(args.env), timeout=args.timeout
+        )
+        sys.stdout.write(result.get("stdout") or "")
+        if result.get("stderr"):
+            sys.stderr.write(result["stderr"])
+        return int(result.get("returncode") or 0)
+
+    if action == "images":
+        payload = backend.spaces_images()
+        if args.output == "json":
+            _emit_json(payload)
+        else:
+            rows = [
+                {
+                    "digest": (image.get("digest") or "")[:19],
+                    "reference": image.get("reference", ""),
+                    "template": image.get("template_vmid", ""),
+                    "present": "yes" if image.get("template_present") else "no",
+                    "created_at": image.get("created_at", ""),
+                }
+                for image in payload.get("images") or []
+            ]
+            _emit_table(
+                rows,
+                [
+                    ("digest", "DIGEST"),
+                    ("reference", "REFERENCE"),
+                    ("template", "TPL-VMID"),
+                    ("present", "PRESENT"),
+                    ("created_at", "CREATED"),
+                ],
+            )
+            print(f"default image: {payload.get('default')}")
+            for offered in payload.get("offered") or []:
+                default = " (default)" if offered.get("default") else ""
+                print(f"  offered: {offered.get('reference')}{default}")
+        return 0
+
+    if action == "image-build":
+        result = backend.space_image_build(args.reference)
+        if args.output == "json":
+            _emit_json(result)
+        else:
+            print(
+                f"built image {result['reference']} digest={result['digest']}"
+                f" template_vmid={result['template_vmid']}"
+            )
+        return 0
+
+    raise CliError(f"unknown space action {action!r}")
+
 
 def build_parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
@@ -1159,6 +1466,52 @@ def build_parser() -> argparse.ArgumentParser:
     operations.add_argument("-n", "--limit", type=int, default=50)
     operations.set_defaults(func=cmd_operations)
 
+    space = sub.add_parser("space", help="Cua Spaces (one Space = one LXC)")
+    space_sub = space.add_subparsers(dest="space_action", metavar="ACTION")
+    space_list = space_sub.add_parser("ls", parents=[common], aliases=["list"],
+                                      help="list spaces")
+    space_list.set_defaults(func=cmd_space)
+    space_create = space_sub.add_parser("create", parents=[common],
+                                        help="create a space (clone + boot)")
+    space_create.add_argument("name")
+    space_create.add_argument("--image", default=None,
+                              help="OCI image reference (default: spaces.default_image)")
+    space_create.add_argument("--cpus", type=int, default=None)
+    space_create.add_argument("--memory", type=int, default=None, help="MiB")
+    space_create.add_argument("--disk", type=int, default=None, help="GiB")
+    space_create.add_argument("--env", action="append", default=[],
+                              metavar="KEY=VALUE")
+    space_create.add_argument("--ready-timeout", type=int, default=None)
+    space_create.add_argument("--dry-run", action="store_true")
+    space_create.set_defaults(func=cmd_space)
+    space_inspect = space_sub.add_parser("inspect", parents=[common],
+                                         aliases=["show"], help="inspect a space")
+    space_inspect.add_argument("name")
+    space_inspect.set_defaults(func=cmd_space)
+    for action, help_text in (("start", "start a space"), ("stop", "stop a space")):
+        power = space_sub.add_parser(action, parents=[common], help=help_text)
+        power.add_argument("name")
+        power.set_defaults(func=cmd_space)
+    space_rm = space_sub.add_parser("rm", parents=[common],
+                                    aliases=["remove", "delete", "destroy"],
+                                    help="delete a space")
+    space_rm.add_argument("name")
+    space_rm.set_defaults(func=cmd_space)
+    space_exec = space_sub.add_parser("exec", parents=[common],
+                                      help="run a command in a space")
+    space_exec.add_argument("name")
+    space_exec.add_argument("--env", action="append", default=[], metavar="KEY=VALUE")
+    space_exec.add_argument("--timeout", type=int, default=120)
+    space_exec.add_argument("command", nargs=argparse.REMAINDER)
+    space_exec.set_defaults(func=cmd_space)
+    space_images = space_sub.add_parser("images", parents=[common],
+                                        help="image cache (template containers)")
+    space_images.set_defaults(func=cmd_space)
+    space_image_build = space_sub.add_parser("image-build", parents=[common],
+                                             help="convert an OCI image to a template")
+    space_image_build.add_argument("reference")
+    space_image_build.set_defaults(func=cmd_space)
+
     api = sub.add_parser("api", help="REST API")
     api_sub = api.add_subparsers(dest="api_action", metavar="ACTION")
     api_serve = api_sub.add_parser("serve", help="run the REST API")
@@ -1193,6 +1546,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         CliError,
         ProvisionError,
         VolumeError,
+        SpaceError,
+        ImageError,
         DbError,
         PveError,
         ConfigError,

@@ -142,9 +142,17 @@ class Reconciler:
             if managed_looking and in_pool:
                 report["pve_only"].append(entry)
             else:
-                entry["classification"] = (
-                    "mvm-named-outside-pool" if managed_looking else "unowned"
-                )
+                # Cua Spaces and their template containers live outside the
+                # instance bookkeeping on purpose: they are mvm-managed, just
+                # by the spaces tables rather than by `instances`.
+                if self.db.get_space_image_by_template(vmid):
+                    entry["classification"] = "space-template"
+                elif self.db.get_space_by_vmid(vmid):
+                    entry["classification"] = "space"
+                else:
+                    entry["classification"] = (
+                        "mvm-named-outside-pool" if managed_looking else "unowned"
+                    )
                 report["ignored"].append(entry)
 
         # Drift for guests present in both.
