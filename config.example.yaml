@@ -9,7 +9,7 @@ api:
 storage:
   rootfs: local-lvm
   templates: local
-  backups: pve-backup
+  backups: local          # any storage with content 'backup'
 template: local:vztmpl/mvm-base.tar.zst
 template_name: mvm-base.tar.zst
 vmid_pool:
@@ -141,10 +141,10 @@ spaces:
   cache_dir: /var/lib/mvm/images
   crane: /usr/local/bin/crane
   hostname_prefix: cua-
-  nameserver: 192.0.2.1
+  nameserver: ''          # e.g. your LAN resolver; leave empty to inherit
   searchdomain: ''
-  cua_user: ''
-  cua_bin: /usr/local/bin/cua
+  cua_user: ''            # host user that owns the cua CLI (optional)
+  cua_bin: /usr/local/bin/cua   # path to the cua CLI (optional)
   max_disk_gb: 64
   autogrow:
     min_free_percent: 15

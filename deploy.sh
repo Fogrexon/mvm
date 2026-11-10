@@ -23,6 +23,7 @@ rm -rf /opt/mvm/mvm
 install -d -m 0755 /opt/mvm/mvm
 install -m 0644 "$HERE"/mvm/*.py /opt/mvm/mvm/
 install -m 0644 "$HERE"/README.md /opt/mvm/README.md
+[ -f "$HERE/INSTALL.md" ] && install -m 0644 "$HERE/INSTALL.md" /opt/mvm/INSTALL.md
 install -m 0644 "$HERE"/config.example.yaml /opt/mvm/config.yaml
 
 # --- web panel assets -----------------------------------------------------

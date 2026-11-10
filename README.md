@@ -55,6 +55,29 @@ Installed paths:
 | `/opt/mvm/web/` | web panel assets (no build step, served locally) |
 | `/etc/systemd/system/mvm-panel.service` | panel service (root, `127.0.0.1:8790`) |
 
+## Install
+
+Full step-by-step guide: **[INSTALL.md](INSTALL.md)** (requirements, config,
+building the base LXC template, first instance, volumes, panel, federation,
+upgrading, uninstall, troubleshooting).
+
+```bash
+git clone https://github.com/Fogrexon/mvm.git /root/mvm-src
+cd /root/mvm-src
+sudo apt install -y python3-yaml
+sudo ./deploy.sh --restart
+```
+
+Then build one base template (see [INSTALL.md §4](INSTALL.md#4-build-the-base-lxc-template-required))
+and `sudo mvm create demo --profile lightweight`.
+
+Services installed by `deploy.sh`:
+
+| Unit | What | Listens on |
+| --- | --- | --- |
+| `mvm-api.service` | REST API (bearer token) | `127.0.0.1:8787` |
+| `mvm-panel.service` | web panel (token-injecting proxy) | `127.0.0.1:8790` |
+
 ## Architecture
 
 Two layers of truth:
@@ -304,7 +327,7 @@ mvm destroy dev1 --dry-run && mvm destroy dev1
 
 # access: no ssh, works for mvm instances and infra containers
 mvm enter 301                 # pct enter, any guest by vmid
-mvm enter my-container           # ... or by PVE hostname
+mvm enter my-container        # ... or by PVE hostname
 mvm enter dev1 --dry-run      # resolve only, print the pct argv
 mvm shell dev1                # alias of enter
 mvm exec my-container -- hostname
@@ -423,7 +446,7 @@ sudo mvm space publish relay-test
 # published space relay-test -> relay:space-<id>
 #   URL: https://space-<id>.m.cua.sh   (open it from another device signed in
 #         to the same Cua account)
-#   direct address: 203.0.113.57:3211
+#   direct address: <guest-ip>:3211
 sudo mvm space unpublish relay-test    # takes it off the relay, keeps it running
 ```
 
