@@ -36,6 +36,7 @@ from .config import (
     placement_settings,
     template_volid,
     volumes_settings,
+    ip_pool_settings,
 )
 from .db import Database
 from .profiles import get_profile, load_profiles
@@ -59,6 +60,14 @@ def validate_instance_name(name: str) -> str:
             " max 38 chars, must start with a letter or digit"
         )
     return name
+
+
+def _bare_ip(value: str | None) -> str:
+    """``192.0.2.5/24`` -> ``192.0.2.5``; DHCP/manual/empty stay as-is."""
+    text = str(value or "").strip()
+    if not text or text in {"dhcp", "manual"}:
+        return ""
+    return text.split("/", 1)[0]
 
 
 def _network_opts(cfg: dict[str, Any], ip: str | None) -> tuple[str, list[tuple[str, str]]]:
@@ -382,6 +391,88 @@ class Provisioner:
             "gpu_required": gpu_required,
         }
 
+    # -- static IP pool ------------------------------------------------
+    def _ip_in_use(self, ip: str) -> bool:
+        if ip in self.db.allocated_ips():
+            return True
+        # Addresses configured on any guest (static net0) are in use too.
+        try:
+            for guest in self.pve.cluster_guests():
+                conf = self.pve.config(guest["node"], int(guest["vmid"]))
+                blob = " ".join(
+                    str(v) for k, v in conf.items() if str(k).startswith("net")
+                )
+                if f"ip={ip}" in blob.replace(f"ip={ip}/", f"ip={ip}/"):
+                    return True
+        except PveError:
+            pass
+        # Something already answering on the LAN owns the address.
+        try:
+            proc = self.pve.run(
+                ["ping", "-c1", "-W1", ip], check=False, timeout=6
+            )
+            if getattr(proc, "returncode", 1) == 0:
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+        return False
+
+    def allocate_ip(self) -> str:
+        """Allocate a free address from network.ip_pool and return it as CIDR."""
+        import ipaddress
+
+        pool = ip_pool_settings(self.cfg)
+        if not pool:
+            raise ProvisionError(
+                "network.ip_pool is not configured; set network.ip_pool.start/end"
+                " or pass --ip"
+            )
+        excluded = set(pool["exclude"])
+        first = ipaddress.IPv4Address(pool["start"])
+        last = ipaddress.IPv4Address(pool["end"])
+        ip = first
+        while int(ip) <= int(last):
+            candidate = str(ip)
+            if candidate not in excluded and not self._ip_in_use(candidate):
+                return f"{candidate}/{pool['cidr']}"
+            ip = ipaddress.IPv4Address(int(ip) + 1)
+        raise ProvisionError(
+            f"no free address in network.ip_pool {pool['start']}-{pool['end']};"
+            " widen the range or free an instance"
+        )
+
+    def ip_pool_report(self) -> dict[str, Any]:
+        """Usage of the configured pool (allocated / free / total)."""
+        import ipaddress
+
+        pool = ip_pool_settings(self.cfg)
+        if not pool:
+            return {"configured": False}
+        first = ipaddress.IPv4Address(pool["start"])
+        last = ipaddress.IPv4Address(pool["end"])
+        allocated = self.db.allocated_ips()
+        addresses = []
+        ip = first
+        while int(ip) <= int(last):
+            cand = str(ip)
+            addresses.append({
+                "ip": cand,
+                "instance": allocated.get(cand, ""),
+                "excluded": cand in set(pool["exclude"]),
+            })
+            ip = ipaddress.IPv4Address(int(ip) + 1)
+        used = [a for a in addresses if a["instance"] or a["excluded"]]
+        return {
+            "configured": True,
+            "range": f"{pool['start']}-{pool['end']}",
+            "cidr": pool["cidr"],
+            "gateway": pool["gateway"],
+            "total": len(addresses),
+            "used": len(used),
+            "free": len(addresses) - len(used),
+            "addresses": addresses,
+        }
+
     # -- vmid allocation ----------------------------------------------
     def used_vmids(self) -> set[int]:
         used = {int(row["vmid"]) for row in self.db.list_instances()}
@@ -507,6 +598,12 @@ class Provisioner:
                 }
             )
 
+        # `default_ip: pool` allocates a static address from network.ip_pool so a
+        # busy or exhausted DHCP server cannot block provisioning.
+        if ip in (None, "") and str((self.cfg.get("network") or {}).get("default_ip", "")).strip() == "pool":
+            ip = self.allocate_ip()
+        elif ip is not None and str(ip).strip() == "pool":
+            ip = self.allocate_ip()
         net0, net_extra = _network_opts(self.cfg, ip)
         features = profile.features or str(defaults.get("features", "nesting=1,keyctl=1"))
         description = (
@@ -586,6 +683,7 @@ class Provisioner:
             "commands": commands,
             "warnings": warnings,
             "tags": tag_list,
+            "ip": _bare_ip(ip),
         }
 
     # -- create --------------------------------------------------------
@@ -637,6 +735,7 @@ class Provisioner:
                 gpu_mode=plan["gpu_mode"],
                 state="stopped",
                 node=node,
+                ip=str(plan.get("ip") or ""),
                 tags=plan["tags"] or "",
             )
             recorded = True

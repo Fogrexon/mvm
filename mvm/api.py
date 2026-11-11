@@ -106,6 +106,7 @@ class Api:
         routes.add("GET", r"/v1/providers", self.providers)
         routes.add("GET", r"/v1/nodes", self.nodes)
         routes.add("GET", r"/v1/gpus", self.gpus)
+        routes.add("GET", r"/v1/ip-pool", self.ip_pool)
         routes.add("GET", r"/v1/profiles", self.profiles)
         routes.add("GET", r"/v1/ports", self.ports_list)
         routes.add("POST", r"/v1/ports", self.port_map)
@@ -501,6 +502,9 @@ class Api:
         force = self._bool((query.get("force") or ["false"])[0], False)
         keep = self._bool((query.get("keep_directory") or ["false"])[0], False)
         return 200, volumes.remove(params["name"], force=force, keep_directory=keep)
+
+    def ip_pool(self, *, provisioner: Provisioner, **_kwargs: Any) -> tuple[int, dict[str, Any]]:
+        return 200, provisioner.ip_pool_report()
 
     # -- published ports -----------------------------------------------
     def ports_list(

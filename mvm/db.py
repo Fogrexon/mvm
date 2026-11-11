@@ -136,6 +136,8 @@ CREATE TABLE IF NOT EXISTS space_volumes (
 # Columns added after the first release; applied with ALTER TABLE when missing.
 MIGRATIONS = (
     ("instances", "node", "TEXT NOT NULL DEFAULT ''"),
+    # Static address handed out by the network.ip_pool allocator.
+    ("instances", "ip", "TEXT NOT NULL DEFAULT ''"),
     ("volumes", "node", "TEXT NOT NULL DEFAULT ''"),
     ("volume_attachments", "shared", "INTEGER NOT NULL DEFAULT 0"),
     # Cua relay publication (see mvm/spaces.py publish()).
@@ -266,6 +268,7 @@ class Database:
         state: str,
         node: str,
         tags: str = "",
+        ip: str = "",
     ) -> None:
         if self.get_instance(name):
             raise DbError(f"instance already exists in database: {name}")
@@ -274,9 +277,9 @@ class Database:
         with self.transaction() as conn:
             conn.execute(
                 "INSERT INTO instances(name, vmid, profile, template, gpu_id, gpu_mode,"
-                " created_at, state, tags, node) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                " created_at, state, tags, node, ip) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                 (name, int(vmid), profile, template, gpu_id, gpu_mode, utcnow(),
-                 state, tags, node),
+                 state, tags, node, ip),
             )
 
     def update_instance_state(self, name: str, state: str) -> None:
@@ -316,6 +319,13 @@ class Database:
             return cur.rowcount
 
     # -- volumes -------------------------------------------------------
+    def allocated_ips(self) -> dict[str, str]:
+        """Addresses handed out by the IP pool: {ip: instance}."""
+        rows = self.conn.execute(
+            "SELECT name, ip FROM instances WHERE ip IS NOT NULL AND ip != ''"
+        ).fetchall()
+        return {str(row["ip"]): str(row["name"]) for row in rows}
+
     # -- port mappings -------------------------------------------------
     def list_port_mappings(self, instance: str | None = None) -> list[dict[str, Any]]:
         if instance is None:

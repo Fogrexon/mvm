@@ -61,9 +61,20 @@ vmid_pool:
   end: 399
 network:
   bridge: vmbr0
-  default_ip: dhcp
+  default_ip: dhcp          # dhcp | manual | pool | CIDR
   nameserver: ''            # leave empty to let Proxmox fill it in
+  cidr: 24
+  ip_pool:                  # used by `--ip pool` / default_ip: pool
+    start: 192.0.2.200   # keep OUTSIDE the router's DHCP range
+    end: 192.0.2.249
+    exclude: []
 ```
+
+> **DHCP gotcha.** Most home routers ship a small DHCP range (often 64 leases).
+> Phones, laptops and containers share it, so it fills up quickly and new
+> containers come up with no address while `dhclient` logs `No DHCPOFFERS`.
+> Either widen the range on the router, or let mvm assign static addresses with
+> `network.ip_pool` + `mvm create --ip pool`. `mvm ip pool` shows usage.
 
 > **Nameserver gotcha.** If your host's own resolver is a VPN/tailnet address
 > (Tailscale MagicDNS `100.100.100.100`, WireGuard DNS, …) that a bridged guest

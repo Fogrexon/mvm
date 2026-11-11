@@ -90,10 +90,14 @@ DEFAULTS: dict[str, Any] = {
     "volume_gid": 100000,
     "network": {
         "bridge": "vmbr0",
+        # dhcp | manual | pool | a CIDR such as 10.0.0.5/24
         "default_ip": "dhcp",
         "gateway": "",
         "nameserver": "",
         "firewall": 0,
+        # Used when default_ip is "pool": mvm assigns a free static address.
+        "cidr": 24,
+        "ip_pool": {"start": "", "end": "", "exclude": []},
     },
     "defaults": {
         "ostype": "debian",
@@ -643,4 +647,39 @@ def ports_settings(cfg: dict[str, Any]) -> dict[str, Any]:
         "use_sudo": bool(block.get("use_sudo", False)),
         "timeout": int(block.get("timeout") or 60),
         "guest_ip": str(block.get("guest_ip") or ""),
+    }
+
+
+def ip_pool_settings(cfg: dict[str, Any]) -> dict[str, Any] | None:
+    """Normalized static IP pool (``network.ip_pool``); None when not configured."""
+    net = cfg.get("network") or {}
+    block = net.get("ip_pool") or {}
+    start = str(block.get("start") or "").strip()
+    end = str(block.get("end") or "").strip()
+    if not start and not end:
+        return None
+    if not start or not end:
+        raise ConfigError("network.ip_pool needs both start and end")
+    try:
+        import ipaddress
+
+        first = ipaddress.IPv4Address(start)
+        last = ipaddress.IPv4Address(end)
+    except Exception as exc:  # noqa: BLE001
+        raise ConfigError(f"invalid network.ip_pool range {start}-{end}: {exc}") from exc
+    if int(last) < int(first):
+        raise ConfigError(f"network.ip_pool end {last} is before start {first}")
+    try:
+        prefix = int(net.get("cidr", 24))
+    except (TypeError, ValueError) as exc:
+        raise ConfigError("network.cidr must be an integer prefix length") from exc
+    if not 1 <= prefix <= 32:
+        raise ConfigError(f"invalid network.cidr {prefix}")
+    exclude = {str(x).strip() for x in (block.get("exclude") or []) if str(x).strip()}
+    return {
+        "start": str(first),
+        "end": str(last),
+        "cidr": prefix,
+        "gateway": str(net.get("gateway") or ""),
+        "exclude": sorted(exclude),
     }

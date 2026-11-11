@@ -161,6 +161,9 @@ class ApiBackend:
             return False
 
     # -- nodes / inventory --------------------------------------------
+    def ip_pool(self) -> dict[str, Any]:
+        return self._request("GET", "/v1/ip-pool")
+
     def nodes(self) -> dict[str, Any]:
         return self._request("GET", "/v1/nodes", timeout=60)
 
@@ -388,6 +391,9 @@ class DirectBackend:
         self.ports = PortMapper(cfg, self.db, self.pve)
         self.reconciler = Reconciler(cfg, self.db, self.pve,
                                      default_node=self.provisioner.default_node())
+
+    def ip_pool(self) -> dict[str, Any]:
+        return self.provisioner.ip_pool_report()
 
     def nodes(self) -> dict[str, Any]:
         return self.provisioner.nodes_overview()
@@ -1276,6 +1282,29 @@ def cmd_port(cfg: dict[str, Any], args: argparse.Namespace) -> int:
     raise CliError(f"unknown port action: {action}")
 
 
+def cmd_ip(cfg: dict[str, Any], args: argparse.Namespace) -> int:
+    backend = get_backend(cfg)
+    report = backend.ip_pool()
+    if args.output == "json":
+        _emit_json(report)
+        return 0
+    if not report.get("configured"):
+        print("no IP pool configured (network.ip_pool.start/end)")
+        return 0
+    print(
+        f"pool {report['range']} (/{report['cidr']})  "
+        f"total={report['total']} used={report['used']} free={report['free']}"
+    )
+    rows = [
+        row for row in report["addresses"]
+        if row["instance"] or row["excluded"]
+    ]
+    if rows:
+        _emit_table(rows, [("ip", "ADDRESS"), ("instance", "INSTANCE"),
+                           ("excluded", "EXCLUDED")])
+    return 0
+
+
 def cmd_reconcile(cfg: dict[str, Any], args: argparse.Namespace) -> int:
     backend = get_backend(cfg)
     report = backend.reconcile(
@@ -1811,7 +1840,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     create.add_argument("--cores", type=int, default=None)
     create.add_argument("--memory", type=int, default=None, metavar="MB")
-    create.add_argument("--ip", default=None, help="'dhcp', 'manual' or CIDR (default from config)")
+    create.add_argument("--ip", default=None, help="\'dhcp\', \'manual\', \'pool\' or CIDR (default from config)")
     create.add_argument("--onboot", action="store_true", default=None)
     create.add_argument("--no-start", action="store_true", help="create but do not start")
     create.add_argument("--tags", default=None)
@@ -2007,6 +2036,12 @@ def build_parser() -> argparse.ArgumentParser:
     volume_rm.add_argument("--force", action="store_true", help="delete non-empty directory")
     volume_rm.add_argument("--keep-directory", action="store_true")
     volume_rm.set_defaults(func=cmd_volume)
+
+    ipcmd = sub.add_parser("ip", help="static IP pool usage (network.ip_pool)")
+    ip_sub = ipcmd.add_subparsers(dest="ip_action", metavar="ACTION")
+    ip_pool = ip_sub.add_parser("pool", parents=[common],
+                                help="show pool usage and allocations")
+    ip_pool.set_defaults(func=cmd_ip)
 
     profile = sub.add_parser("profile", help="resource profiles")
     profile_sub = profile.add_subparsers(dest="profile_action", metavar="ACTION")

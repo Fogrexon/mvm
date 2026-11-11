@@ -24,7 +24,17 @@ volume_uid: 100000
 volume_gid: 100000
 network:
   bridge: vmbr0
+  # dhcp | manual | pool | a CIDR such as 192.0.2.50/24
+  # "pool" hands out static addresses from ip_pool below instead of asking DHCP,
+  # which matters when many containers boot at once or the DHCP range is full.
   default_ip: dhcp
+  cidr: 24
+  # Keep this OUTSIDE your router's DHCP range so the two never hand out the
+  # same address to different machines.
+  ip_pool:
+    start: 192.0.2.200
+    end: 192.0.2.249
+    exclude: []
   gateway: ''
   nameserver: ''
   firewall: 0
