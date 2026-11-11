@@ -22,6 +22,7 @@ from __future__ import annotations
 import base64
 import hmac
 import json
+import threading
 import logging
 import re
 import shlex
@@ -32,7 +33,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse
 
-from . import __version__, gpu as gpu_mod
+from . import __version__, gpu as gpu_mod, tokens as tokens_mod
 from .config import ConfigError, LOCAL_PROVIDER_NAME, ensure_token_file, read_token_file
 from .db import Database, DbError
 from .images import ImageError, Images
@@ -103,6 +104,12 @@ class Api:
     def _register_routes(self) -> None:
         routes = self.router
         routes.add("GET", r"/v1/health", self.health)
+        # Scoped agent tokens (see mvm/tokens.py). Token administration itself
+        # is admin-only: an agent token can never mint or revoke tokens.
+        routes.add("GET", r"/v1/auth/whoami", self.whoami)
+        routes.add("GET", r"/v1/tokens", self.tokens_list)
+        routes.add("POST", r"/v1/tokens", self.token_create)
+        routes.add("DELETE", r"/v1/tokens/(?P<token_id>\d+)", self.token_revoke)
         routes.add("GET", r"/v1/providers", self.providers)
         routes.add("GET", r"/v1/nodes", self.nodes)
         routes.add("GET", r"/v1/gpus", self.gpus)
@@ -183,7 +190,8 @@ class Api:
         routes.add("GET", r"/v1/operations", self.operations)
 
     def handle(
-        self, method: str, path: str, query: dict[str, list[str]], body: dict[str, Any]
+        self, method: str, path: str, query: dict[str, list[str]],
+        body: dict[str, Any], bearer: str = "",
     ) -> tuple[int, Any]:
         matched = self.router.match(method, path)
         if not matched:
@@ -191,11 +199,21 @@ class Api:
         func, params = matched
         self._guard_provider_scope(method, path, query)
         with Database.open(str(self.cfg["db_path"])) as db:
+            admin_token = read_token_file(self.token_path) or self.token
+            principal = tokens_mod.resolve(db, self.cfg, bearer, admin_token)
+            # Default deny: the admin token passes, an agent token must carry the
+            # action for this route and own the instance it names.
+            tokens_mod.authorize(
+                principal, method=method, path=path, params=params, body=body,
+                db=db, cfg=self.cfg,
+            )
+            if method == "POST" and path == "/v1/instances":
+                tokens_mod.constrain_create(principal, body, db=db, cfg=self.cfg)
             pve = Pve(timeout=180)
             provisioner = Provisioner(self.cfg, db, pve)
             volumes = Volumes(self.cfg, db, pve)
             ports = PortMapper(self.cfg, db, pve)
-            return func(
+            result = func(
                 db=db,
                 pve=pve,
                 provisioner=provisioner,
@@ -204,7 +222,23 @@ class Api:
                 params=params,
                 query=query,
                 body=body,
+                principal=principal,
             )
+            if (
+                method == "POST"
+                and path == "/v1/instances"
+                and principal is not None
+                and not principal.admin
+                and isinstance(result, tuple)
+                and isinstance(result[1], dict)
+            ):
+                created = result[1].get("name")
+                if created:
+                    db.mark_created_by_token(str(created), principal.token_id)
+                    db.record_op("instance.spawn", str(created), "ok",
+                                 f"token_id={principal.token_id}"
+                                 f" parent={principal.instance}")
+            return result
 
     def _guard_provider_scope(
         self, method: str, path: str, query: dict[str, list[str]]
@@ -245,6 +279,46 @@ class Api:
         return str(value).lower() in {"1", "true", "yes", "on"}
 
     # -- endpoints -----------------------------------------------------
+    def whoami(self, *, principal: Any = None, **_kwargs: Any) -> tuple[int, Any]:
+        return 200, (principal.as_dict() if principal is not None
+                     else {"kind": "anonymous"})
+
+    def tokens_list(self, *, db: Database, **_kwargs: Any) -> tuple[int, Any]:
+        rows = []
+        for row in db.list_tokens(include_revoked=True):
+            view = dict(row)
+            view.pop("token_hash", None)
+            rows.append(view)
+        return 200, {"tokens": rows}
+
+    def token_create(
+        self, *, db: Database, body: dict[str, Any], **_kwargs: Any
+    ) -> tuple[int, Any]:
+        instance = str(self._require(body, "instance"))
+        row, plaintext = tokens_mod.issue(
+            db,
+            instance=instance,
+            actions=body.get("actions"),
+            targets=body.get("targets"),
+            ttl=body.get("ttl"),
+            spawn_profiles=body.get("spawn_profiles"),
+            max_children=int(body.get("max_children") or 0),
+            note=str(body.get("note") or ""),
+        )
+        view = dict(row)
+        view.pop("token_hash", None)
+        view["token"] = plaintext
+        return 200, view
+
+    def token_revoke(
+        self, *, db: Database, params: dict[str, str], **_kwargs: Any
+    ) -> tuple[int, Any]:
+        token_id = int(params["token_id"])
+        if not db.revoke_token(token_id):
+            raise ApiError(404, f"no live token with id {token_id}")
+        db.record_op("token.revoke", str(token_id), "ok")
+        return 200, {"id": token_id, "revoked": True}
+
     def health(self, *, db: Database, pve: Pve, **_kwargs: Any) -> tuple[int, dict[str, Any]]:
         nodes = []
         pve_error = None
@@ -382,12 +456,20 @@ class Api:
         *,
         provisioner: Provisioner,
         query: dict[str, list[str]],
+        principal: Any = None,
         **_kwargs: Any,
     ) -> tuple[int, dict[str, Any]]:
         provider_name = _query_provider(query)
+        scoped = principal is not None and not principal.admin
+
+        def visible(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            if not scoped:
+                return rows
+            return [row for row in rows if principal.owns(row)]
+
         if not provider_name:
-            # Unchanged local-only behaviour.
-            return 200, {"instances": provisioner.list_instances()}
+            # Unchanged local-only behaviour, filtered for agent tokens.
+            return 200, {"instances": visible(provisioner.list_instances())}
         registry = ProviderRegistry.from_config(self.cfg)
         if provider_name == "all":
             instances: list[dict[str, Any]] = []
@@ -402,7 +484,7 @@ class Api:
                 except (ProviderError, PveError) as exc:
                     errors.append({"provider": provider.name, "error": str(exc)})
                     continue
-                for row in rows:
+                for row in visible(rows):
                     entry = dict(row)
                     entry["provider"] = provider.name
                     instances.append(entry)
@@ -414,7 +496,7 @@ class Api:
             else RemoteClient(provider).list_instances()
         )
         return 200, {
-            "instances": [dict(row, provider=provider.name) for row in rows]
+            "instances": [dict(row, provider=provider.name) for row in visible(rows)]
         }
 
     def instance_get(
@@ -869,14 +951,17 @@ def make_handler(api: Api) -> type[BaseHTTPRequestHandler]:
             except BrokenPipeError:
                 pass
 
-        def _authorized(self) -> bool:
+        def _bearer(self) -> str:
+            """The supplied bearer token ('' when the header is absent/malformed).
+
+            Validation happens in ``Api.handle`` so the same code path resolves
+            admin and agent tokens from the database.
+            """
             header = self.headers.get("Authorization", "")
             prefix = "Bearer "
             if not header.startswith(prefix):
-                return False
-            supplied = header[len(prefix):].strip()
-            token = read_token_file(api.token_path) or api.token
-            return hmac.compare_digest(supplied, token)
+                return ""
+            return header[len(prefix):].strip()
 
         def _read_body(self) -> dict[str, Any]:
             try:
@@ -904,11 +989,12 @@ def make_handler(api: Api) -> type[BaseHTTPRequestHandler]:
                 parsed = urlparse(self.path)
                 path = parsed.path.rstrip("/") or "/"
                 query = parse_qs(parsed.query)
-                if not self._authorized():
-                    raise ApiError(401, "missing or invalid bearer token")
                 body = self._read_body() if method in {"POST", "PUT", "PATCH"} else {}
-                status, payload = api.handle(method, path, query, body)
+                status, payload = api.handle(method, path, query, body,
+                                             bearer=self._bearer())
                 self._send(status, payload)
+            except tokens_mod.TokenError as exc:
+                self._send(exc.status, {"error": str(exc), "code": exc.code})
             except ApiError as exc:
                 self._send(exc.status, {"error": exc.message})
             except Exception as exc:  # noqa: BLE001 - API must never 500 silently
@@ -966,10 +1052,30 @@ def serve(cfg: dict[str, Any], *, host: str | None = None, port: int | None = No
         Pve().local_node,
         api.token_path,
     )
+    # A second listener on the bridge address, so containers can reach the API.
+    # Without it only the host (and the tailnet proxy) can talk to mvm.
+    agent_host = str((cfg.get("api") or {}).get("agent_host") or "").strip()
+    extra_servers = []
+    if agent_host and agent_host != host:
+        try:
+            extra = ThreadingHTTPServer((agent_host, port), handler)
+        except OSError as exc:
+            LOG.error("cannot bind the agent listener on %s:%d: %s",
+                      agent_host, port, exc)
+        else:
+            extra.daemon_threads = True
+            threading.Thread(target=extra.serve_forever, kwargs={"poll_interval": 0.5},
+                             daemon=True).start()
+            extra_servers.append(extra)
+            LOG.info("mvm-api also listening on http://%s:%d for agent tokens",
+                     agent_host, port)
     try:
         server.serve_forever(poll_interval=0.5)
     except KeyboardInterrupt:
         LOG.info("mvm-api interrupted")
     finally:
+        for extra in extra_servers:
+            extra.shutdown()
+            extra.server_close()
         server.server_close()
         LOG.info("mvm-api stopped")

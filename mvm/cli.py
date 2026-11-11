@@ -25,7 +25,7 @@ import urllib.error
 import urllib.request
 from typing import Any, Sequence
 
-from . import __version__, gpu as gpu_mod
+from . import __version__, gpu as gpu_mod, tokens as tokens_mod
 from .config import (
     ConfigError,
     LOCAL_PROVIDER_NAME,
@@ -45,7 +45,7 @@ from .providers import (
     local_status,
     probe_all,
 )
-from .pve import Pve, PveError, shell_join
+from .pve import PCT, Pve, PveError, shell_join
 from .reconcile import Reconciler
 from .spaces import SpaceError, Spaces
 from .volumes import VolumeError, Volumes
@@ -298,6 +298,25 @@ class ApiBackend:
     def operations(self, limit: int) -> list[dict[str, Any]]:
         return self._request("GET", f"/v1/operations?limit={limit}")["operations"]
 
+    # -- agent tokens --------------------------------------------------
+    def whoami(self) -> dict[str, Any]:
+        return self._request("GET", "/v1/auth/whoami")
+
+    def token_issue(self, instance: str, **kwargs: Any) -> dict[str, Any]:
+        body: dict[str, Any] = {"instance": instance}
+        for key in ("actions", "targets", "ttl", "spawn_profiles", "max_children",
+                    "note"):
+            value = kwargs.get(key)
+            if value not in (None, "", []):
+                body[key] = value
+        return self._request("POST", "/v1/tokens", body)
+
+    def token_list(self) -> list[dict[str, Any]]:
+        return self._request("GET", "/v1/tokens")["tokens"]
+
+    def token_revoke(self, token_id: int) -> dict[str, Any]:
+        return self._request("DELETE", f"/v1/tokens/{int(token_id)}")
+
     # -- cua spaces ----------------------------------------------------
     def spaces_list(self) -> list[dict[str, Any]]:
         return self._request("GET", "/v1/spaces")["spaces"]
@@ -487,6 +506,37 @@ class DirectBackend:
 
     def operations(self, limit: int) -> list[dict[str, Any]]:
         return self.db.list_operations(limit)
+
+    # -- agent tokens --------------------------------------------------
+    def whoami(self) -> dict[str, Any]:
+        return {"kind": "admin", "instance": "", "actions": ["*"]}
+
+    def token_issue(self, instance: str, **kwargs: Any) -> dict[str, Any]:
+        row, plaintext = tokens_mod.issue(
+            self.db,
+            instance=instance,
+            actions=kwargs.get("actions"),
+            targets=kwargs.get("targets"),
+            ttl=kwargs.get("ttl"),
+            spawn_profiles=kwargs.get("spawn_profiles"),
+            max_children=int(kwargs.get("max_children") or 0),
+            note=str(kwargs.get("note") or ""),
+        )
+        view = dict(row)
+        view.pop("token_hash", None)
+        view["token"] = plaintext
+        return view
+
+    def token_list(self) -> list[dict[str, Any]]:
+        rows = self.db.list_tokens(include_revoked=True)
+        for row in rows:
+            row.pop("token_hash", None)
+        return rows
+
+    def token_revoke(self, token_id: int) -> dict[str, Any]:
+        if not self.db.revoke_token(token_id):
+            raise CliError(f"no live token with id {token_id}")
+        return {"id": token_id, "revoked": True}
 
     # -- cua spaces ----------------------------------------------------
     def _spaces(self) -> Spaces:
@@ -1377,6 +1427,177 @@ def cmd_reconcile(cfg: dict[str, Any], args: argparse.Namespace) -> int:
     return 0
 
 
+# ---------------------------------------------------------------------------
+# scoped agent tokens
+# ---------------------------------------------------------------------------
+
+_TOKEN_HELPER = r"""#!/bin/sh
+# mvm-remote METHOD PATH [JSON]
+# Call the mvm API with this container's scoped agent token.
+set -eu
+[ $# -ge 2 ] || { echo "usage: mvm-remote METHOD PATH [JSON]" >&2; exit 2; }
+. /etc/mvm/agent.env
+token_file="${MVM_AGENT_TOKEN_FILE:-/etc/mvm/agent-token}"
+[ -r "$token_file" ] || { echo "mvm-remote: no token at $token_file" >&2; exit 1; }
+method=$1; path=$2; data=${3:-}
+if [ -n "$data" ]; then
+    exec curl -fsS -X "$method" \
+        -H "Authorization: Bearer $(cat "$token_file")" \
+        -H 'Content-Type: application/json' \
+        --data "$data" "$MVM_API_URL$path"
+fi
+exec curl -fsS -X "$method" \
+    -H "Authorization: Bearer $(cat "$token_file")" "$MVM_API_URL$path"
+"""
+
+
+def _install_agent_token(cfg: dict[str, Any], instance: str, token: str) -> dict[str, Any]:
+    """Write the token + API URL into a running instance (local node only)."""
+    require_root()
+    api_cfg = cfg.get("api") or {}
+    host = str(api_cfg.get("agent_host") or "").strip()
+    if not host:
+        raise CliError(
+            "api.agent_host is not configured, so containers cannot reach the mvm"
+            " API; set it to this node's bridge address (e.g. 192.0.2.9)"
+        )
+    port = int(api_cfg.get("port", 8787))
+    token_path = str(api_cfg.get("agent_token_path") or "/etc/mvm/agent-token")
+    env_path = str(api_cfg.get("agent_env_path") or "/etc/mvm/agent.env")
+    with Database.open(str(cfg["db_path"])) as db:
+        pve = Pve()
+        row = db.get_instance(instance)
+        if not row:
+            raise CliError(f"no such instance: {instance}")
+        node = str(row.get("node") or pve.local_node)
+        vmid = int(row["vmid"])
+        pve._require_local(node, "installing an agent token")
+        if pve.status(node, vmid) != "running":
+            raise CliError(f"instance {instance} is not running; start it first")
+        pve.run([PCT, "exec", str(vmid), "--", "mkdir", "-p", "/etc/mvm"], timeout=60)
+        pve.run([PCT, "exec", str(vmid), "--", "sh", "-c",
+                 f"umask 077; cat > {token_path}"], timeout=60,
+                input_text=token + "\n")
+        env = (
+            f"MVM_API_URL=http://{host}:{port}\n"
+            f"MVM_INSTANCE={instance}\n"
+            f"MVM_AGENT_TOKEN_FILE={token_path}\n"
+        )
+        pve.run([PCT, "exec", str(vmid), "--", "sh", "-c",
+                 f"cat > {env_path}"], timeout=60, input_text=env)
+        pve.run([PCT, "exec", str(vmid), "--", "sh", "-c",
+                 "cat > /usr/local/bin/mvm-remote"], timeout=60,
+                input_text=_TOKEN_HELPER)
+        pve.run([PCT, "exec", str(vmid), "--", "chmod", "755",
+                 "/usr/local/bin/mvm-remote"], timeout=60)
+        db.record_op("token.install", instance, "ok",
+                     f"url=http://{host}:{port} path={token_path}")
+    return {
+        "instance": instance,
+        "api_url": f"http://{host}:{port}",
+        "token_path": token_path,
+        "env_path": env_path,
+        "helper": "/usr/local/bin/mvm-remote",
+    }
+
+
+def cmd_token(cfg: dict[str, Any], args: argparse.Namespace) -> int:
+    action = args.token_action
+    backend = get_backend(cfg)
+
+    if action == "whoami":
+        result = backend.whoami()
+        if args.output == "json":
+            _emit_json(result)
+        else:
+            _emit_kv([(key, value) for key, value in result.items()])
+        return 0
+
+    if action == "issue":
+        actions = args.actions
+        if args.spawn_profile and not actions:
+            actions = ",".join(list(tokens_mod.DEFAULT_ACTIONS) + ["create", "delete"])
+        result = backend.token_issue(
+            args.instance,
+            actions=actions,
+            targets=list(args.target or []) or None,
+            ttl=args.ttl,
+            spawn_profiles=list(args.spawn_profile or []) or None,
+            max_children=args.max_children,
+            note=args.note,
+        )
+        installed = None
+        if args.install:
+            installed = _install_agent_token(cfg, args.instance, result["token"])
+        if args.output == "json":
+            payload = dict(result)
+            if installed:
+                payload["installed"] = installed
+            _emit_json(payload)
+        else:
+            print(f"issued token #{result['id']} for {result['instance']}")
+            print(f"  actions:  {result['actions']}")
+            if result.get("targets"):
+                print(f"  targets:  {result['targets']}")
+            if result.get("spawn_profiles"):
+                print(f"  spawn:    {result['spawn_profiles']}"
+                      f" (max children {result.get('max_children')})")
+            print(f"  expires:  {result.get('expires_at') or 'never'}")
+            print(f"  token:    {result['token']}")
+            print("  (store it now: mvm only keeps a hash)")
+            if installed:
+                print(f"  installed in {result['instance']}: {installed['token_path']}"
+                      f", {installed['env_path']}, {installed['helper']}")
+                print(f"  inside the instance:")
+                print(f"    mvm-remote GET /v1/auth/whoami")
+                print(f"    mvm-remote POST /v1/exec '{{\"command\":\"hostname\"}}'")
+        return 0
+
+    if action in {"ls", "list"}:
+        rows = backend.token_list()
+        if args.output == "json":
+            _emit_json(rows)
+        else:
+            _emit_table(
+                [
+                    {
+                        "id": row["id"],
+                        "instance": row["instance"],
+                        "actions": row["actions"],
+                        "targets": row.get("targets") or "-",
+                        "spawn": row["spawn_profiles"] or "-",
+                        "max": row["max_children"] or "-",
+                        "expires": row["expires_at"] or "never",
+                        "revoked": "yes" if row.get("revoked") else "no",
+                        "note": row.get("note") or "",
+                    }
+                    for row in rows
+                ],
+                [
+                    ("id", "ID"),
+                    ("instance", "INSTANCE"),
+                    ("actions", "ACTIONS"),
+                    ("targets", "TARGETS"),
+                    ("spawn", "SPAWN-PROFILES"),
+                    ("max", "MAX-CHILDREN"),
+                    ("expires", "EXPIRES"),
+                    ("revoked", "REVOKED"),
+                    ("note", "NOTE"),
+                ],
+            )
+        return 0
+
+    if action in {"revoke", "rm"}:
+        result = backend.token_revoke(args.id)
+        if args.output == "json":
+            _emit_json(result)
+        else:
+            print(f"revoked token #{result['id']}")
+        return 0
+
+    raise CliError(f"unknown token action {action!r}")
+
+
 def cmd_operations(cfg: dict[str, Any], args: argparse.Namespace) -> int:
     backend = get_backend(cfg)
     rows = backend.operations(args.limit)
@@ -2058,6 +2279,38 @@ def build_parser() -> argparse.ArgumentParser:
                                 " (never fan out by default)")
     reconcile.set_defaults(func=cmd_reconcile)
 
+    token = sub.add_parser("token", help="scoped agent tokens for containers")
+    token_sub = token.add_subparsers(dest="token_action", metavar="ACTION")
+    token_whoami = token_sub.add_parser("whoami", parents=[common],
+                                        help="what this token may do")
+    token_whoami.set_defaults(func=cmd_token)
+    token_issue = token_sub.add_parser("issue", parents=[common],
+                                       help="issue a token for one instance")
+    token_issue.add_argument("instance")
+    token_issue.add_argument("--actions", default=None,
+                             help="comma list (default: inspect,exec,start,stop,"
+                                  "restart,logs)")
+    token_issue.add_argument("--target", action="append", default=[],
+                             help="another existing instance this token may also"
+                                  " operate (repeatable)")
+    token_issue.add_argument("--ttl", default=None, help="30d / 12h / 3600")
+    token_issue.add_argument("--spawn-profile", action="append", default=[],
+                             help="profile this token may create (repeatable;"
+                                  " implies create)")
+    token_issue.add_argument("--max-children", type=int, default=0,
+                             help="how many child instances the token may own")
+    token_issue.add_argument("--note", default="")
+    token_issue.add_argument("--install", action="store_true",
+                             help="write the token into the running instance")
+    token_issue.set_defaults(func=cmd_token)
+    token_list = token_sub.add_parser("ls", parents=[common], aliases=["list"],
+                                      help="list tokens")
+    token_list.set_defaults(func=cmd_token)
+    token_revoke = token_sub.add_parser("revoke", parents=[common],
+                                        aliases=["rm"], help="revoke a token")
+    token_revoke.add_argument("id", type=int)
+    token_revoke.set_defaults(func=cmd_token)
+
     operations = sub.add_parser("operations", parents=[common],
                                 help="show the operations log")
     operations.add_argument("-n", "--limit", type=int, default=50)
@@ -2197,6 +2450,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         PveError,
         ConfigError,
         gpu_mod.GpuError,
+        tokens_mod.TokenError,
         ValueError,
         TypeError,
     ) as exc:

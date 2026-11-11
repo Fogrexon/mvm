@@ -108,6 +108,22 @@ CREATE TABLE IF NOT EXISTS spaces (
 
 CREATE INDEX IF NOT EXISTS idx_spaces_vmid ON spaces(vmid);
 
+-- Scoped tokens for agents inside containers (see mvm/tokens.py).  Only the
+-- sha256 of the token is stored; the plaintext is shown once at issue time.
+CREATE TABLE IF NOT EXISTS api_tokens (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    token_hash     TEXT NOT NULL UNIQUE,
+    instance       TEXT NOT NULL,
+    actions        TEXT NOT NULL DEFAULT '',
+    targets        TEXT NOT NULL DEFAULT '',
+    spawn_profiles TEXT NOT NULL DEFAULT '',
+    max_children   INTEGER NOT NULL DEFAULT 0,
+    expires_at     TEXT NOT NULL DEFAULT '',
+    created_at     TEXT NOT NULL,
+    revoked        INTEGER NOT NULL DEFAULT 0,
+    note           TEXT NOT NULL DEFAULT ''
+);
+
 -- Published ports: one row per guest port exposed on a tailnet port via
 -- `tailscale serve` (see mvm/ports.py).  mvm only removes entries it created.
 CREATE TABLE IF NOT EXISTS port_mappings (
@@ -142,6 +158,10 @@ MIGRATIONS = (
     ("volume_attachments", "shared", "INTEGER NOT NULL DEFAULT 0"),
     # Routing destination ("ip:port") captured when the mapping was created.
     ("port_mappings", "target", "TEXT NOT NULL DEFAULT ''"),
+    # Extra instances a token may touch besides its own (see mvm/tokens.py).
+    ("api_tokens", "targets", "TEXT NOT NULL DEFAULT ''"),
+    # Which agent token created this instance (0 = created by the admin).
+    ("instances", "created_by_token", "INTEGER NOT NULL DEFAULT 0"),
     # Cua relay publication (see mvm/spaces.py publish()).
     ("spaces", "published", "INTEGER NOT NULL DEFAULT 0"),
     ("spaces", "relay_ref", "TEXT NOT NULL DEFAULT ''"),
@@ -562,6 +582,63 @@ class Database:
                     )
             changed += 1
         return changed
+
+    # -- agent tokens --------------------------------------------------
+    def insert_token(self, *, token_hash: str, instance: str, actions: str,
+                     targets: str = "", spawn_profiles: str = "",
+                     max_children: int = 0, expires_at: str = "",
+                     note: str = "") -> int:
+        with self.transaction() as conn:
+            cur = conn.execute(
+                "INSERT INTO api_tokens(token_hash, instance, actions, targets,"
+                " spawn_profiles, max_children, expires_at, created_at, note)"
+                " VALUES (?,?,?,?,?,?,?,?,?)",
+                (token_hash, str(instance), str(actions), str(targets),
+                 str(spawn_profiles), int(max_children), str(expires_at),
+                 utcnow(), str(note)),
+            )
+            return int(cur.lastrowid or 0)
+
+    def get_token(self, token_id: int) -> dict[str, Any] | None:
+        cur = self.conn.execute(
+            "SELECT * FROM api_tokens WHERE id = ?", (int(token_id),))
+        row = cur.fetchone()
+        return dict(row) if row else None
+
+    def get_token_by_hash(self, token_hash: str) -> dict[str, Any] | None:
+        cur = self.conn.execute(
+            "SELECT * FROM api_tokens WHERE token_hash = ?", (str(token_hash),))
+        row = cur.fetchone()
+        return dict(row) if row else None
+
+    def list_tokens(self, *, include_revoked: bool = False) -> list[dict[str, Any]]:
+        query = "SELECT * FROM api_tokens"
+        if not include_revoked:
+            query += " WHERE revoked = 0"
+        query += " ORDER BY id"
+        return [dict(row) for row in self.conn.execute(query).fetchall()]
+
+    def revoke_token(self, token_id: int) -> bool:
+        with self.transaction() as conn:
+            cur = conn.execute(
+                "UPDATE api_tokens SET revoked = 1 WHERE id = ? AND revoked = 0",
+                (int(token_id),),
+            )
+            return cur.rowcount > 0
+
+    def count_children(self, token_id: int) -> int:
+        cur = self.conn.execute(
+            "SELECT COUNT(*) AS n FROM instances WHERE created_by_token = ?",
+            (int(token_id),),
+        )
+        return int(cur.fetchone()["n"])
+
+    def mark_created_by_token(self, name: str, token_id: int) -> None:
+        with self.transaction() as conn:
+            conn.execute(
+                "UPDATE instances SET created_by_token = ? WHERE name = ?",
+                (int(token_id), str(name)),
+            )
 
     # -- space images (Cua Spaces) -------------------------------------
     def get_space_image(self, digest: str) -> dict[str, Any] | None:

@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 from dataclasses import dataclass, field
 from typing import Any, Sequence
 
@@ -687,6 +688,26 @@ class Provisioner:
         }
 
     # -- create --------------------------------------------------------
+    def _clear_stale_container_dir(self, node: str, vmid: int) -> None:
+        """Remove a leftover ``/var/lib/lxc/<vmid>`` from a failed create.
+
+        A create that dies after Proxmox made the directory but before it wrote
+        ``/etc/pve/lxc/<vmid>.conf`` leaves that directory behind, and the next
+        ``pct create`` for the same vmid fails inside tar ("Error is not
+        recoverable").  A live guest always has its config file, so the absence
+        of that file proves the directory is debris.
+        """
+        if not self.pve.is_local(node):
+            return
+        path = f"/var/lib/lxc/{int(vmid)}"
+        if not os.path.isdir(path):
+            return
+        if os.path.exists(f"/etc/pve/lxc/{int(vmid)}.conf"):
+            return
+        shutil.rmtree(path, ignore_errors=True)
+        self.db.record_op("instance.cleanup", str(vmid), "ok",
+                          f"removed stale {path}")
+
     def create(self, *args: Any, dry_run: bool = False, **kwargs: Any) -> dict[str, Any]:
         plan = self.plan_create(*args, **kwargs)
         plan["dry_run"] = dry_run
@@ -723,6 +744,7 @@ class Provisioner:
                 f" template={plan['template']}"
                 f" argv={shell_join(plan['commands'][0]['argv'])}",
             )
+            self._clear_stale_container_dir(node, vmid)
             self.pve.create(node, vmid, plan["template"], plan["options"])
             # Ownership is recorded immediately after the container exists, so a
             # failed start still leaves mvm able to clean the guest up.

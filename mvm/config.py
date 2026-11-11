@@ -66,6 +66,23 @@ DEFAULTS: dict[str, Any] = {
         "host": "127.0.0.1",
         "port": 8787,
         "max_body_bytes": 1048576,
+        # Extra address the API also listens on, so containers can reach it
+        # (the bridge IP, e.g. 192.0.2.9). The admin token still only works
+        # from wherever the caller already had it; agent tokens are scoped.
+        "agent_host": "",
+        # Default actions handed to a token issued without --actions.
+        "agent_actions": ["inspect", "exec", "start", "stop", "restart", "logs"],
+        # Where `mvm token issue --install` writes the credential inside a guest.
+        "agent_token_path": "/etc/mvm/agent-token",
+        "agent_env_path": "/etc/mvm/agent.env",
+        # Caps for tokens allowed to spawn child instances.
+        "spawn": {
+            "allowed_profiles": ["lightweight", "standard"],
+            "max_children_cap": 4,
+            "max_cores": 8,
+            "max_memory_mb": 16384,
+            "name_prefix": True,
+        },
     },
     "storage": {
         "rootfs": "local-lvm",

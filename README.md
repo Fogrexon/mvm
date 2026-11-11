@@ -387,6 +387,77 @@ allowlist when applicable.
   policy. `volume inspect` shows the source directory, node, on-disk usage and
   free space.
 
+## Agent tokens (letting a container drive other containers)
+
+mvm has one **admin** token (`/etc/mvm/token`). It can do anything, so it must
+never be copied into a container: an agent running untrusted code there could
+destroy every instance, lease GPUs and delete volumes.
+
+An **agent token** is issued for one instance and is deliberately weak. It is
+the same idea as boat.dev's scoped in-sandbox key: an action set plus a
+sandbox set, default deny, and `delete` limited to the children the token
+created itself.
+
+```bash
+sudo mvm token issue agent --actions inspect,exec,start,stop,restart,logs \
+    --ttl 30d --install                 # self only
+sudo mvm token issue agent --target worker ...          # may also operate worker
+sudo mvm token issue agent --spawn-profile lightweight --max-children 2 ... --install
+sudo mvm token ls
+sudo mvm token revoke 6
+```
+
+`--install` writes the credential into the running instance (local node):
+
+| Path | Content |
+| --- | --- |
+| `/etc/mvm/agent-token` | the token, mode 0600 |
+| `/etc/mvm/agent.env` | `MVM_API_URL`, `MVM_INSTANCE`, `MVM_AGENT_TOKEN_FILE` |
+| `/usr/local/bin/mvm-remote` | `mvm-remote METHOD PATH [JSON]` — curl wrapper |
+
+```bash
+# inside the container
+mvm-remote GET  /v1/auth/whoami
+mvm-remote POST /v1/instances/worker/exec '{"command":["hostname"]}'
+mvm-remote POST /v1/instances '{"name":"agent-t1","profile":"lightweight"}'
+mvm-remote DELETE /v1/instances/agent-t1
+```
+
+### What a token may and may not do
+
+| Allowed | Refused |
+| --- | --- |
+| `inspect` its own instance (and children/targets) | any other route: `/v1/nodes`, `/v1/volumes`, `/v1/spaces`, `/v1/tokens`, reconcile, … |
+| `exec` in itself, its children, its `--target`s | exec in an instance it neither owns nor targets |
+| `start` / `stop` / `restart` / `logs` on those | deleting anything it did not create |
+| `ports` for its own instance | deleting itself |
+| `create` (with `--spawn-profile` + `--max-children`) | GPUs, volumes, a different template, profiles the operator did not allow |
+| `delete` **only its own children** (`delete-own`) | touching another token's children |
+
+Spawn limits come from `api.spawn` (`allowed_profiles`, `max_children_cap`,
+`max_cores`, `max_memory_mb`, `name_prefix`); the token's own `--spawn-profile`
+/ `--max-children` are intersected with those caps. Children are named
+`<parent>-<suffix>` by default and carry `instances.created_by_token`.
+
+### Why the API listens on the bridge
+
+Containers cannot reach `127.0.0.1`, so `api.agent_host` adds a second
+listener on the bridge address with the same token checks:
+
+```yaml
+api:
+  host: 127.0.0.1          # host + tailnet proxy
+  agent_host: 192.0.2.9 # containers reach this one
+```
+
+Both listeners share the same handler; the admin token still only lives on the
+host, and the tailnet proxy keeps pointing at the loopback listener.
+
+> `mvm-api.service` must run with `UMask=0022`, not `0077`. Proxmox extracts an
+> unprivileged rootfs as the mapped uid, so with `0077` the `/var/lib/lxc/<vmid>`
+> directory is created unreadable and `pct create` fails with
+> `tar: ... Cannot open: Permission denied`.
+
 ## Cua Spaces
 
 A **Space** is an isolated Linux machine that agents drive and people can

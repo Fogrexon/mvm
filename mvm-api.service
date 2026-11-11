@@ -13,7 +13,10 @@ Environment=MVM_CONFIG=/etc/mvm/config.yaml
 ExecStart=/usr/local/bin/mvm api serve
 Restart=on-failure
 RestartSec=2
-UMask=0077
+# pct create extracts an unprivileged rootfs as the mapped uid, so the
+# directories it makes must stay traversable: 0022 (files are still root-only
+# where mvm writes them explicitly). UMask=0077 breaks container creation.
+UMask=0022
 LimitNOFILE=65536
 StandardOutput=journal
 StandardError=journal
