@@ -115,7 +115,9 @@ pct exec 900 -- bash -c 'echo "admin ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/90
 # optional: inject an SSH key (only needed if you want ssh; mvm enter/exec do not)
 
 pct exec 900 -- bash -c 'apt-get clean; rm -rf /var/lib/apt/lists/*; \
-  truncate -s0 /etc/machine-id; rm -f /root/.bash_history'
+  truncate -s0 /etc/machine-id; rm -f /root/.bash_history; \
+  rm -f /var/lib/dhcp/*.leases /var/lib/dhcpcd/* /run/dhclient*.pid; \
+  rm -rf /var/lib/systemd/network/*; rm -f /etc/resolv.conf'
 ```
 
 **Step 3 — export it as a template tarball.**
@@ -194,7 +196,29 @@ again (PVE cannot hot-remove a mountpoint). `--no-restart` refuses instead.
 
 ---
 
-## 7. Web panel (optional but recommended)
+## 7. Publishing ports on the tailnet
+
+Expose a container port on a port of this node's Tailscale address:
+
+```bash
+sudo mvm port map demo 8080                # https://<node>.<tailnet>:10000/
+sudo mvm port map demo 8080 --as 8443      # choose the tailnet port
+sudo mvm port map demo 22 --transport tcp --as 12222
+sudo mvm port ls --verify
+sudo mvm port rm --instance demo --guest-port 8080
+sudo mvm port sync [--fix]
+```
+
+Requires the `tailscale` binary on the host and this node joined to a tailnet.
+`https` mode gets a real certificate from Tailscale, so no local TLS setup is
+needed. Mappings are removed automatically by `mvm destroy`, and
+`sudo mvm reconcile` reports any drift between the database and
+`tailscale serve status`.
+
+If `mvm` runs as a user that is not a Tailscale operator, set
+`ports.use_sudo: true` in the config.
+
+## 8. Web panel (optional but recommended)
 
 ```bash
 sudo systemctl enable --now mvm-panel
@@ -219,7 +243,7 @@ mounts the UI under a path prefix if your proxy strips one. See
 
 ---
 
-## 8. Managing other mvm instances (optional)
+## 9. Managing other mvm instances (optional)
 
 One `mvm` can drive other `mvm` installations over HTTP:
 
@@ -249,7 +273,7 @@ to a private address, or put it behind Tailscale / an SSH tunnel). See
 
 ---
 
-## 9. Upgrading
+## 10. Upgrading
 
 ```bash
 cd /root/mvm-src && git pull
@@ -259,7 +283,7 @@ sudo ./deploy.sh --restart
 `deploy.sh` reinstalls code, units and web assets; it does **not** touch
 `/etc/mvm/` (config + token) or `/var/lib/mvm/mvm.db`.
 
-## 10. Uninstalling
+## 11. Uninstalling
 
 ```bash
 sudo systemctl disable --now mvm-panel mvm-api
@@ -276,11 +300,12 @@ before deleting the database, otherwise they become unowned Proxmox guests.
 
 ---
 
-## 11. Troubleshooting
+## 12. Troubleshooting
 
 | Symptom | Cause / fix |
 | --- | --- |
 | `unable to create CT … Cannot change ownership to uid 100000` | the template tarball carries host-side IDs — rebuild it with the inside-the-container export in step 4 |
+| New containers get no IP, `No DHCPOFFERS received` / `DHCPNAK` | the template carried a stale `/var/lib/dhcp/dhclient.*.leases` from the container it was built from, so every clone demands that old address. Clear the lease files when building the template (step 4) |
 | `sudo: must be owned by uid 0 and have the setuid bit set` inside a new container | the tarball lost setuid bits; check with the `tar -tvf` command in step 4 |
 | New containers cannot reach the network / `apt` hangs | `network.nameserver` points at a resolver guests cannot reach (VPN/tailnet DNS) |
 | `no node can host this instance: … insufficient memory` | placement correctly refused; free memory, or widen `vmid_pool` / add a node |
@@ -302,7 +327,7 @@ journalctl -u mvm-panel -n 100
 
 ---
 
-## 12. Security notes
+## 13. Security notes
 
 - Containers created by `mvm` are **unprivileged** by default and never get a
   wildcard device allowlist; GPUs are attached with an explicit per-device

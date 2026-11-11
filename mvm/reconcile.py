@@ -88,6 +88,7 @@ class Reconciler:
             "stale_gpu_leases": [],
             "stale_volume_attachments": [],
             "missing_volume_dirs": [],
+            "port_drift": {},
             "fixed": [],
             "pve_error": pve_error,
             "ok": pve_error is None,
@@ -267,6 +268,17 @@ class Reconciler:
                     {"name": volume["name"], "node": node, "path": volume["path"]}
                 )
 
+        # Published ports: DB is the intent, tailscale serve is the reality.
+        try:
+            from .ports import PortError, PortMapper
+
+            ports = PortMapper(self.cfg, self.db, self.pve)
+            report["port_drift"] = ports.drift() if ports.enabled else {}
+        except PortError as exc:
+            report["port_drift"] = {"error": str(exc), "drift": False}
+        except Exception as exc:  # noqa: BLE001 - reconcile must not fail on this
+            report["port_drift"] = {"error": str(exc), "drift": False}
+
         report["counts"].update(
             {
                 "db_only": len(report["db_only"]),
@@ -277,6 +289,8 @@ class Reconciler:
                 "stale_gpu_leases": len(report["stale_gpu_leases"]),
                 "stale_volume_attachments": len(report["stale_volume_attachments"]),
                 "missing_volume_dirs": len(report["missing_volume_dirs"]),
+                "port_drift": len(report["port_drift"].get("missing_in_serve") or [])
+                + len(report["port_drift"].get("retargeted") or []),
                 "fixed": len(report["fixed"]),
             }
         )
@@ -290,9 +304,22 @@ class Reconciler:
                 "stale_gpu_leases",
                 "stale_volume_attachments",
                 "missing_volume_dirs",
+                "port_drift",
             )
         )
         report["drift"] = bool(drift)
+        if fix and report["port_drift"].get("drift"):
+            try:
+                from .ports import PortMapper
+
+                repaired = PortMapper(self.cfg, self.db, self.pve).repair()
+                for item in repaired.get("fixed") or []:
+                    report["fixed"].append({"action": "port_repair", **item})
+                for item in repaired.get("errors") or []:
+                    report["fixed"].append({"action": "port_repair_failed", **item})
+            except Exception as exc:  # noqa: BLE001
+                report["fixed"].append({"action": "port_repair_failed",
+                                        "error": str(exc)})
         if fix:
             self.db.record_op(
                 "reconcile",

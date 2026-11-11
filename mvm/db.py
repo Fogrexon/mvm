@@ -108,6 +108,22 @@ CREATE TABLE IF NOT EXISTS spaces (
 
 CREATE INDEX IF NOT EXISTS idx_spaces_vmid ON spaces(vmid);
 
+-- Published ports: one row per guest port exposed on a tailnet port via
+-- `tailscale serve` (see mvm/ports.py).  mvm only removes entries it created.
+CREATE TABLE IF NOT EXISTS port_mappings (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    instance     TEXT NOT NULL,
+    node         TEXT NOT NULL DEFAULT '',
+    guest_port   INTEGER NOT NULL,
+    tailnet_port INTEGER NOT NULL UNIQUE,
+    mode         TEXT NOT NULL DEFAULT 'https',
+    path         TEXT NOT NULL DEFAULT '/',
+    created_at   TEXT NOT NULL,
+    UNIQUE (instance, guest_port)
+);
+
+CREATE INDEX IF NOT EXISTS idx_port_mappings_instance ON port_mappings(instance);
+
 -- Host directories mounted into a Space (one row per mount point).
 CREATE TABLE IF NOT EXISTS space_volumes (
     space      TEXT NOT NULL,
@@ -300,6 +316,61 @@ class Database:
             return cur.rowcount
 
     # -- volumes -------------------------------------------------------
+    # -- port mappings -------------------------------------------------
+    def list_port_mappings(self, instance: str | None = None) -> list[dict[str, Any]]:
+        if instance is None:
+            cur = self.conn.execute(
+                "SELECT * FROM port_mappings ORDER BY tailnet_port"
+            )
+        else:
+            cur = self.conn.execute(
+                "SELECT * FROM port_mappings WHERE instance = ? ORDER BY guest_port",
+                (instance,),
+            )
+        return [dict(row) for row in cur.fetchall()]
+
+    def get_port_mapping(self, mapping_id: int) -> dict[str, Any] | None:
+        row = self.conn.execute(
+            "SELECT * FROM port_mappings WHERE id = ?", (int(mapping_id),)
+        ).fetchone()
+        return dict(row) if row else None
+
+    def get_port_mapping_by_tailnet(self, tailnet_port: int) -> dict[str, Any] | None:
+        row = self.conn.execute(
+            "SELECT * FROM port_mappings WHERE tailnet_port = ?", (int(tailnet_port),)
+        ).fetchone()
+        return dict(row) if row else None
+
+    def insert_port_mapping(
+        self,
+        *,
+        instance: str,
+        node: str,
+        guest_port: int,
+        tailnet_port: int,
+        mode: str,
+        path: str = "/",
+    ) -> int:
+        with self.transaction() as conn:
+            cur = conn.execute(
+                "INSERT INTO port_mappings(instance, node, guest_port, tailnet_port,"
+                " mode, path, created_at) VALUES (?,?,?,?,?,?,?)",
+                (instance, node, int(guest_port), int(tailnet_port), mode, path,
+                 utcnow()),
+            )
+            return int(cur.lastrowid)
+
+    def delete_port_mapping(self, mapping_id: int) -> None:
+        with self.transaction() as conn:
+            conn.execute("DELETE FROM port_mappings WHERE id = ?", (int(mapping_id),))
+
+    def delete_port_mappings_for_instance(self, instance: str) -> int:
+        with self.transaction() as conn:
+            cur = conn.execute(
+                "DELETE FROM port_mappings WHERE instance = ?", (str(instance),)
+            )
+            return int(cur.rowcount or 0)
+
     # -- vmid reservations (make parallel `create` safe) -----------------
     def reserve_vmid(self, vmid: int, name: str) -> bool:
         """Atomically claim a vmid. Returns False if someone else already holds it."""

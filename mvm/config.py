@@ -190,6 +190,20 @@ DEFAULTS: dict[str, Any] = {
     # Cua Spaces: a Space is one unprivileged LXC booted from a per-image
     # template container (linked clone).  cua-spacesd runs inside the guest and
     # is reached on `spacesd_port`; mvm only owns the Proxmox side.
+    # Publishing a container port onto a tailnet port via `tailscale serve`
+    # (see mvm/ports.py).
+    "ports": {
+        "enabled": True,
+        # Default transport when `mvm port map` is called without --mode.
+        "mode": "https",
+        # Tailnet ports auto-allocated when --as is omitted.
+        "range": [10000, 10999],
+        # "auto" derives the node's MagicDNS name from `tailscale status`.
+        "tailnet_host": "auto",
+        "binary": "/usr/bin/tailscale",
+        "use_sudo": False,
+        "timeout": 60,
+    },
     "spaces": {
         "enabled": True,
         "default_image": "ghcr.io/trycua/linux:24.04",
@@ -598,4 +612,35 @@ def spaces_settings(cfg: dict[str, Any]) -> dict[str, Any]:
         "volume_keep_on_delete": bool(block.get("volume_keep_on_delete", True)),
         "cua_user": str(block.get("cua_user") or ""),
         "cua_bin": str(block.get("cua_bin") or "cua"),
+    }
+
+
+def ports_settings(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Normalized port-publishing settings (``ports:`` block)."""
+    block = cfg.get("ports") or {}
+    if not isinstance(block, dict):
+        raise ConfigError("ports must be a mapping")
+    mode = str(block.get("mode") or "https").strip().lower()
+    if mode not in ("https", "http", "tcp", "tls-tcp"):
+        raise ConfigError(
+            f"ports.mode must be one of https, http, tcp, tls-tcp (got {mode!r})"
+        )
+    rng = block.get("range") or [10000, 10999]
+    if not isinstance(rng, (list, tuple)) or len(rng) != 2:
+        raise ConfigError("ports.range must be a two-element list, e.g. [10000, 10999]")
+    try:
+        start, end = int(rng[0]), int(rng[1])
+    except (TypeError, ValueError) as exc:
+        raise ConfigError("ports.range values must be integers") from exc
+    if not (1 <= start <= end <= 65535):
+        raise ConfigError(f"invalid ports.range {start}-{end}")
+    return {
+        "enabled": bool(block.get("enabled", True)),
+        "mode": mode,
+        "range": [start, end],
+        "tailnet_host": str(block.get("tailnet_host") or "auto"),
+        "binary": str(block.get("binary") or "tailscale"),
+        "use_sudo": bool(block.get("use_sudo", False)),
+        "timeout": int(block.get("timeout") or 60),
+        "guest_ip": str(block.get("guest_ip") or ""),
     }

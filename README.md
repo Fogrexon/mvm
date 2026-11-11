@@ -37,6 +37,7 @@ config files.
     ├── reconcile.py          cluster-wide DB ↔ Proxmox drift report and --fix
     ├── api.py                ThreadingHTTPServer REST API
     ├── providers.py          federation: remote mvm instances over HTTP
+    ├── ports.py              publish a guest port on the tailnet (tailscale serve)
     ├── panel.py              web panel server (static + token-injecting proxy)
     └── cli.py                argparse CLI (api or direct backend)
 ```
@@ -325,6 +326,14 @@ mvm inspect dev1
 mvm start dev1 && mvm stop dev1 && mvm restart dev1
 mvm destroy dev1 --dry-run && mvm destroy dev1
 
+# publish a container port on the tailnet (tailscale serve)
+mvm port map web-01 8080              # -> https://<node>.<tailnet>:10000/
+mvm port map web-01 8080 --as 8443    # pick the tailnet port yourself
+mvm port map db-01  5432 --transport tcp --as 15432
+mvm port ls [--verify]
+mvm port rm --instance web-01 --guest-port 8080
+mvm port sync [--fix]
+
 # access: no ssh, works for mvm instances and infra containers
 mvm enter 301                 # pct enter, any guest by vmid
 mvm enter my-container        # ... or by PVE hostname
@@ -528,6 +537,58 @@ reservation table, and the `spaces` table records ownership exactly like
   next step
 * the template container and the tarball are kept, so a rebuild is cheap and an
   image can be re-cloned without a new export
+
+## Publishing ports (tailscale serve)
+
+Expose one container port on one port of this node's tailnet address, without
+touching firewall rules or the container's network config:
+
+```bash
+mvm port map web-01 8080                # https://<node>.<tailnet>:10000/
+mvm port map web-01 8080 --as 8443      # choose the tailnet port
+mvm port map db-01 5432 --transport tcp --as 15432
+mvm port map api-01 8000 --path /api    # served under a URL prefix
+mvm port ls [--verify]                  # --verify also reads the live config
+mvm port inspect 3
+mvm port rm --instance web-01 --guest-port 8080
+mvm port sync [--fix]
+```
+
+| mode | tailscale flag | use for |
+| --- | --- | --- |
+| `https` (default) | `--https=` | HTTP apps; tailscale issues the TLS certificate |
+| `http` | `--http=` | plain HTTP |
+| `tcp` | `--tcp=` | any raw TCP protocol (ssh, postgres, games) |
+| `tls-tcp` | `--tls-terminated-tcp=` | TLS terminated at the node, forwarded as TCP |
+
+Details that matter:
+
+- **The guest IP is resolved for you** (from inside the container, falling back
+  to the host's neighbour table), and re-resolved on every repair, so a guest
+  that gets a new DHCP lease keeps working.
+- **Ports are auto-allocated** from `ports.range` (default `10000-10999`) when
+  `--as` is omitted, and collisions are refused - both against mvm's own
+  mappings and against any `tailscale serve` entry mvm does not own.
+- **Mappings die with the instance.** `mvm destroy` removes its serve entries;
+  a leftover listener pointing at a deleted container is never left behind.
+- **Drift is detected, not silently repaired.** `mvm port sync` compares the
+  database with `tailscale serve status --json`; `--fix` re-creates entries that
+  disappeared or were retargeted. Serve entries mvm did not create are reported
+  as *unmanaged* and left alone.
+- Publishing requires the instance to be **running** and to have an address;
+  `mvm reconcile` includes port drift in its report.
+
+Configuration:
+
+```yaml
+ports:
+  enabled: true
+  mode: https
+  range: [10000, 10999]
+  tailnet_host: auto       # or an explicit MagicDNS name
+  binary: /usr/bin/tailscale
+  use_sudo: false          # true if the mvm user is not a tailscale operator
+```
 
 ## Reconciliation semantics
 

@@ -41,6 +41,7 @@ from .db import Database
 from .profiles import get_profile, load_profiles
 from .pve import PCT, PVESH, Pve, PveError, shell_join
 from .volumes import VolumeError, Volumes, validate_mount_path
+from .ports import PortError, PortMapper
 
 _NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,37}$")
 MIB = 1024 * 1024
@@ -775,6 +776,15 @@ class Provisioner:
                 f"failed to destroy {name} (vmid {vmid} on {node}): {exc}"
             ) from exc
         released = self.db.release_leases_for_instance(name)
+        # Published ports die with the instance: leaving them behind would leak
+        # tailnet listeners pointing at a container that no longer exists.
+        published = []
+        try:
+            published = PortMapper(self.cfg, self.db, self.pve).cleanup_instance(name)
+        except Exception as exc:  # noqa: BLE001 - never block a destroy
+            self.db.record_op(
+                "port.unmap", name, "failed", f"cleanup error={exc}"
+            )
         self.db.delete_attachments_for_instance(name)
         self.db.delete_instance(name)
         self.db.record_op(
@@ -782,8 +792,10 @@ class Provisioner:
             name,
             "ok",
             f"vmid={vmid} node={node} gpu_leases_released={released} purge={force}"
-            f" container_present={guest is not None}",
+            f" container_present={guest is not None}"
+            f" ports_unpublished={len(published)}",
         )
+        plan["ports_unpublished"] = published
         plan["result"] = "destroyed"
         return plan
 
@@ -991,13 +1003,36 @@ class Provisioner:
         }
 
     def infra_guests(self) -> dict[str, Any]:
-        """All cluster guests with mvm ownership classification."""
+        """Every cluster guest, classified by what mvm knows about it.
+
+        ``kind`` is one of ``instance`` (owned by mvm), ``space`` (a Cua Space),
+        ``space-template`` (the image template a Space is cloned from, or any
+        Proxmox template) or ``unmanaged`` (present but unknown to mvm).
+        """
         owned = {int(row["vmid"]): row for row in self.db.list_instances()}
+        space_rows = {int(row["vmid"]): row for row in self.db.list_spaces()}
+        template_vmids = self.db.list_template_vmids()
         out = []
         for guest in self.pve.cluster_guests():
             row = dict(guest)
-            inst = owned.get(int(guest["vmid"]))
-            row["managed"] = bool(inst)
-            row["mvm_name"] = inst["name"] if inst else None
+            vmid = int(guest["vmid"])
+            inst = owned.get(vmid)
+            space = space_rows.get(vmid)
+            is_template = bool(guest.get("template")) or vmid in template_vmids
+            row["template"] = is_template
+            row["managed"] = (bool(inst) or bool(space)
+                              or vmid in template_vmids)
+            row["mvm_name"] = (space or inst or {}).get("name")
+            if is_template and vmid in template_vmids:
+                kind = "space-template"
+            elif space:
+                kind = "space"
+            elif inst:
+                kind = "instance"
+            elif is_template:
+                kind = "template"
+            else:
+                kind = "unmanaged"
+            row["kind"] = kind
             out.append(row)
         return {"guests": out}

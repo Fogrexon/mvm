@@ -161,3 +161,17 @@ spaces:
 #     token_file: /etc/mvm/providers/vps1.token
 #     verify_tls: true      # false only for self-signed certs
 #     timeout: 10           # seconds per request
+
+# ---------------------------------------------------------------- published ports
+# Expose a container port on a tailnet port via `tailscale serve`
+# (mvm port map / ls / rm / sync).
+ports:
+  enabled: true
+  mode: https              # https | http | tcp | tls-tcp
+  range: [10000, 10999]    # tailnet ports auto-allocated when --as is omitted
+  tailnet_host: auto       # auto = this node's MagicDNS name
+  binary: /usr/bin/tailscale
+  use_sudo: false          # set true when the mvm user is not a tailscale operator
+  timeout: 60
+  ip_retries: 4            # guest-IP discovery attempts before giving up
+  ip_retry_delay: 2

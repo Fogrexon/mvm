@@ -50,6 +50,7 @@ from .pve import Pve, PveError
 from .reconcile import Reconciler
 from .spaces import SpaceError, SpaceNotFound, Spaces
 from .volumes import VolumeError, Volumes
+from .ports import PortError, PortMapper
 
 LOG = logging.getLogger("mvm.api")
 
@@ -106,6 +107,12 @@ class Api:
         routes.add("GET", r"/v1/nodes", self.nodes)
         routes.add("GET", r"/v1/gpus", self.gpus)
         routes.add("GET", r"/v1/profiles", self.profiles)
+        routes.add("GET", r"/v1/ports", self.ports_list)
+        routes.add("POST", r"/v1/ports", self.port_map)
+        routes.add("POST", r"/v1/ports/sync", self.ports_sync)
+        routes.add("GET", r"/v1/ports/(?P<mapping_id>\d+)", self.port_get)
+        routes.add("DELETE", r"/v1/ports/(?P<mapping_id>\d+)", self.port_unmap)
+        routes.add("DELETE", r"/v1/ports", self.port_unmap_by_instance)
         routes.add("GET", r"/v1/guests", self.guests)
         routes.add("POST", r"/v1/exec", self.exec_guest)
         routes.add("POST", r"/v1/instances", self.instance_create)
@@ -186,11 +193,13 @@ class Api:
             pve = Pve(timeout=180)
             provisioner = Provisioner(self.cfg, db, pve)
             volumes = Volumes(self.cfg, db, pve)
+            ports = PortMapper(self.cfg, db, pve)
             return func(
                 db=db,
                 pve=pve,
                 provisioner=provisioner,
                 volumes=volumes,
+                ports=ports,
                 params=params,
                 query=query,
                 body=body,
@@ -493,6 +502,69 @@ class Api:
         keep = self._bool((query.get("keep_directory") or ["false"])[0], False)
         return 200, volumes.remove(params["name"], force=force, keep_directory=keep)
 
+    # -- published ports -----------------------------------------------
+    def ports_list(
+        self,
+        *,
+        ports: PortMapper,
+        query: dict[str, list[str]],
+        **_kwargs: Any,
+    ) -> tuple[int, dict[str, Any]]:
+        verify = self._bool((query.get("verify") or [""])[0], False)
+        rows = ports.list(verify=verify)
+        return 200, {"ports": rows, "count": len(rows)}
+
+    def port_map(
+        self, *, ports: PortMapper, body: dict[str, Any], **_kwargs: Any
+    ) -> tuple[int, dict[str, Any]]:
+        return 200, ports.map(
+            str(self._require(body, "instance")),
+            self._require(body, "guest_port"),
+            tailnet_port=body.get("tailnet_port"),
+            mode=body.get("mode") or None,
+            path=body.get("path") or "/",
+        )
+
+    def port_get(
+        self,
+        *,
+        ports: PortMapper,
+        params: dict[str, str],
+        **_kwargs: Any,
+    ) -> tuple[int, dict[str, Any]]:
+        return 200, ports.inspect(int(params["mapping_id"]))
+
+    def port_unmap(
+        self,
+        *,
+        ports: PortMapper,
+        params: dict[str, str],
+        **_kwargs: Any,
+    ) -> tuple[int, dict[str, Any]]:
+        return 200, ports.unmap(int(params["mapping_id"]))
+
+    def port_unmap_by_instance(
+        self,
+        *,
+        ports: PortMapper,
+        query: dict[str, list[str]],
+        **_kwargs: Any,
+    ) -> tuple[int, dict[str, Any]]:
+        instance = (query.get("instance") or [""])[0]
+        if not instance:
+            raise ApiError(400, "DELETE /v1/ports needs ?instance=NAME (or an id)")
+        guest_port = (query.get("guest_port") or [""])[0]
+        return 200, ports.unmap(
+            None, instance=instance, guest_port=guest_port or None
+        )
+
+    def ports_sync(
+        self, *, ports: PortMapper, body: dict[str, Any], **_kwargs: Any
+    ) -> tuple[int, dict[str, Any]]:
+        if self._bool(body.get("fix"), False):
+            return 200, ports.repair()
+        return 200, ports.drift()
+
     def volume_attach(
         self,
         *,
@@ -763,6 +835,7 @@ ERROR_STATUS = {
     ImageError: 400,
     ProvisionError: 400,
     VolumeError: 400,
+    PortError: 400,
     gpu_mod.GpuError: 400,
     ConfigError: 400,
     DbError: 500,
