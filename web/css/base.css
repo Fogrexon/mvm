@@ -9,6 +9,9 @@
    ========================================================================= */
 
 :root {
+  /* monospace stack for addresses, ports and IDs */
+  --pf-t--global--font--family--mono: "Red Hat Mono", ui-monospace, SFMono-Regular,
+    "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
   /* -- PatternFly v6 light tokens (semantic) ----------------------------- */
   --pf-t--global--color--brand--default: #0066cc;
   --pf-t--global--color--brand--hover: #004d99;

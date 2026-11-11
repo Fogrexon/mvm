@@ -140,6 +140,8 @@ MIGRATIONS = (
     ("instances", "ip", "TEXT NOT NULL DEFAULT ''"),
     ("volumes", "node", "TEXT NOT NULL DEFAULT ''"),
     ("volume_attachments", "shared", "INTEGER NOT NULL DEFAULT 0"),
+    # Routing destination ("ip:port") captured when the mapping was created.
+    ("port_mappings", "target", "TEXT NOT NULL DEFAULT ''"),
     # Cua relay publication (see mvm/spaces.py publish()).
     ("spaces", "published", "INTEGER NOT NULL DEFAULT 0"),
     ("spaces", "relay_ref", "TEXT NOT NULL DEFAULT ''"),
@@ -360,15 +362,23 @@ class Database:
         tailnet_port: int,
         mode: str,
         path: str = "/",
+        target: str = "",
     ) -> int:
         with self.transaction() as conn:
             cur = conn.execute(
                 "INSERT INTO port_mappings(instance, node, guest_port, tailnet_port,"
-                " mode, path, created_at) VALUES (?,?,?,?,?,?,?)",
+                " mode, path, target, created_at) VALUES (?,?,?,?,?,?,?,?)",
                 (instance, node, int(guest_port), int(tailnet_port), mode, path,
-                 utcnow()),
+                 target, utcnow()),
             )
             return int(cur.lastrowid)
+
+    def update_port_mapping_target(self, mapping_id: int, target: str) -> None:
+        with self.transaction() as conn:
+            conn.execute(
+                "UPDATE port_mappings SET target = ? WHERE id = ?",
+                (str(target), int(mapping_id)),
+            )
 
     def delete_port_mapping(self, mapping_id: int) -> None:
         with self.transaction() as conn:

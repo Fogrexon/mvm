@@ -405,6 +405,7 @@ class PortMapper:
             tailnet_port=tport,
             mode=pmode,
             path=mount,
+            target=target,
         )
         url = self.url_for(pmode, tport, mount)
         self.db.record_op(
@@ -531,12 +532,19 @@ class PortMapper:
                 str(row["mode"]), int(row["tailnet_port"]), str(row["path"] or "/")
             )
             entry["node"] = entry.get("node") or ""
+            entry["host"] = self.tailnet_host()
+            target = str(row.get("target") or "")
+            entry["target"] = target
+            entry["guest_ip"] = target.rsplit(":", 1)[0] if ":" in target else ""
             if verify:
                 present = live.get(int(row["tailnet_port"]))
                 entry["live"] = bool(present)
+                entry["live_target"] = str((present or {}).get("target") or "")
                 entry["drift"] = None if present else "serve entry missing"
                 if present and not self._same_target(row, present):
-                    entry["drift"] = f"serve entry points to {present.get('target')}"
+                    entry["drift"] = (
+                        f"serve entry points to {present.get('target')}"
+                    )
             out.append(entry)
         return out
 
@@ -545,6 +553,10 @@ class PortMapper:
         row["url"] = self.url_for(
             str(row["mode"]), int(row["tailnet_port"]), str(row["path"] or "/")
         )
+        row["host"] = self.tailnet_host()
+        target = str(row.get("target") or "")
+        if target:
+            row["guest_ip"] = target.rsplit(":", 1)[0]
         live = self.ts.entry(int(row["tailnet_port"]))
         row["live"] = live
         try:
@@ -611,6 +623,7 @@ class PortMapper:
                     tailnet_port=int(row["tailnet_port"]),
                     target=target,
                 )
+                self.db.update_port_mapping_target(int(row["id"]), target)
                 self.db.record_op(
                     "port.repair", str(row["instance"]), "ok",
                     f"id={row['id']} tailnet={row['tailnet_port']} target={target}",

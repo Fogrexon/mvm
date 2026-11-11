@@ -82,6 +82,12 @@
             </a>
           </li>
           <li>
+            <a class="nav-link" href="#/ports" data-route="ports">
+              <svg class="icon" aria-hidden="true"><use href="#i-link"></use></svg>
+              <span>Ports</span>
+            </a>
+          </li>
+          <li>
             <a class="nav-link nav-link-accent" href="#/create" data-route="create">
               <svg class="icon" aria-hidden="true"><use href="#i-plus"></use></svg>
               <span>New instance</span>
@@ -216,6 +222,38 @@
           </div>
 
           <div class="rack panel" data-slot="rack" aria-live="polite"></div>
+        </section>
+
+        <!-- -------------------------------------------------------------- ports -->
+        <section class="view" id="view-ports" data-view="ports" aria-labelledby="h-ports" hidden>
+          <div class="view-head">
+            <div class="view-head-copy">
+              <p class="eyebrow">network</p>
+              <h1 id="h-ports">Ports</h1>
+              <p class="lede">
+                Container ports published on this node's tailnet address.
+                Each row shows where the port actually routes to.
+              </p>
+            </div>
+            <div class="view-head-actions">
+              <button class="pf-button pf-m-secondary" type="button" data-action="verify-ports">
+                <svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg>
+                <span>Verify</span>
+              </button>
+              <button class="pf-button pf-m-primary" type="button" data-action="new-port">
+                <svg class="icon" aria-hidden="true"><use href="#i-plus"></use></svg>
+                <span>Publish a port</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="panel port-panel" aria-live="polite">
+            <div class="panel-head">
+              <h2 class="panel-title">Published ports</h2>
+              <span class="panel-meta" data-slot="ports-meta"></span>
+            </div>
+            <div class="port-list" data-slot="ports"></div>
+          </div>
         </section>
 
         <!-- ------------------------------------------------------------ spaces -->

@@ -1219,6 +1219,7 @@ def cmd_port(cfg: dict[str, Any], args: argparse.Namespace) -> int:
                     ("guest_port", "GUEST"),
                     ("tailnet_port", "TAILNET"),
                     ("mode", "MODE"),
+                    ("target", "ROUTES-TO"),
                     ("url", "URL"),
                     ("drift", "DRIFT"),
                 ],

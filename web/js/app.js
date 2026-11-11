@@ -25,6 +25,7 @@ import { volumesView } from "./views/volumes.js";
 import { spacesView } from "./views/spaces.js";
 import { imagesView } from "./views/images.js";
 import { guestsView } from "./views/guests.js";
+import { portsView } from "./views/ports.js";
 import { createView } from "./views/create.js";
 
 const FAST_MS = 2500;
@@ -38,6 +39,7 @@ const VIEWS = {
   images: imagesView,
   guests: guestsView,
   volumes: volumesView,
+  ports: portsView,
   create: createView,
 };
 
@@ -48,6 +50,9 @@ const LOADERS = {
   guests: () => api.get("guests", { timeout: 45000 }),
   instances: () => api.get("instances", { timeout: 45000 }),
   volumes: () => api.get("volumes", { timeout: 45000 }),
+  // `verify` also reads `tailscale serve status`, which is cheap but not free;
+  // the view's own maxAge keeps it off the fast tick.
+  ports: () => api.get("ports?verify=true", { timeout: 45000 }),
   spaces: () => api.get("spaces", { timeout: 45000 }),
   images: () => api.get("spaces/images", { timeout: 60000 }),
   operations: () => api.get("operations?limit=12", { timeout: 30000 }),

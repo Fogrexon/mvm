@@ -1128,3 +1128,173 @@
 .pane[hidden] {
   display: none;
 }
+
+/* ==========================================================================
+   Ports — routing destinations and outbound links
+   Each row answers "what does this port point at?" and "can I open it?".
+   The table uses a fixed layout with ellipsis so a long tailnet name or URL can
+   never push the panel into horizontal scrolling.
+   ========================================================================== */
+.port-panel {
+  padding: 0;
+  overflow: hidden;
+}
+
+.port-panel .panel-head {
+  padding: var(--pf-t--global--spacer--md) var(--pf-t--global--spacer--lg);
+  border-bottom: 1px solid var(--pf-t--global--border--color--default);
+}
+
+.port-list {
+  padding: var(--pf-t--global--spacer--sm) var(--pf-t--global--spacer--lg)
+           var(--pf-t--global--spacer--md);
+}
+
+.port-table {
+  width: 100%;
+  table-layout: fixed;
+  border-collapse: collapse;
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+  min-width: 0;
+}
+
+.port-table thead th {
+  text-align: left;
+  font-weight: 600;
+  font-size: 13px;
+  color: var(--pf-t--global--text--color--subtle);
+  padding: 8px 10px 8px 0;
+  border-bottom: 1px solid var(--pf-t--global--border--color--default);
+  white-space: nowrap;
+}
+
+.port-table tbody td {
+  padding: 10px 10px 10px 0;
+  border-bottom: 1px solid var(--pf-t--global--border--color--subtle);
+  vertical-align: middle;
+  min-width: 0;
+}
+
+.port-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.port-row:hover {
+  background: var(--pf-t--global--background--color--secondary--default);
+}
+
+.port-instance {
+  font-weight: 600;
+  color: var(--pf-t--global--text--color--link--default);
+  text-decoration: none;
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.port-instance:hover {
+  color: var(--pf-t--global--text--color--link--hover);
+  text-decoration: underline;
+}
+
+/* <guest-ip>:<port> → <tailnet-host>:<port>
+   This is the primary information in the view, so it wraps instead of being
+   truncated: an ellipsised address is useless when you are debugging a route. */
+.port-route {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.port-route code {
+  font-family: var(--pf-t--global--font--family--mono);
+  font-size: 12.5px;
+  padding: 1px 6px;
+  border-radius: 3px;
+  background: var(--pf-t--global--background--color--secondary--default);
+  color: var(--pf-t--global--text--color--regular);
+  white-space: normal;
+  overflow-wrap: anywhere;
+  align-self: flex-start;
+  max-width: 100%;
+}
+
+.port-route-from {
+  border-left: 3px solid var(--pf-t--global--color--brand--default);
+}
+
+.port-route-to::before {
+  content: "→ ";
+  color: var(--pf-t--global--icon--color--subtle);
+}
+
+.port-route-arrow {
+  display: none;
+}
+
+/* the clickable destination */
+.port-url {
+  display: block;
+  color: var(--pf-t--global--text--color--link--default);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  font-size: 12.5px;
+  font-family: var(--pf-t--global--font--family--mono);
+  /* Wrap rather than clip: the port number at the end must stay readable. */
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.port-url:hover {
+  color: var(--pf-t--global--text--color--link--hover);
+}
+
+.port-url.is-tcp {
+  color: var(--pf-t--global--text--color--subtle);
+  text-decoration-style: dashed;
+  cursor: help;
+}
+
+.port-mode {
+  border: 1px solid currentColor;
+  color: var(--mode-tone, var(--pf-t--global--text--color--regular));
+  background: transparent;
+  font-size: 11.5px;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.port-mode[data-mode="https"] { --mode-tone: var(--pf-t--global--color--brand--default); }
+.port-mode[data-mode="http"]  { --mode-tone: var(--pf-t--global--text--color--status--warning--default); }
+.port-mode[data-mode="tcp"]   { --mode-tone: var(--pf-t--global--text--color--status--info--default); }
+.port-mode[data-mode="tls-tcp"] { --mode-tone: var(--pf-t--global--color--status--info--default); }
+
+.port-state {
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.port-row .row-actions {
+  display: flex;
+  gap: 4px;
+  justify-content: flex-end;
+}
+
+.port-row .row-actions .pf-button {
+  padding: 4px 8px;
+}
+
+/* Narrow screens: the route is already stacked, so just tighten the padding. */
+@media (max-width: 1100px) {
+  .port-table thead th,
+  .port-table tbody td {
+    padding-right: 6px;
+  }
+  .port-route code {
+    font-size: 11.5px;
+  }
+}
