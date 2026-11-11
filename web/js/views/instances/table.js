@@ -81,6 +81,18 @@ function buildRow() {
     [refs.name],
   );
   refs.problem = el("span", { class: "pf-table-problem", hidden: true }, [icon("alert")]);
+  // How many tailnet ports this instance publishes; clicking goes to the
+  // Ports view. Hidden for instances that publish nothing.
+  refs.portsChip = el(
+    "a",
+    {
+      class: "pf-label pf-m-blue pf-table-ports-chip",
+      href: "#/ports",
+      hidden: true,
+      attrs: { title: "Published on the tailnet" },
+    },
+    [icon("link"), el("span", { class: "pf-table-ports-count" })],
+  );
   refs.state = el("span", { class: "pf-label state-pill" });
   refs.vmid = el("span", { class: "pf-table-mono" });
   refs.profile = el("span");
@@ -105,7 +117,9 @@ function buildRow() {
   refs.tr = el("tr", { class: "pf-table-row", attrs: { tabindex: "-1" } }, [
     cell("pf-table-toggle-cell", [refs.expand], ""),
     cell("pf-table-check-cell", [refs.check], ""),
-    el("th", { class: "pf-table-cell col-name", attrs: { scope: "row" } }, [refs.nameButton, refs.problem]),
+    el("th", { class: "pf-table-cell col-name", attrs: { scope: "row" } }, [
+      refs.nameButton, refs.portsChip, refs.problem,
+    ]),
     cell("col-state", [refs.state], "Status"),
     cell("col-vmid", [refs.vmid], "VMID"),
     cell("col-profile", [refs.profile], "Profile"),
@@ -177,9 +191,72 @@ function paintRow(tr, entry, view) {
   refs.age.title = instance.created_at || "";
 
   refs.problem.hidden = !entry.problem;
+  const portCount = Array.isArray(entry.ports) ? entry.ports.length : 0;
+  refs.portsChip.hidden = portCount === 0;
+  if (portCount) {
+    refs.portsChip.querySelector(".pf-table-ports-count").textContent = String(portCount);
+    const tailnet = entry.ports
+      .map((port) => `:${port.tailnet_port}`)
+      .join(", ");
+    refs.portsChip.title = `${portCount} published port${portCount === 1 ? "" : "s"} (${tailnet})`;
+    refs.portsChip.setAttribute(
+      "aria-label",
+      `${portCount} published port${portCount === 1 ? "" : "s"} on the tailnet`,
+    );
+  }
+
   refs.problem.title = entry.problem || "";
   refs.kebab.dataset.kebab = instance.name;
   refs.kebab.setAttribute("aria-label", `Actions for ${instance.name}`);
+}
+
+/** "192.0.2.200:8080 → node.example.ts.net:10030" for one mapping. */
+function portRouteText(port) {
+  const target = port.target || "—";
+  const host = port.host || "";
+  const tn = Number(port.tailnet_port);
+  const suffix = tn === 443 ? "" : `:${tn}`;
+  return `${target} → ${host}${suffix}`;
+}
+
+/**
+ * Published ports of one instance, rendered inside its expanded detail row:
+ * transport, the routing destination, and the tailnet URL as a real link.
+ * Returns null when the instance publishes nothing.
+ */
+function buildPortsBlock(entry) {
+  const ports = Array.isArray(entry.ports) ? entry.ports : [];
+  if (!ports.length) return null;
+
+  const rows = ports.map((port) => {
+    const web = port.mode === "https" || port.mode === "http";
+    const url = port.url || "";
+    const link = url
+      ? el("a", {
+          class: `pf-table-port-url${web ? "" : " is-tcp"}`,
+          attrs: web
+            ? { href: url, target: "_blank", rel: "noopener noreferrer", title: `Open ${url}` }
+            : { href: url, title: `${url} — raw TCP, use the matching client` },
+          text: url,
+        })
+      : el("span", { text: "—" });
+
+    return el("li", { class: "pf-table-port" }, [
+      el("span", { class: "pf-label pf-m-blue pf-table-port-mode",
+                   text: String(port.mode || "").toUpperCase() }),
+      el("code", { class: "pf-table-port-route", text: portRouteText(port),
+                   title: portRouteText(port) }),
+      link,
+      port.drift
+        ? el("span", { class: "pf-label pf-m-red", text: "drift" })
+        : null,
+    ]);
+  });
+
+  return el("div", { class: "pf-table-detail-ports" }, [
+    el("p", { class: "pf-table-detail-label", text: "Published ports" }),
+    el("ul", { class: "pf-table-port-list" }, rows),
+  ]);
 }
 
 function buildDetailRow(entry, view) {
@@ -229,6 +306,7 @@ function buildDetailRow(entry, view) {
         grid,
         mounts ? el("p", { class: "pf-table-detail-label", text: "Mounts" }) : null,
         mounts,
+        buildPortsBlock(entry),
         el("p", { class: "pf-table-detail-label", text: "Shell" }),
         shellHint,
         actions,

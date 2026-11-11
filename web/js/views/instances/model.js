@@ -57,6 +57,22 @@ function providerFor(name) {
   return providers.find((provider) => provider.name === name) || null;
 }
 
+function portList() {
+  const payload = state.ports;
+  const rows = payload && Array.isArray(payload.ports) ? payload.ports : [];
+  if (!isDemo()) return rows;
+  // Demo mode has no published ports of its own; the real ones still apply.
+  return rows;
+}
+
+/** Published ports that belong to one instance, sorted by guest port. */
+function portsFor(instanceName) {
+  return portList()
+    .filter((row) => row.instance === instanceName)
+    .slice()
+    .sort((a, b) => Number(a.guest_port) - Number(b.guest_port));
+}
+
 function mountsFor(instanceName, volumes) {
   const mounts = [];
   for (const volume of volumes) {
@@ -227,6 +243,7 @@ export function buildModel({ query = "", stateFilter = "all", sortKey = "name", 
       profile,
       specs: specsFor(instance, profile),
       mounts: mountsFor(instance.name, volumes),
+      ports: portsFor(instance.name),
       problem: problemFor(instance),
       haystack: searchHaystack(instance),
     };
