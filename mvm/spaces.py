@@ -317,6 +317,64 @@ class Spaces:
             f"space guest {vmid} did not become ready in time: {last_error}"
         )
 
+    # -- storage lineage -----------------------------------------------
+    def _thin_usage(self) -> dict[str, dict[str, Any]]:
+        """Per-LV thin usage: how much a clone really costs.
+
+        One ``lvs`` call for the whole node; a Space cloned from a template only
+        stores its own writes, so "16G" is a ceiling, not a cost.
+        """
+        try:
+            proc = self.pve.run(
+                ["lvs", "--noheadings", "--separator", ",",
+                 "-o", "lv_name,lv_size,data_percent,origin"],
+                check=False, timeout=30,
+            )
+        except PveError:
+            return {}
+        usage: dict[str, dict[str, Any]] = {}
+        for line in (proc.stdout or "").splitlines():
+            parts = [part.strip() for part in line.split(",")]
+            if len(parts) < 4:
+                continue
+            name = parts[0]
+            size = parts[1].rstrip("gG")
+            try:
+                used_percent = float(parts[2] or 0)
+            except ValueError:
+                used_percent = 0.0
+            try:
+                size_gb = float(size)
+            except ValueError:
+                size_gb = 0.0
+            usage[name] = {
+                "lv": name,
+                "size_gb": round(size_gb, 1),
+                "used_percent": round(used_percent, 1),
+                "used_gb": round(size_gb * used_percent / 100.0, 2),
+                "origin": parts[3] or "",
+            }
+        return usage
+
+    @staticmethod
+    def _rootfs_of(node: str, vmid: int, pve: Pve) -> dict[str, Any] | None:
+        """Rootfs volume id, storage and the LV name behind it (from the config)."""
+        try:
+            conf = pve.config(node, int(vmid))
+        except PveError:
+            return None
+        raw = conf.get("rootfs")
+        if not isinstance(raw, str) or ":" not in raw:
+            return None
+        volid, _, options = raw.partition(",")
+        storage, _, volume = volid.partition(":")
+        lv = volume.split("/")[-1] if "/" in volume else volume
+        size = ""
+        for part in options.split(","):
+            if part.startswith("size="):
+                size = part.split("=", 1)[1]
+        return {"volid": volid, "storage": storage, "lv": lv, "size": size}
+
     # -- views ---------------------------------------------------------
     def _row_to_view(self, row: dict[str, Any], *, live_status: str | None = None,
                      ) -> dict[str, Any]:
@@ -346,6 +404,8 @@ class Spaces:
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
             "error": row.get("error") or "",
+            "template": self._template_view(row),
+            "rootfs": self._rootfs_view(row),
             "volumes": [
                 {"volume": item["volume"], "mount_path": item["mount_path"]}
                 for item in self.db.list_space_volumes(row["name"])
@@ -359,6 +419,39 @@ class Spaces:
                 if row.get("relay_ref")
                 else None
             ),
+        }
+
+    def _template_view(self, row: dict[str, Any]) -> dict[str, Any] | None:
+        """The template container this Space was cloned from."""
+        vmid = row.get("template_vmid")
+        if not vmid:
+            return None
+        image = self.db.get_space_image_by_template(int(vmid)) or {}
+        rootfs = self._rootfs_of(str(row["node"]), int(vmid), self.pve) or {}
+        usage = self._thin_usage().get(rootfs.get("lv", ""), {})
+        return {
+            "vmid": int(vmid),
+            "image_digest": image.get("digest") or row.get("image_digest") or "",
+            "image_reference": image.get("reference") or row.get("image_ref") or "",
+            "storage": rootfs.get("storage") or "",
+            "lv": rootfs.get("lv") or "",
+            "size": rootfs.get("size") or "",
+            "used_gb": usage.get("used_gb"),
+            "known": bool(image),
+        }
+
+    def _rootfs_view(self, row: dict[str, Any]) -> dict[str, Any] | None:
+        """This Space's own disk: storage, LV, and how much it really uses."""
+        rootfs = self._rootfs_of(str(row["node"]), int(row["vmid"]), self.pve)
+        if not rootfs:
+            return None
+        usage = self._thin_usage().get(rootfs["lv"], {})
+        return {
+            **rootfs,
+            "used_percent": usage.get("used_percent"),
+            "used_gb": usage.get("used_gb"),
+            "origin": usage.get("origin") or "",
+            "linked": bool(usage.get("origin")),
         }
 
     def _live_status(self, row: dict[str, Any]) -> str | None:

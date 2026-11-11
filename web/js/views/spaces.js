@@ -28,6 +28,7 @@ function buildRow() {
   const name = el("span");
   const relayChip = el("span", { class: "chip chip-muted", text: "on relay" });
   const meta = el("div", { class: "blade-path" });
+  const lineage = el("div", { class: "blade-path mono" });
   const volumes = el("div", { class: "blade-slots" });
   const start = el(
     "button",
@@ -65,13 +66,14 @@ function buildRow() {
     el("div", { class: "blade-id" }, [
       el("div", { class: "blade-name" }, [name, relayChip]),
       meta,
+      lineage,
     ]),
     volumes,
     el("div", { class: "blade-actions" }, [start, stop, grow, publish, remove]),
   ]);
 
-  row.__refs = { led, index, name, relayChip, meta, volumes, start, stop, grow,
-                 publish, remove };
+  row.__refs = { led, index, name, relayChip, meta, lineage, volumes, start, stop,
+                 grow, publish, remove };
   return row;
 }
 
@@ -88,9 +90,23 @@ function paintRow(row, space) {
   if (relay && relay.url) refs.relayChip.title = relay.url;
 
   const endpoint = (space.endpoints || {}).host || "—";
+  const template = space.template || null;
+  const rootfs = space.rootfs || null;
+  const image = (space.image || {}).reference || "?";
+  const digest = String((space.image || {}).digest || "").split(":").pop().slice(0, 12);
+  const cost = rootfs && Number.isFinite(rootfs.used_gb)
+    ? `${rootfs.used_gb} GB thin${rootfs.linked ? " (linked)" : ""}`
+    : "usage unknown";
   refs.meta.textContent = `vmid ${space.vmid} · ${space.node} · ${space.status}`
-    + ` · ${space.cpus}c/${space.memory_mb} MiB · disk ${space.disk_gb || "?"}G`
+    + ` · ${space.cpus}c/${space.memory_mb} MiB · disk ${space.disk_gb || "?"}G (${cost})`
     + ` · ${endpoint}`;
+  // Second line: where this Space comes from.
+  const lineage = `image ${image} @${digest}`
+    + (template
+      ? ` · cloned from template CT ${template.vmid} (${template.lv || "?"}`
+        + `${template.size ? ` ${template.size}` : ""})`
+      : "");
+  refs.lineage.textContent = lineage;
 
   const mounted = Array.isArray(space.volumes) ? space.volumes : [];
   if (mounted.length) {

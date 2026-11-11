@@ -121,12 +121,85 @@ class Images:
 
     # -- inventory -----------------------------------------------------
     def list(self) -> list[dict[str, Any]]:
+        """Every converted image, with the template it lives in and its cost.
+
+        An image is a *template container*: a stopped container definition plus
+        one rootfs volume that Spaces are linked-cloned from. Listing it next to
+        the Spaces it backs is what makes the lineage visible.
+        """
+        spaces = self.db.list_spaces()
+        usage = self._thin_usage()
         rows: list[dict[str, Any]] = []
         for row in self.db.list_space_images():
             item = dict(row)
             item["template_present"] = self._template_present(item)
+            item["short_digest"] = str(item["digest"]).split(":")[-1][:12]
+            item["spaces"] = [
+                space["name"] for space in spaces
+                if space.get("image_digest") == item["digest"]
+            ]
+            item["space_count"] = len(item["spaces"])
+            rootfs = self._template_rootfs(item)
+            item["rootfs"] = rootfs
+            if rootfs:
+                used = usage.get(rootfs["lv"], {})
+                item["used_gb"] = used.get("used_gb")
+                item["used_percent"] = used.get("used_percent")
             rows.append(item)
         return rows
+
+    def _template_rootfs(self, row: dict[str, Any]) -> dict[str, Any] | None:
+        try:
+            conf = self.pve.config(str(row["node"]), int(row["template_vmid"]))
+        except PveError:
+            return None
+        raw = conf.get("rootfs")
+        if not isinstance(raw, str) or ":" not in raw:
+            return None
+        volid, _, options = raw.partition(",")
+        storage, _, volume = volid.partition(":")
+        size = ""
+        for part in options.split(","):
+            if part.startswith("size="):
+                size = part.split("=", 1)[1]
+        return {
+            "volid": volid,
+            "storage": storage,
+            "lv": volume.split("/")[-1] if "/" in volume else volume,
+            "size": size,
+            "template": bool(conf.get("template")),
+        }
+
+    def _thin_usage(self) -> dict[str, dict[str, Any]]:
+        """Per-LV thin usage (one ``lvs`` call for the node)."""
+        try:
+            proc = self.pve.run(
+                ["lvs", "--noheadings", "--separator", ",",
+                 "-o", "lv_name,lv_size,data_percent,origin"],
+                check=False, timeout=30,
+            )
+        except PveError:
+            return {}
+        usage: dict[str, dict[str, Any]] = {}
+        for line in (proc.stdout or "").splitlines():
+            parts = [part.strip() for part in line.split(",")]
+            if len(parts) < 4:
+                continue
+            try:
+                size_gb = float(parts[1].rstrip("gG"))
+            except ValueError:
+                size_gb = 0.0
+            try:
+                used_percent = float(parts[2] or 0)
+            except ValueError:
+                used_percent = 0.0
+            usage[parts[0]] = {
+                "size_gb": round(size_gb, 1),
+                "used_percent": round(used_percent, 1),
+                "used_gb": round(size_gb * used_percent / 100.0, 2),
+                "origin": parts[3] or "",
+            }
+        return usage
 
     def inspect(self, reference: str) -> dict[str, Any] | None:
         row = self.db.get_space_image_by_reference(reference)

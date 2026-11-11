@@ -75,10 +75,20 @@ function paintRow(row, guest, classification) {
   refs.name.textContent = guest.name || `CT${guest.vmid}`;
   refs.kind.textContent = LABEL[classification] || classification;
   refs.kind.dataset.kind = classification;
+  // Which image a template container represents, and which template a Space
+  // was cloned from: that lineage is the reason the row exists at all.
+  const images = state.images && Array.isArray(state.images.images) ? state.images.images : [];
+  const spaces = state.spaces && Array.isArray(state.spaces.spaces) ? state.spaces.spaces : [];
+  const image = images.find((item) => Number(item.template_vmid) === Number(guest.vmid));
+  const space = spaces.find((item) => Number(item.vmid) === Number(guest.vmid));
   refs.meta.textContent = `vmid ${guest.vmid} · ${guest.node} · ${guest.type}`
     + ` · ${guest.status}`
     + (guest.lock ? ` · lock ${guest.lock}` : "")
-    + (guest.template ? " · template" : "");
+    + (guest.template ? " · template" : "")
+    + (image ? ` · image ${image.reference} @${image.short_digest}` : "")
+    + (space && space.template
+      ? ` · cloned from CT ${space.template.vmid}`
+      : "");
 
   const actions = [];
   if (classification === "space" || classification === "instance") {
@@ -106,6 +116,7 @@ export const guestsView = {
   mounted: false,
   endpoints: [
     { name: "guests", maxAgeMs: 15000 },
+    { name: "images", maxAgeMs: 15000 },
     { name: "spaces", maxAgeMs: 5000 },
     { name: "instances", maxAgeMs: 5000 },
     { name: "health", maxAgeMs: 15000 },
@@ -148,6 +159,7 @@ export const guestsView = {
     this.meta.textContent = guests.length
       ? `${num(guests.length)} guests · ${num(counts.space || 0)} spaces`
         + ` · ${num(counts.instance || 0)} instances`
+        + ` · ${num((counts["space-template"] || 0) + (counts.template || 0))} templates`
         + ` · ${num(counts.unmanaged || 0)} unmanaged`
       : "";
 

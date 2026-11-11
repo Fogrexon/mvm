@@ -23,6 +23,7 @@ import { overviewView } from "./views/overview.js";
 import { instancesView } from "./views/instances.js";
 import { volumesView } from "./views/volumes.js";
 import { spacesView } from "./views/spaces.js";
+import { imagesView } from "./views/images.js";
 import { guestsView } from "./views/guests.js";
 import { createView } from "./views/create.js";
 
@@ -34,6 +35,7 @@ const VIEWS = {
   overview: overviewView,
   instances: instancesView,
   spaces: spacesView,
+  images: imagesView,
   guests: guestsView,
   volumes: volumesView,
   create: createView,
@@ -47,6 +49,7 @@ const LOADERS = {
   instances: () => api.get("instances", { timeout: 45000 }),
   volumes: () => api.get("volumes", { timeout: 45000 }),
   spaces: () => api.get("spaces", { timeout: 45000 }),
+  images: () => api.get("spaces/images", { timeout: 60000 }),
   operations: () => api.get("operations?limit=12", { timeout: 30000 }),
   profiles: () => api.get("profiles", { timeout: 30000 }),
 };

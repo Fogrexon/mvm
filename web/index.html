@@ -64,6 +64,12 @@
             </a>
           </li>
           <li>
+            <a class="nav-link" href="#/images" data-route="images">
+              <svg class="icon" aria-hidden="true"><use href="#i-disk"></use></svg>
+              <span>Space images</span>
+            </a>
+          </li>
+          <li>
             <a class="nav-link" href="#/guests" data-route="guests">
               <svg class="icon" aria-hidden="true"><use href="#i-node"></use></svg>
               <span>All guests</span>
@@ -223,6 +229,19 @@
           </div>
 
           <div class="rack panel" data-slot="spaces-rack" aria-live="polite"></div>
+        </section>
+
+        <!-- ------------------------------------------------------------ images -->
+        <section class="view" id="view-images" data-view="images" aria-labelledby="h-images" hidden>
+          <div class="view-head">
+            <div class="view-head-copy">
+              <p class="eyebrow">images</p>
+              <h1 id="h-images">Space images</h1>
+              <p class="lede">Each OCI image becomes a stopped template container; Spaces are linked-cloned from it, so only their own writes cost disk.</p>
+            </div>
+          </div>
+
+          <div class="rack panel" data-slot="images-rack" aria-live="polite"></div>
         </section>
 
         <!-- ------------------------------------------------------------ guests -->
