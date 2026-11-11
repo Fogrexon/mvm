@@ -22,6 +22,8 @@ import { demoProviders, isDemo } from "./demo.js";
 import { overviewView } from "./views/overview.js";
 import { instancesView } from "./views/instances.js";
 import { volumesView } from "./views/volumes.js";
+import { spacesView } from "./views/spaces.js";
+import { guestsView } from "./views/guests.js";
 import { createView } from "./views/create.js";
 
 const FAST_MS = 2500;
@@ -31,6 +33,8 @@ const PROVIDERS_MAX_AGE = 30000;
 const VIEWS = {
   overview: overviewView,
   instances: instancesView,
+  spaces: spacesView,
+  guests: guestsView,
   volumes: volumesView,
   create: createView,
 };
@@ -42,6 +46,7 @@ const LOADERS = {
   guests: () => api.get("guests", { timeout: 45000 }),
   instances: () => api.get("instances", { timeout: 45000 }),
   volumes: () => api.get("volumes", { timeout: 45000 }),
+  spaces: () => api.get("spaces", { timeout: 45000 }),
   operations: () => api.get("operations?limit=12", { timeout: 30000 }),
   profiles: () => api.get("profiles", { timeout: 30000 }),
 };

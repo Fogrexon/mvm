@@ -342,10 +342,28 @@ class Pve:
                     "lock": lock,
                     "name": name,
                     "type": "lxc",
-                    "template": False,
+                    "template": self._is_template(node, vmid),
                 }
             )
         return guests
+
+    def _is_template(self, node: str, vmid: int) -> bool:
+        """Whether the guest is a template, from its config file.
+
+        ``pct list`` does not say; reading ``/etc/pve/lxc/<vmid>.conf`` is a
+        cheap local file read on the owning node and does not need a pct call.
+        """
+        if not self.is_local(node):
+            return False
+        try:
+            with open(f"/etc/pve/lxc/{int(vmid)}.conf", "r", encoding="utf-8",
+                      errors="replace") as handle:
+                for line in handle:
+                    if line.startswith("template:"):
+                        return line.split(":", 1)[1].strip() in {"1", "true"}
+        except OSError:
+            return False
+        return False
 
     @staticmethod
     def _looks_like_lock(token: str) -> bool:
