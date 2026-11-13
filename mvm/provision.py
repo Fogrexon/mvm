@@ -28,6 +28,8 @@ import shutil
 from dataclasses import dataclass, field
 from typing import Any, Sequence
 
+from . import agent as agent_mod
+
 from . import gpu as gpu_mod
 from .config import (
     ConfigError,
@@ -708,7 +710,8 @@ class Provisioner:
         self.db.record_op("instance.cleanup", str(vmid), "ok",
                           f"removed stale {path}")
 
-    def create(self, *args: Any, dry_run: bool = False, **kwargs: Any) -> dict[str, Any]:
+    def create(self, *args: Any, dry_run: bool = False, created_by_token: int = 0,
+               **kwargs: Any) -> dict[str, Any]:
         plan = self.plan_create(*args, **kwargs)
         plan["dry_run"] = dry_run
         if dry_run:
@@ -759,6 +762,9 @@ class Provisioner:
                 node=node,
                 ip=str(plan.get("ip") or ""),
                 tags=plan["tags"] or "",
+                # Recorded before the agent bootstrap, so the child token can
+                # be clamped to the rights of the token that spawned it.
+                created_by_token=int(created_by_token or 0),
             )
             recorded = True
             self.db.release_vmid(vmid)
@@ -833,8 +839,19 @@ class Provisioner:
                 ) from exc
             raise ProvisionError(f"container create failed: {exc}") from exc
 
+        # Every running guest gets a scoped token + the mvm CLI, so an agent
+        # inside it can drive the control plane without host-side plumbing.
+        plan["agent"] = self._provision_agent(plan["name"])
         plan["result"] = "created"
         return plan
+
+    def _provision_agent(self, name: str) -> dict[str, Any] | None:
+        """Best-effort agent bootstrap; never turns a good create into a failure."""
+        try:
+            return agent_mod.provision(self.cfg, self.db, name, pve=self.pve)
+        except Exception as exc:  # noqa: BLE001 - reported, not fatal
+            self.db.record_op("token.provision", name, "failed", str(exc)[:300])
+            return None
 
     # -- destroy -------------------------------------------------------
     def plan_destroy(self, name: str, *, force: bool = False) -> dict[str, Any]:
@@ -907,6 +924,11 @@ class Provisioner:
                 "port.unmap", name, "failed", f"cleanup error={exc}"
             )
         self.db.delete_attachments_for_instance(name)
+        # Tokens belong to the guest that held them; a destroyed instance must
+        # not leave a usable credential behind (its name may be reused later).
+        for token_row in self.db.list_tokens():
+            if str(token_row.get("instance")) == name:
+                self.db.revoke_token(int(token_row["id"]))
         self.db.delete_instance(name)
         self.db.record_op(
             "instance.destroy",
@@ -939,7 +961,9 @@ class Provisioner:
             raise ProvisionError(f"failed to start {name}: {exc}") from exc
         self.db.update_instance_state(name, "running")
         self.db.record_op("instance.start", name, "ok", f"vmid={vmid} node={node}")
-        return {"name": name, "vmid": vmid, "node": node, "state": "running"}
+        agent = self._provision_agent(name)
+        return {"name": name, "vmid": vmid, "node": node, "state": "running",
+                "agent": agent}
 
     def stop(self, name: str) -> dict[str, Any]:
         inst = self._owned(name)

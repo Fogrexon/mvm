@@ -366,7 +366,13 @@ class Handler(BaseHTTPRequestHandler):
             etag = f'"{stat.st_mtime_ns:x}-{stat.st_size:x}"'
             content_type = _guess_type(target)
             is_html = target.endswith((".html", ".htm"))
-            cache = "no-cache" if is_html else "public, max-age=300"
+            # Code revalidates (a 304 on an unchanged file) so a panel update is
+            # live on the next reload; only binary assets get a short TTL.
+            is_binary = target.endswith((
+                ".png", ".jpg", ".jpeg", ".webp", ".gif", ".ico", ".svg",
+                ".woff", ".woff2", ".ttf", ".otf",
+            ))
+            cache = "public, max-age=300" if is_binary else "no-cache"
             if self.headers.get("If-None-Match") == etag:
                 self.send_response(304)
                 self.send_header("ETag", etag)

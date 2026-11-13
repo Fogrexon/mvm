@@ -20,12 +20,13 @@ import argparse
 import json
 import os
 import shlex
+import subprocess
 import sys
 import urllib.error
 import urllib.request
 from typing import Any, Sequence
 
-from . import __version__, gpu as gpu_mod, tokens as tokens_mod
+from . import __version__, agent as agent_mod, gpu as gpu_mod, tokens as tokens_mod
 from .config import (
     ConfigError,
     LOCAL_PROVIDER_NAME,
@@ -304,8 +305,8 @@ class ApiBackend:
 
     def token_issue(self, instance: str, **kwargs: Any) -> dict[str, Any]:
         body: dict[str, Any] = {"instance": instance}
-        for key in ("actions", "targets", "ttl", "spawn_profiles", "max_children",
-                    "note"):
+        for key in ("actions", "targets", "ttl", "spawn_profiles", "spawn_gpu",
+                    "spawn_volumes", "max_children", "note"):
             value = kwargs.get(key)
             if value not in (None, "", []):
                 body[key] = value
@@ -519,6 +520,8 @@ class DirectBackend:
             targets=kwargs.get("targets"),
             ttl=kwargs.get("ttl"),
             spawn_profiles=kwargs.get("spawn_profiles"),
+            spawn_gpu=bool(kwargs.get("spawn_gpu")),
+            spawn_volumes=kwargs.get("spawn_volumes"),
             max_children=int(kwargs.get("max_children") or 0),
             note=str(kwargs.get("note") or ""),
         )
@@ -1431,24 +1434,15 @@ def cmd_reconcile(cfg: dict[str, Any], args: argparse.Namespace) -> int:
 # scoped agent tokens
 # ---------------------------------------------------------------------------
 
-_TOKEN_HELPER = r"""#!/bin/sh
-# mvm-remote METHOD PATH [JSON]
-# Call the mvm API with this container's scoped agent token.
-set -eu
-[ $# -ge 2 ] || { echo "usage: mvm-remote METHOD PATH [JSON]" >&2; exit 2; }
-. /etc/mvm/agent.env
-token_file="${MVM_AGENT_TOKEN_FILE:-/etc/mvm/agent-token}"
-[ -r "$token_file" ] || { echo "mvm-remote: no token at $token_file" >&2; exit 1; }
-method=$1; path=$2; data=${3:-}
-if [ -n "$data" ]; then
-    exec curl -fsS -X "$method" \
-        -H "Authorization: Bearer $(cat "$token_file")" \
-        -H 'Content-Type: application/json' \
-        --data "$data" "$MVM_API_URL$path"
-fi
-exec curl -fsS -X "$method" \
-    -H "Authorization: Bearer $(cat "$token_file")" "$MVM_API_URL$path"
-"""
+
+
+def _install_agent_cli(cfg: dict[str, Any], instance: str) -> dict[str, Any]:
+    """Copy the mvm CLI (and its config) into a running instance."""
+    require_root()
+    try:
+        return agent_mod.install_cli(cfg, instance)
+    except agent_mod.AgentError as exc:
+        raise CliError(str(exc)) from exc
 
 
 def _install_agent_token(cfg: dict[str, Any], instance: str, token: str) -> dict[str, Any]:
@@ -1459,7 +1453,7 @@ def _install_agent_token(cfg: dict[str, Any], instance: str, token: str) -> dict
     if not host:
         raise CliError(
             "api.agent_host is not configured, so containers cannot reach the mvm"
-            " API; set it to this node's bridge address (e.g. 192.0.2.9)"
+            " API; set it to this node's bridge address (the host's vmbr0 IP)"
         )
     port = int(api_cfg.get("port", 8787))
     token_path = str(api_cfg.get("agent_token_path") or "/etc/mvm/agent-token")
@@ -1478,6 +1472,10 @@ def _install_agent_token(cfg: dict[str, Any], instance: str, token: str) -> dict
         pve.run([PCT, "exec", str(vmid), "--", "sh", "-c",
                  f"umask 077; cat > {token_path}"], timeout=60,
                 input_text=token + "\n")
+        owner = agent_mod.guest_user(cfg, vmid)
+        pve.run([PCT, "exec", str(vmid), "--", "sh", "-c",
+                 f"id {owner} >/dev/null 2>&1 && chown {owner}:{owner} {token_path}"
+                 " || true"], timeout=60)
         env = (
             f"MVM_API_URL=http://{host}:{port}\n"
             f"MVM_INSTANCE={instance}\n"
@@ -1485,20 +1483,27 @@ def _install_agent_token(cfg: dict[str, Any], instance: str, token: str) -> dict
         )
         pve.run([PCT, "exec", str(vmid), "--", "sh", "-c",
                  f"cat > {env_path}"], timeout=60, input_text=env)
-        pve.run([PCT, "exec", str(vmid), "--", "sh", "-c",
-                 "cat > /usr/local/bin/mvm-remote"], timeout=60,
-                input_text=_TOKEN_HELPER)
-        pve.run([PCT, "exec", str(vmid), "--", "chmod", "755",
-                 "/usr/local/bin/mvm-remote"], timeout=60)
         db.record_op("token.install", instance, "ok",
                      f"url=http://{host}:{port} path={token_path}")
+    cli = _install_agent_cli(cfg, instance)
     return {
         "instance": instance,
         "api_url": f"http://{host}:{port}",
         "token_path": token_path,
         "env_path": env_path,
-        "helper": "/usr/local/bin/mvm-remote",
+        "cli": cli["cli"],
     }
+
+
+def _spawn_hardware(row: dict[str, Any]) -> str:
+    """Compact view of a token's hardware grants for `mvm token ls`."""
+    parts = []
+    if row.get("spawn_gpu"):
+        parts.append("gpu")
+    volumes = str(row.get("spawn_volumes") or "")
+    if volumes:
+        parts.append("vol:" + volumes)
+    return "+".join(parts) or "-"
 
 
 def cmd_token(cfg: dict[str, Any], args: argparse.Namespace) -> int:
@@ -1513,9 +1518,22 @@ def cmd_token(cfg: dict[str, Any], args: argparse.Namespace) -> int:
             _emit_kv([(key, value) for key, value in result.items()])
         return 0
 
+    if action == "install-cli":
+        installed = _install_agent_cli(cfg, args.instance)
+        if args.output == "json":
+            _emit_json(installed)
+        else:
+            print(f"installed the mvm CLI in {installed['instance']}")
+            print(f"  binary: {installed['cli']}")
+            print(f"  config: {installed['config']}")
+            print(f"  api:    {installed['api_url']}")
+        return 0
+
     if action == "issue":
         actions = args.actions
-        if args.spawn_profile and not actions:
+        if args.all_actions:
+            actions = tokens_mod.WILDCARD
+        if (args.spawn_profile or args.spawn_volume or args.spawn_gpu) and not actions:
             actions = ",".join(list(tokens_mod.DEFAULT_ACTIONS) + ["create", "delete"])
         result = backend.token_issue(
             args.instance,
@@ -1523,6 +1541,8 @@ def cmd_token(cfg: dict[str, Any], args: argparse.Namespace) -> int:
             targets=list(args.target or []) or None,
             ttl=args.ttl,
             spawn_profiles=list(args.spawn_profile or []) or None,
+            spawn_gpu=bool(args.spawn_gpu),
+            spawn_volumes=list(args.spawn_volume or []) or None,
             max_children=args.max_children,
             note=args.note,
         )
@@ -1542,15 +1562,20 @@ def cmd_token(cfg: dict[str, Any], args: argparse.Namespace) -> int:
             if result.get("spawn_profiles"):
                 print(f"  spawn:    {result['spawn_profiles']}"
                       f" (max children {result.get('max_children')})")
+            if result.get("spawn_gpu"):
+                print("  gpu:      allowed (config must also set api.spawn.allow_gpu)")
+            if result.get("spawn_volumes"):
+                print(f"  volumes:  {result['spawn_volumes']}"
+                      " (config must also list them in api.spawn.allowed_volumes)")
             print(f"  expires:  {result.get('expires_at') or 'never'}")
             print(f"  token:    {result['token']}")
             print("  (store it now: mvm only keeps a hash)")
             if installed:
                 print(f"  installed in {result['instance']}: {installed['token_path']}"
-                      f", {installed['env_path']}, {installed['helper']}")
-                print(f"  inside the instance:")
-                print(f"    mvm-remote GET /v1/auth/whoami")
-                print(f"    mvm-remote POST /v1/exec '{{\"command\":\"hostname\"}}'")
+                      f", {installed['env_path']}, {installed['cli']}")
+                print("  inside the instance:")
+                print("    mvm ls")
+                print("    mvm exec news -- hostname")
         return 0
 
     if action in {"ls", "list"}:
@@ -1566,6 +1591,7 @@ def cmd_token(cfg: dict[str, Any], args: argparse.Namespace) -> int:
                         "actions": row["actions"],
                         "targets": row.get("targets") or "-",
                         "spawn": row["spawn_profiles"] or "-",
+                        "hw": _spawn_hardware(row),
                         "max": row["max_children"] or "-",
                         "expires": row["expires_at"] or "never",
                         "revoked": "yes" if row.get("revoked") else "no",
@@ -1579,6 +1605,7 @@ def cmd_token(cfg: dict[str, Any], args: argparse.Namespace) -> int:
                     ("actions", "ACTIONS"),
                     ("targets", "TARGETS"),
                     ("spawn", "SPAWN-PROFILES"),
+                    ("hw", "HW"),
                     ("max", "MAX-CHILDREN"),
                     ("expires", "EXPIRES"),
                     ("revoked", "REVOKED"),
@@ -2289,20 +2316,36 @@ def build_parser() -> argparse.ArgumentParser:
     token_issue.add_argument("instance")
     token_issue.add_argument("--actions", default=None,
                              help="comma list (default: inspect,exec,start,stop,"
-                                  "restart,logs)")
+                                  "restart,logs). '*' means every action, including"
+                                  " ones added later")
+    token_issue.add_argument("--all", dest="all_actions", action="store_true",
+                             help="shortcut for --actions '*' (operator-grade sandbox)")
     token_issue.add_argument("--target", action="append", default=[],
                              help="another existing instance this token may also"
-                                  " operate (repeatable)")
+                                  " operate (repeatable). '*' means every instance,"
+                                  " present and future")
     token_issue.add_argument("--ttl", default=None, help="30d / 12h / 3600")
     token_issue.add_argument("--spawn-profile", action="append", default=[],
                              help="profile this token may create (repeatable;"
                                   " implies create)")
+    token_issue.add_argument("--spawn-gpu", action="store_true",
+                             help="the token may request a GPU for children"
+                                  " (needs api.spawn.allow_gpu on the host)")
+    token_issue.add_argument("--spawn-volume", action="append", default=[],
+                             help="volume name the token may attach to children"
+                                  " (repeatable; needs api.spawn.allowed_volumes)")
     token_issue.add_argument("--max-children", type=int, default=0,
-                             help="how many child instances the token may own")
+                             help="how many child instances the token may own"
+                                  " (-1 = unlimited)")
     token_issue.add_argument("--note", default="")
     token_issue.add_argument("--install", action="store_true",
                              help="write the token into the running instance")
     token_issue.set_defaults(func=cmd_token)
+    token_install_cli = token_sub.add_parser(
+        "install-cli", parents=[common],
+        help="copy the mvm CLI into a running instance")
+    token_install_cli.add_argument("instance")
+    token_install_cli.set_defaults(func=cmd_token)
     token_list = token_sub.add_parser("ls", parents=[common], aliases=["list"],
                                       help="list tokens")
     token_list.set_defaults(func=cmd_token)

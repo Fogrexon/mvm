@@ -241,14 +241,22 @@ class Pve:
         def fetch() -> list[dict[str, Any]]:
             data = None
             cluster_error = None
+            # Some pvesh builds refuse a query string in the path ("No 'get'
+            # handler defined for '/cluster/resources?type=vm'"), so the two
+            # attempts have to be independent: a failure in the first must not
+            # skip the parameter form.
             try:
                 data = self.pvesh_get("/cluster/resources?type=vm")
                 if not isinstance(data, list):
-                    # pvesh may reject query strings; retry with the parameter.
-                    data = self.pvesh("get", "/cluster/resources", {"type": "vm"})
-            except PveError as exc:
-                cluster_error = exc
+                    data = None
+            except PveError:
                 data = None
+            if data is None:
+                try:
+                    data = self.pvesh("get", "/cluster/resources", {"type": "vm"})
+                except PveError as exc:
+                    cluster_error = exc
+                    data = None
             guests: list[dict[str, Any]] = []
             if isinstance(data, list):
                 for item in data:
@@ -268,6 +276,18 @@ class Pve:
                             "status": str(item.get("status") or "unknown"),
                             "type": str(item.get("type")),
                             "template": bool(item.get("template") or 0),
+                            # Live usage, straight from the cluster resources
+                            # payload: the panel draws per-guest CPU / RAM /
+                            # disk meters from these.
+                            "cpu": float(item.get("cpu") or 0.0),
+                            "maxcpu": int(item.get("maxcpu") or 0),
+                            "mem": int(item.get("mem") or 0),
+                            "maxmem": int(item.get("maxmem") or 0),
+                            "disk": int(item.get("disk") or 0),
+                            "maxdisk": int(item.get("maxdisk") or 0),
+                            "uptime": int(item.get("uptime") or 0),
+                            "netin": int(item.get("netin") or 0),
+                            "netout": int(item.get("netout") or 0),
                         }
                     )
             if not guests:
@@ -307,6 +327,15 @@ class Pve:
                     "name": str(item.get("name") or ""),
                     "type": "lxc",
                     "template": False,
+                    "cpu": float(item.get("cpu") or 0.0),
+                    "maxcpu": int(item.get("maxcpu") or 0),
+                    "mem": int(item.get("mem") or 0),
+                    "maxmem": int(item.get("maxmem") or 0),
+                    "disk": int(item.get("disk") or 0),
+                    "maxdisk": int(item.get("maxdisk") or 0),
+                    "uptime": int(item.get("uptime") or 0),
+                    "netin": int(item.get("netin") or 0),
+                    "netout": int(item.get("netout") or 0),
                 }
             )
         rows.sort(key=lambda guest: guest["vmid"])
@@ -343,6 +372,17 @@ class Pve:
                     "name": name,
                     "type": "lxc",
                     "template": self._is_template(node, vmid),
+                    # ``pct list`` carries no usage; callers treat these as
+                    # "unknown" rather than inventing numbers.
+                    "cpu": 0.0,
+                    "maxcpu": 0,
+                    "mem": 0,
+                    "maxmem": 0,
+                    "disk": 0,
+                    "maxdisk": 0,
+                    "uptime": 0,
+                    "netin": 0,
+                    "netout": 0,
                 }
             )
         return guests

@@ -9,10 +9,17 @@ An **agent token** is issued for one instance and carries:
 
 * a set of **actions** (``inspect``, ``exec``, ``start``, ``stop``,
   ``restart``, ``ports``; plus ``create`` when the token may spawn children,
-  and ``delete`` for the children it created),
+  ``delete`` for the children it created, ``volumes`` for host volume
+  create/adopt/attach/detach/remove, ``spaces`` for Cua Spaces and ``tokens``
+  to mint/revoke tokens for the instances it owns), or the
+  wildcard ``*`` which grants every action, including ones added later,
 * the **instance** it belongs to,
 * optionally a **spawn** allowance: which profiles it may create, how many
   children it may own, and the resource caps it must stay under,
+* optionally a **GPU** grant (``spawn_gpu``) and a set of **volumes** it may
+  attach when spawning (``spawn_volumes``).  Both are still intersected with
+  ``api.spawn`` in config.yaml (``allow_gpu`` / ``allowed_volumes``), so an
+  agent can never grant itself hardware the operator did not enable there,
 * an expiry.
 
 This mirrors how boat.dev scopes an in-sandbox key (actions x sandboxes,
@@ -41,9 +48,28 @@ KNOWN_ACTIONS = (
     "ports",
     "create",
     "delete",
+    # Host volumes (``mvm volume ...``): create/adopt/inspect/attach/detach/rm.
+    "volumes",
+    # Cua Spaces (``mvm space ...``): create/start/stop/exec/publish/resize.
+    "spaces",
+    # Mint/revoke tokens for instances this token owns (delegation).
+    "tokens",
 )
 
+# ``*`` grants every action, including actions added in a later release.  It is
+# meant for a single operator-trusted sandbox, not for every guest.
+WILDCARD = "*"
+
 DEFAULT_ACTIONS = ("inspect", "exec", "start", "stop", "restart", "logs")
+
+
+def allows(actions: Any, action: str) -> bool:
+    """True when ``actions`` (list or comma string) carries ``action``."""
+    if isinstance(actions, str):
+        items = {part.strip() for part in actions.split(",")}
+    else:
+        items = {str(part).strip() for part in (actions or [])}
+    return WILDCARD in items or action in items
 
 
 class TokenError(RuntimeError):
@@ -90,6 +116,9 @@ def normalise_actions(actions: Any) -> list[str]:
     for item in items:
         if not item:
             continue
+        if item == WILDCARD:
+            # The wildcard makes every other action redundant.
+            return [WILDCARD]
         if item not in KNOWN_ACTIONS:
             raise TokenError(
                 f"unknown action {item!r} (known: {', '.join(KNOWN_ACTIONS)})",
@@ -121,10 +150,20 @@ class Principal:
             part for part in str(self.token.get("spawn_profiles") or "").split(",")
             if part
         ]
+        self.spawn_gpu = bool(int(self.token.get("spawn_gpu") or 0))
+        self.spawn_volumes = [
+            part for part in str(self.token.get("spawn_volumes") or "").split(",")
+            if part
+        ]
         self.max_children = int(self.token.get("max_children") or 0)
+        self.parent_token = int(self.token.get("parent_token") or 0)
+
+    @property
+    def wildcard(self) -> bool:
+        return WILDCARD in self.actions
 
     def can(self, action: str) -> bool:
-        return self.admin or action in self.actions
+        return self.admin or self.wildcard or action in self.actions
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -134,7 +173,10 @@ class Principal:
             "actions": sorted(self.actions) if not self.admin else ["*"],
             "targets": sorted(self.targets),
             "spawn_profiles": self.spawn_profiles,
+            "spawn_gpu": self.spawn_gpu,
+            "spawn_volumes": self.spawn_volumes,
             "max_children": self.max_children,
+            "parent_token": self.parent_token,
             "expires_at": self.token.get("expires_at") or None,
         }
 
@@ -144,6 +186,8 @@ class Principal:
         if not row or self.admin:
             return True
         name = str(row.get("name") or "")
+        if WILDCARD in self.targets:
+            return True
         if name == self.instance or name in self.targets:
             return True
         return (
@@ -180,25 +224,36 @@ def issue(
     ttl: Any = None,
     targets: Any = None,
     spawn_profiles: Any = None,
+    spawn_gpu: bool | int | str = False,
+    spawn_volumes: Any = None,
     max_children: int = 0,
     note: str = "",
+    parent_token: int = 0,
 ) -> tuple[dict[str, Any], str]:
     """Create a token row; returns (row, plaintext). The plaintext is shown once."""
     if not db.get_instance(instance):
         raise TokenError(f"no such instance: {instance}", status=404,
                          code="not_found")
     action_list = normalise_actions(actions)
-    if "create" in action_list:
-        if max_children <= 0:
+    if allows(action_list, "create"):
+        if max_children == 0:
             raise TokenError(
-                "create needs --max-children (how many instances the token may own)",
+                "create needs --max-children (how many instances the token may own,"
+                " or -1 for unlimited)",
                 status=400, code="invalid_argument",
             )
+        # A negative count means "no limit": store 0, which spawn-limit
+        # enforcement reads as unlimited (see check_spawn()).
+        if max_children < 0:
+            max_children = 0
     if isinstance(targets, str):
         target_list = [t.strip() for t in targets.split(",") if t.strip()]
     else:
         target_list = [str(t) for t in (targets or []) if str(t)]
-    unknown = [t for t in target_list if not db.get_instance(t)]
+    # ``--target '*'`` means "every instance, now and later".
+    unknown = [
+        t for t in target_list if t != WILDCARD and not db.get_instance(t)
+    ]
     if unknown:
         raise TokenError(
             f"no such instance: {', '.join(unknown)}", status=404,
@@ -208,6 +263,22 @@ def issue(
         profiles = [p.strip() for p in spawn_profiles.split(",") if p.strip()]
     else:
         profiles = [str(p) for p in (spawn_profiles or []) if str(p)]
+    if isinstance(spawn_volumes, str):
+        volume_list = [v.strip() for v in spawn_volumes.split(",") if v.strip()]
+    else:
+        volume_list = [str(v) for v in (spawn_volumes or []) if str(v)]
+    unknown_volumes = [v for v in volume_list if not db.get_volume(v)]
+    if unknown_volumes:
+        raise TokenError(
+            f"no such volume: {', '.join(unknown_volumes)}", status=404,
+            code="not_found",
+        )
+    want_gpu = bool(spawn_gpu not in (None, False, 0, "", "0", "false", "no"))
+    if (want_gpu or volume_list) and not allows(action_list, "create"):
+        raise TokenError(
+            "spawn_gpu / spawn_volumes only matter with the 'create' action",
+            status=400, code="invalid_argument",
+        )
     ttl_seconds = parse_ttl(ttl)
     expires_at = ""
     if ttl_seconds:
@@ -220,16 +291,22 @@ def issue(
         actions=",".join(action_list),
         targets=",".join(target_list),
         spawn_profiles=",".join(profiles),
+        spawn_gpu=1 if want_gpu else 0,
+        spawn_volumes=",".join(volume_list),
         max_children=int(max_children),
         expires_at=expires_at,
         note=note,
+        parent_token=int(parent_token or 0),
     )
     row = db.get_token(token_id)
     assert row is not None
     db.record_op("token.issue", instance, "ok",
                  f"token_id={token_id} actions={','.join(action_list)}"
                  f" targets={','.join(target_list) or '-'}"
-                 f" expires={expires_at or 'never'}")
+                 f" spawn_gpu={'1' if want_gpu else '0'}"
+                 f" spawn_volumes={','.join(volume_list) or '-'}"
+                 f" expires={expires_at or 'never'}"
+                 f" parent_token={int(parent_token or 0) or '-'}")
     return row, plaintext
 
 
@@ -280,6 +357,35 @@ def classify(method: str, path: str, params: dict[str, str]) -> tuple[str, str |
         return "ports", None
     if method == "DELETE" and path.startswith("/v1/ports"):
         return "ports", None
+    # ---- read-only, cluster-wide introspection -----------------------
+    # Nothing here mutates state, so any live token may look.
+    if method == "GET" and path in {
+        "/v1/nodes",
+        "/v1/cpu",
+        "/v1/gpus",
+        "/v1/profiles",
+        "/v1/ip-pool",
+        "/v1/providers",
+        "/v1/guests",
+        "/v1/operations",
+    }:
+        return "read", None
+    # ---- agent tokens (delegation) ----------------------------------
+    if path == "/v1/tokens" and method in ("GET", "POST"):
+        return "tokens", None
+    if method == "DELETE" and path.startswith("/v1/tokens/"):
+        return "tokens", None
+    # ---- host volumes ------------------------------------------------
+    if path == "/v1/volumes" or path.startswith("/v1/volumes/"):
+        if method in ("GET", "POST", "DELETE"):
+            return "volumes", None
+    # ---- Cua Spaces --------------------------------------------------
+    if path == "/v1/spaces" or path.startswith("/v1/spaces/"):
+        if method in ("GET", "POST", "DELETE"):
+            return "spaces", None
+    # ---- reconcile (read-only; --fix is filtered in authorize) ---------
+    if method == "POST" and path == "/v1/reconcile":
+        return "read", None
     raise TokenError(
         f"{method} {path} is not available to an agent token",
         status=403, code="action_forbidden",
@@ -321,6 +427,15 @@ def authorize(
         return
 
     action, target = classify(method, path, params)
+    if method == "POST" and path == "/v1/reconcile":
+        # A read-only reconcile is just a report; repairing the database from
+        # live Proxmox state (``--fix``) stays with the operator.
+        if body.get("fix") or body.get("include_remote"):
+            raise TokenError(
+                "reconcile --fix is admin-only", status=403,
+                code="action_forbidden",
+            )
+        return
     if action != "read" and not principal.can(action):
         raise TokenError(
             f"token for {principal.instance} has no {action!r} action",
@@ -348,6 +463,14 @@ def authorize(
                     status=403, code="target_forbidden",
                 )
             return
+        if action in ("stop", "restart") and target == principal.instance:
+            # An agent must not be able to take its own host away. A self-stop
+            # leaves the instance down with nothing inside it left to start it
+            # again, so only the operator (admin token) can do that.
+            raise TokenError(
+                "a token cannot stop or restart its own instance",
+                status=403, code="target_forbidden",
+            )
         if not principal.owns(row):
             raise TokenError(
                 f"token for {principal.instance} cannot touch {target}",
@@ -385,14 +508,151 @@ def authorize(
                 )
         return
 
+    if action == "volumes":
+        _authorize_volume(principal, method=method, path=path, body=body, db=db)
+        return
+
+    if action == "spaces":
+        # A Space lives in its own namespace (spaces table) and is not tied to
+        # the instance the token belongs to; carrying the 'spaces' action is
+        # the whole grant.  Volumes mounted into a Space still go through
+        # _authorize_volume via the space_volume route below.
+        if path.endswith("/volumes/attach") or path.endswith("/volumes/detach"):
+            volume = str(body.get("volume") or "")
+            _authorize_volume(principal, method=method, path=f"/v1/volumes/{volume}/attach",
+                              body=body, db=db)
+        return
+
+    if action == "tokens":
+        _authorize_token_op(principal, method=method, path=path, body=body, db=db)
+        return
+
+
+def _authorize_token_op(
+    principal: Principal, *, method: str, path: str, body: dict[str, Any], db: Any
+) -> None:
+    """A token may only mint or revoke tokens for instances it owns.
+
+    Minting is further clamped to the issuer's own rights by
+    :func:`constrain_token_issue`; this function only answers "whose token is
+    it" so an agent can never hand out (or cut off) credentials for a pod that
+    is not in its sandbox.
+    """
+    if method == "GET":
+        return  # the API filters the listing per token
+    if method == "DELETE":
+        token_id = path.rstrip("/").split("/")[-1]
+        row = db.get_token(int(token_id)) if str(token_id).isdigit() else None
+        if row is None:
+            raise TokenError(f"no such token: {token_id}", status=404,
+                             code="not_found")
+        owner = db.get_instance(str(row.get("instance") or ""))
+        if owner is not None and not principal.owns(owner):
+            raise TokenError(
+                f"token for {principal.instance} cannot revoke the token of"
+                f" {row.get('instance')}",
+                status=403, code="target_forbidden",
+            )
+        return
+    instance = str(body.get("instance") or "").strip()
+    if not instance:
+        return  # the endpoint reports the missing field itself
+    row = db.get_instance(instance)
+    if row is None:
+        raise TokenError(f"no such instance: {instance}", status=404,
+                         code="not_found")
+    if not principal.owns(row):
+        raise TokenError(
+            f"token for {principal.instance} cannot issue a token for {instance}",
+            status=403, code="target_forbidden",
+        )
+
+
+def _authorize_volume(
+    principal: Principal, *, method: str, path: str, body: dict[str, Any], db: Any
+) -> None:
+    """Volumes are not instance rows, so ownership is checked indirectly.
+
+    * ``attach``: the instance receiving the volume must be owned.
+    * ``detach``: every attachment that would be removed must be owned.
+    * ``DELETE``: a volume still attached to an instance the token does not own
+      is refused, so an agent cannot yank data out from under another pod.
+
+    Which *volume* may be used is not restricted here: the ``volumes`` action
+    is the grant, exactly as ``exec`` is for running commands.
+    """
+    instance = str(body.get("instance") or "").strip()
+    if path.endswith("/attach"):
+        if not instance:
+            return  # the endpoint reports the missing field itself
+        row = db.get_instance(instance)
+        if row is None:
+            raise TokenError(f"no such instance: {instance}", status=404,
+                             code="not_found")
+        if not principal.owns(row):
+            raise TokenError(
+                f"token for {principal.instance} cannot attach a volume to {instance}",
+                status=403, code="target_forbidden",
+            )
+        return
+    name = path.split("/v1/volumes/", 1)[-1].split("/", 1)[0]
+    if not name or name == "adopt" or not db.get_volume(name):
+        return
+    attachments = db.list_attachments_for_volume(name)
+    if path.endswith("/detach"):
+        targets = [instance] if instance else [a["instance"] for a in attachments]
+    elif method == "DELETE":
+        targets = [a["instance"] for a in attachments]
+    else:
+        return
+    for target in targets:
+        row = db.get_instance(target)
+        if row is not None and not principal.owns(row):
+            raise TokenError(
+                f"token for {principal.instance} cannot touch volume {name}"
+                f" (attached to {target})",
+                status=403, code="target_forbidden",
+            )
+
+
+def _requested_volumes(body: dict[str, Any]) -> list[tuple[str, str]]:
+    """Normalise a create body's ``volumes`` into (name, mount_path) pairs."""
+    raw = body.get("volumes") or []
+    if not isinstance(raw, list):
+        raise TokenError("volumes must be a list", status=400,
+                         code="invalid_argument")
+    out: list[tuple[str, str]] = []
+    for item in raw:
+        if isinstance(item, str):
+            if ":" not in item:
+                raise TokenError(
+                    f"volume spec {item!r} must be name:/mount/path",
+                    status=400, code="invalid_argument",
+                )
+            name, mount_path = item.split(":", 1)
+        elif isinstance(item, dict):
+            name = str(item.get("name") or "")
+            mount_path = str(item.get("mount_path") or "")
+        else:
+            raise TokenError("volumes must be name:/path strings or objects",
+                             status=400, code="invalid_argument")
+        if not name or not mount_path:
+            raise TokenError("a volume needs a name and a mount_path",
+                             status=400, code="invalid_argument")
+        out.append((name.strip(), mount_path.strip()))
+    return out
+
 
 def constrain_create(
     principal: Principal | None, body: dict[str, Any], *, db: Any, cfg: dict[str, Any]
 ) -> None:
     """Apply a spawn token's limits to ``POST /v1/instances``.
 
-    The body is rewritten in place: the caller cannot ask for a GPU, extra
-    volumes, another template, or a profile/name the operator did not allow.
+    The body is rewritten in place: the caller cannot ask for a GPU or a volume
+    the operator did not allow, nor a profile/name/template the operator did not
+    allow.  GPU and volume access is doubly gated: ``api.spawn`` must enable it
+    *and* the token must carry the matching grant (``spawn_gpu`` /
+    ``spawn_volumes``).
     """
     if principal is None or principal.admin:
         return
@@ -418,6 +678,9 @@ def constrain_create(
 
     children = db.count_children(principal.token_id)
     limit = principal.max_children
+    if limit < 0:
+        # A negative column value means "no limit" as well.
+        limit = 0
     if max_children_cap and limit > max_children_cap:
         limit = max_children_cap
     if limit and children >= limit:
@@ -427,11 +690,35 @@ def constrain_create(
         )
 
     if body.get("gpu") not in (None, False, "", "none"):
-        raise TokenError("a spawn token cannot request a GPU", status=403,
-                         code="action_forbidden")
-    if body.get("volumes"):
-        raise TokenError("a spawn token cannot attach volumes", status=403,
-                         code="action_forbidden")
+        if not (bool(spawn_cfg.get("allow_gpu", False)) and principal.spawn_gpu):
+            raise TokenError(
+                "a spawn token cannot request a GPU (api.spawn.allow_gpu and a"
+                " token issued with --spawn-gpu are both required)",
+                status=403, code="action_forbidden",
+            )
+    requested = _requested_volumes(body)
+    if requested:
+        config_volumes = [str(v) for v in spawn_cfg.get("allowed_volumes") or []]
+        allowed_volumes = [v for v in config_volumes if v in principal.spawn_volumes]
+        unknown = [name for name, _ in requested if not db.get_volume(name)]
+        if unknown:
+            raise TokenError(
+                f"no such volume: {', '.join(unknown)}", status=404,
+                code="not_found",
+            )
+        refused = [
+            name for name, _ in requested if name not in allowed_volumes
+        ]
+        if refused:
+            raise TokenError(
+                f"volume {refused[0]!r} is not allowed for this token"
+                f" (allowed: {', '.join(allowed_volumes) or 'none'})",
+                status=403, code="action_forbidden",
+            )
+        body["volumes"] = [
+            {"name": name, "mount_path": mount_path}
+            for name, mount_path in requested
+        ]
     if body.get("template"):
         raise TokenError("a spawn token cannot choose a template", status=403,
                          code="action_forbidden")
@@ -449,3 +736,138 @@ def constrain_create(
             f"a spawn token must name children {prefix!r} + suffix",
             status=400, code="invalid_argument",
         )
+
+
+def _split(value: Any) -> list[str]:
+    if value in (None, "", []):
+        return []
+    if isinstance(value, str):
+        return [part.strip() for part in value.split(",") if part.strip()]
+    return [str(part).strip() for part in value if str(part).strip()]
+
+
+def constrain_token_issue(
+    principal: Principal | None, body: dict[str, Any], *, db: Any, cfg: dict[str, Any]
+) -> None:
+    """Clamp a delegated ``POST /v1/tokens`` to the issuer's own rights.
+
+    An agent token with the ``tokens`` action may mint tokens for the instances
+    it owns (itself, its ``targets`` and the children it created), but never
+    more power than it already holds::
+
+        actions         subset of the issuer's actions (or ``*`` for ``*``)
+        targets         instances the issuer owns; ``*`` only from a ``*`` token
+        spawn_profiles  subset of the issuer's spawn profiles
+        spawn_gpu       only if the issuer may take a GPU itself
+        spawn_volumes   subset of the issuer's spawn volumes
+        max_children    at most the issuer's own allowance (no -1 upgrade)
+        ttl             capped at the issuer's remaining lifetime
+
+    The result is delegation without escalation: whatever the child can do, the
+    issuer could already do, so revoking the parent still ends up as one entry
+    point to shut down.
+    """
+    if principal is None or principal.admin:
+        return
+    spawn_cfg = (cfg.get("api") or {}).get("spawn") or {}
+    requested = normalise_actions(body.get("actions"))
+    if not principal.can("tokens"):
+        raise TokenError(
+            f"token for {principal.instance} has no 'tokens' action",
+            status=403, code="action_forbidden",
+        )
+    if not principal.wildcard:
+        extra = [action for action in requested if action not in principal.actions]
+        if extra:
+            raise TokenError(
+                f"cannot grant {', '.join(extra)}: your own token does not have it",
+                status=403, code="action_forbidden",
+            )
+
+    targets = _split(body.get("targets"))
+    for target in targets:
+        if target == WILDCARD:
+            if not (principal.wildcard and WILDCARD in principal.targets):
+                raise TokenError(
+                    "only a token with targets '*' can delegate '*'",
+                    status=403, code="action_forbidden",
+                )
+            continue
+        row = db.get_instance(target)
+        if row is None:
+            raise TokenError(f"no such instance: {target}", status=404,
+                             code="not_found")
+        if not principal.owns(row):
+            raise TokenError(
+                f"cannot delegate {target}: your token does not own it",
+                status=403, code="target_forbidden",
+            )
+
+    profiles = _split(body.get("spawn_profiles"))
+    if profiles:
+        if not allows(requested, "create"):
+            raise TokenError("spawn profiles need the 'create' action", status=400,
+                             code="invalid_argument")
+        if not principal.wildcard:
+            extra = [p for p in profiles if p not in principal.spawn_profiles]
+            if extra:
+                raise TokenError(
+                    f"cannot grant profile(s) {', '.join(extra)}:"
+                    " your own token cannot spawn them",
+                    status=403, code="action_forbidden",
+                )
+        allowed_profiles = [str(p) for p in spawn_cfg.get("allowed_profiles") or []]
+        refused = [p for p in profiles if allowed_profiles and p not in allowed_profiles]
+        if refused:
+            raise TokenError(
+                f"profile {refused[0]!r} is not allowed on this host",
+                status=403, code="action_forbidden",
+            )
+
+    if body.get("spawn_gpu") not in (None, False, 0, "", "0", "false", "no"):
+        if not principal.spawn_gpu or not bool(spawn_cfg.get("allow_gpu", False)):
+            raise TokenError(
+                "cannot grant a GPU you do not hold yourself", status=403,
+                code="action_forbidden",
+            )
+
+    volumes = _split(body.get("spawn_volumes"))
+    if volumes:
+        if not allows(requested, "create"):
+            raise TokenError("spawn volumes need the 'create' action", status=400,
+                             code="invalid_argument")
+        if not principal.wildcard:
+            extra = [v for v in volumes if v not in principal.spawn_volumes]
+            if extra:
+                raise TokenError(
+                    f"cannot grant volume(s) {', '.join(extra)}:"
+                    " your own token does not hold them",
+                    status=403, code="action_forbidden",
+                )
+
+    want_children = int(body.get("max_children") or 0)
+    if principal.max_children:
+        # The issuer is itself on a budget: no unlimited (-1) or above-budget
+        # request. 0 is left to issue() so "-1 only" stays a 400 there.
+        if want_children < 0 or want_children > principal.max_children:
+            raise TokenError(
+                f"max children must be between 1 and {principal.max_children}"
+                " (your own allowance)",
+                status=403, code="limit_exceeded",
+            )
+
+    expires = str(principal.token.get("expires_at") or "")
+    if expires:
+        try:
+            parent_when = datetime.fromisoformat(expires)
+        except ValueError:
+            parent_when = None
+        if parent_when is not None:
+            remaining = int((parent_when - utcnow()).total_seconds())
+            if remaining <= 0:
+                raise TokenError("this token has expired", status=403,
+                                 code="action_forbidden")
+            ttl = parse_ttl(body.get("ttl"))
+            if ttl == 0 or ttl > remaining:
+                # A child token must never outlive the one that minted it.
+                body["ttl"] = str(remaining)

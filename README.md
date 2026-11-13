@@ -398,11 +398,29 @@ the same idea as boat.dev's scoped in-sandbox key: an action set plus a
 sandbox set, default deny, and `delete` limited to the children the token
 created itself.
 
+For a single operator-trusted sandbox (for example a dev/CI container) the action and
+target sets can be widened to the wildcard `*`, which grants every action -
+including ones added by a later release - on every instance:
+
 ```bash
-sudo mvm token issue agent --actions inspect,exec,start,stop,restart,logs \
+sudo mvm token issue devbox --all --target '*' \
+    --spawn-profile lightweight --spawn-profile standard --spawn-profile gpu \
+    --spawn-profile heavy --spawn-profile xl --spawn-gpu \
+    --spawn-volume data --spawn-volume models \
+    --max-children -1 --install
+```
+
+```bash
+sudo mvm token issue devbox --actions inspect,exec,start,stop,restart,logs \
     --ttl 30d --install                 # self only
-sudo mvm token issue agent --target worker ...          # may also operate worker
-sudo mvm token issue agent --spawn-profile lightweight --max-children 2 ... --install
+sudo mvm token issue devbox --target builder ...       # may also operate builder
+sudo mvm token issue devbox --target '*' ...          # every instance, now and later
+sudo mvm token issue devbox --actions '*' ...         # same as --all
+sudo mvm token issue devbox --spawn-profile lightweight --max-children 2 ... --install
+sudo mvm token issue devbox --spawn-profile gpu --spawn-gpu \
+    --spawn-volume data --max-children 2 ... --install         # GPU + data disk
+sudo mvm token issue devbox --spawn-profile standard --max-children -1 ... --install
+                                    # -1 = unlimited children (stored as 0)
 sudo mvm token ls
 sudo mvm token revoke 6
 ```
@@ -419,44 +437,170 @@ sudo mvm token revoke 6
 # inside the container
 mvm-remote GET  /v1/auth/whoami
 mvm-remote POST /v1/instances/worker/exec '{"command":["hostname"]}'
-mvm-remote POST /v1/instances '{"name":"agent-t1","profile":"lightweight"}'
-mvm-remote DELETE /v1/instances/agent-t1
+mvm-remote POST /v1/instances '{"name":"devbox-t1","profile":"lightweight"}'
+mvm-remote DELETE /v1/instances/devbox-t1
 ```
 
 ### What a token may and may not do
 
 | Allowed | Refused |
 | --- | --- |
-| `inspect` its own instance (and children/targets) | any other route: `/v1/nodes`, `/v1/volumes`, `/v1/spaces`, `/v1/tokens`, reconcile, … |
+| `inspect` its own instance (and children/targets) | token administration: `/v1/tokens` (issue/revoke) |
 | `exec` in itself, its children, its `--target`s | exec in an instance it neither owns nor targets |
-| `start` / `stop` / `restart` / `logs` on those | deleting anything it did not create |
-| `ports` for its own instance | deleting itself |
-| `create` (with `--spawn-profile` + `--max-children`) | GPUs, volumes, a different template, profiles the operator did not allow |
+| `start` / `stop` / `restart` / `logs` on those | stopping/restarting/deleting **itself** |
+| `ports` for its own instance | deleting anything it did not create |
+| `create` (with `--spawn-profile` + `--max-children`) | profiles the operator did not allow |
 | `delete` **only its own children** (`delete-own`) | touching another token's children |
+| `volumes`: create/adopt/attach/detach/remove host volumes | attaching to a volume's target it does not own |
+| `spaces`: create/start/stop/exec/resize/publish Cua Spaces | `reconcile --fix` (operator only) |
+| `tokens`: mint/revoke tokens **for instances it owns**, clamped to its own rights | minting for an instance it does not own, or granting more than it holds |
+| read-only `nodes` / `gpus` / `cpu` / `profiles` / `guests` / `operations` / read-only `reconcile` | |
+| `--spawn-gpu` when `api.spawn.allow_gpu` is on | a GPU without the grant, or with the config gate off |
+| `--spawn-volume NAME` for names in `api.spawn.allowed_volumes` | any other volume, and any volume not granted to the token |
+| `*` (wildcard action) = all of the above, and future actions | still not: self-stop/self-delete, `reconcile --fix` |
+
+Two rails stay even for a `*` token: it cannot stop/restart its own instance
+(there would be nothing left inside to start it again) and it cannot delete
+itself. Both are the only "you cannot come back from this" cases; the operator
+admin token does them from the host.
+
+### The token a new pod gets automatically
+
+Nobody has to hand a pod a key: when a container is created (and on every
+`start`, if the guest has no token file yet) `mvm.agent.provision()` runs and
+writes the credential plus the CLI **into** the guest:
+
+| Step | What happens |
+| --- | --- |
+| token | issued for that instance only: no `targets`, never expires |
+| `/etc/mvm/agent-token` | the token, mode 0600, owned by `api.agent_user` (default: the guest's first regular user) |
+| `/etc/mvm/agent.env` | `MVM_API_URL`, `MVM_INSTANCE`, `MVM_AGENT_TOKEN_FILE` |
+| `/etc/mvm/config.yaml` | API-mode config pointing at that token file |
+| `/usr/local/bin/mvm` + `/usr/local/lib/mvm` | the CLI itself (plus PyYAML vendored from the host) |
+
+So inside a fresh pod `mvm ls`, `mvm exec ...` and `mvm token whoami` just work.
+It is idempotent (a live token is kept and only the CLI is refreshed), best
+*effort* (a failure is logged as `token.provision failed` in `operations` and
+does not fail the create), and it retires stale rows when a pod is recreated
+under the same name without the old token file.
+
+**Which rights the automatic token gets**
+
+| Pod created by | Token |
+| --- | --- |
+| the operator (admin token) | `api.agent_actions` - by default `inspect, exec, start, stop, restart, logs`; no `create`, no volumes, no targets |
+| another token (e.g. `mvm create devbox-worker-1` from inside `devbox`) | the *creating* token's rights, clamped exactly like an explicit delegation: same actions, same spawn profiles/GPU/volumes, `max_children` no higher, `ttl` no longer - and **no targets** (a child has no say over its neighbours) |
+
+`api.child_inherit: false` switches that second row to strict least privilege: a
+spawned pod gets `api.agent_actions` like an operator-created one, so nothing a
+pod spawns can itself spawn, mint tokens or move volumes unless you grant it
+with `mvm token issue` afterwards. Either way the child can never exceed the
+token that created it, and `api_tokens.parent_token` records the issuer.
+
+`create` itself is default-deny: a token only carries it when it was issued with
+`create` / `--spawn-profile` / `*`. An automatic token never includes `create`
+unless its creator had it.
+
+### Delegation: a pod can issue the key its child needs
+
+An agent token that carries the `tokens` action may mint and revoke tokens for
+the instances it owns - itself, its `--target`s and the children it created.
+A `*` token has it too, so a sandbox can bootstrap its own pods without
+the operator on the host:
+
+```bash
+# inside devbox
+mvm token ls                                   # only tokens it owns
+mvm token issue devbox-worker-01 --actions inspect,exec,logs --ttl 7d --install
+mvm token revoke <id>
+```
+
+Delegation never escalates - the child is clamped to the issuer's own grants:
+
+| Field | Clamp |
+| --- | --- |
+| `actions` | must be a subset of the issuer's actions (`*` only from a `*` token) |
+| `targets` | instances the issuer owns; `*` only from a token with `targets '*'` |
+| `spawn_profiles` | subset of the issuer's spawn profiles and of `api.spawn.allowed_profiles` |
+| `spawn_gpu` | only if the issuer itself holds a GPU grant |
+| `spawn_volumes` | subset of the issuer's spawn volumes |
+| `max_children` | at most the issuer's own allowance (no `-1` upgrade) |
+| `ttl` | capped at the issuer's remaining lifetime, so a child never outlives its parent |
+
+The issuer is recorded in `api_tokens.parent_token` (0 = minted by the admin
+token) and in the operations log, so a chain of keys can be traced back.
+
+```bash
+sudo sqlite3 /var/lib/mvm/mvm.db \
+  "SELECT id,instance,actions,parent_token,revoked FROM api_tokens WHERE parent_token<>0;"
+```
 
 Spawn limits come from `api.spawn` (`allowed_profiles`, `max_children_cap`,
 `max_cores`, `max_memory_mb`, `name_prefix`); the token's own `--spawn-profile`
 / `--max-children` are intersected with those caps. Children are named
 `<parent>-<suffix>` by default and carry `instances.created_by_token`.
 
-### Why the API listens on the bridge
+`--max-children -1` means *no limit* (stored as `0` in `api_tokens`), and
+`api.spawn.max_children_cap: 0` disables the config-side cap. With both at 0 the
+only ceilings left are `vmid_pool`, the IP pool, and host capacity. Widen an
+existing token without re-issuing it (and losing the plaintext):
 
-Containers cannot reach `127.0.0.1`, so `api.agent_host` adds a second
-listener on the bridge address with the same token checks:
+```bash
+sudo sqlite3 /var/lib/mvm/mvm.db \
+  "UPDATE api_tokens SET max_children=0 WHERE id IN (37,38);"
+sudo systemctl restart mvm-api     # required after config.yaml changes
+```
+
+Hardware grants are doubly gated: config is the hard cap, the token narrows it.
+Both default to deny, so enabling `allow_gpu` in config alone does **not** let an
+existing token take the GPU:
 
 ```yaml
 api:
-  host: 127.0.0.1          # host + tailnet proxy
-  agent_host: 192.0.2.9 # containers reach this one
+  spawn:
+    allowed_profiles: [lightweight, standard, gpu]  # `gpu` profile for GPU pods
+    allow_gpu: true                                # config gate
+    allowed_volumes: [data]                        # volume names a token may attach
+    max_memory_mb: 24576                           # gpu profile default memory
 ```
 
-Both listeners share the same handler; the admin token still only lives on the
-host, and the tailnet proxy keeps pointing at the loopback listener.
+### Worked example: an operator-grade sandbox token
 
-> `mvm-api.service` must run with `UMask=0022`, not `0077`. Proxmox extracts an
-> unprivileged rootfs as the mapped uid, so with `0077` the `/var/lib/lxc/<vmid>`
-> directory is created unreadable and `pct create` fails with
-> `tar: ... Cannot open: Permission denied`.
+A trusted sandbox can be given the whole toolbox - every action, every
+instance, every profile, every volume, a GPU, unlimited children:
+
+```bash
+sudo mvm token issue devbox --all --target '*' \
+    --spawn-profile lightweight --spawn-profile standard --spawn-profile gpu \
+    --spawn-profile heavy --spawn-profile xl --spawn-gpu \
+    --spawn-volume data --spawn-volume models \
+    --max-children -1 --install
+sudo mvm token ls                       # the live row for that instance
+mvm token whoami                        # from inside the sandbox
+```
+
+Matching config (an empty cap means "no cap"):
+
+```yaml
+api:
+  spawn:
+    allowed_profiles: [lightweight, standard, heavy, gpu, xl]
+    max_children_cap: 0
+    max_cores: 0
+    max_memory_mb: 0
+    allow_gpu: true
+    allowed_volumes: [data, models]
+    name_prefix: true
+```
+
+`name_prefix: true` keeps children named `<parent>-*`; it is a tidiness rule,
+not a security one.
+
+> A token with `volumes` (or `targets '*'`) can move a host volume:
+> `mvm volume attach` on a volume that is already mounted elsewhere detaches it
+> there first. Use `--shared` when several guests should see the same
+> directory, and keep read-write data volumes away from volatile workloads.
+
 
 ## Cua Spaces
 

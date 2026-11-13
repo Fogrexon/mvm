@@ -33,7 +33,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse
 
-from . import __version__, gpu as gpu_mod, tokens as tokens_mod
+from . import __version__, cpu as cpu_mod, gpu as gpu_mod, tokens as tokens_mod
 from .config import ConfigError, LOCAL_PROVIDER_NAME, ensure_token_file, read_token_file
 from .db import Database, DbError
 from .images import ImageError, Images
@@ -112,6 +112,7 @@ class Api:
         routes.add("DELETE", r"/v1/tokens/(?P<token_id>\d+)", self.token_revoke)
         routes.add("GET", r"/v1/providers", self.providers)
         routes.add("GET", r"/v1/nodes", self.nodes)
+        routes.add("GET", r"/v1/cpu", self.cpu)
         routes.add("GET", r"/v1/gpus", self.gpus)
         routes.add("GET", r"/v1/ip-pool", self.ip_pool)
         routes.add("GET", r"/v1/profiles", self.profiles)
@@ -209,6 +210,10 @@ class Api:
             )
             if method == "POST" and path == "/v1/instances":
                 tokens_mod.constrain_create(principal, body, db=db, cfg=self.cfg)
+            if method == "POST" and path == "/v1/tokens":
+                # A delegated token may mint tokens for its own sandbox only,
+                # never with more power than it already holds.
+                tokens_mod.constrain_token_issue(principal, body, db=db, cfg=self.cfg)
             pve = Pve(timeout=180)
             provisioner = Provisioner(self.cfg, db, pve)
             volumes = Volumes(self.cfg, db, pve)
@@ -283,16 +288,27 @@ class Api:
         return 200, (principal.as_dict() if principal is not None
                      else {"kind": "anonymous"})
 
-    def tokens_list(self, *, db: Database, **_kwargs: Any) -> tuple[int, Any]:
+    def tokens_list(
+        self, *, db: Database, principal: Any = None, **_kwargs: Any
+    ) -> tuple[int, Any]:
         rows = []
         for row in db.list_tokens(include_revoked=True):
+            if principal is not None and not principal.admin:
+                owner = db.get_instance(str(row.get("instance") or ""))
+                if owner is None or not principal.owns(owner):
+                    continue
             view = dict(row)
             view.pop("token_hash", None)
             rows.append(view)
         return 200, {"tokens": rows}
 
     def token_create(
-        self, *, db: Database, body: dict[str, Any], **_kwargs: Any
+        self,
+        *,
+        db: Database,
+        body: dict[str, Any],
+        principal: Any = None,
+        **_kwargs: Any,
     ) -> tuple[int, Any]:
         instance = str(self._require(body, "instance"))
         row, plaintext = tokens_mod.issue(
@@ -302,8 +318,11 @@ class Api:
             targets=body.get("targets"),
             ttl=body.get("ttl"),
             spawn_profiles=body.get("spawn_profiles"),
+            spawn_gpu=body.get("spawn_gpu") or False,
+            spawn_volumes=body.get("spawn_volumes"),
             max_children=int(body.get("max_children") or 0),
             note=str(body.get("note") or ""),
+            parent_token=int(getattr(principal, "token_id", 0) or 0),
         )
         view = dict(row)
         view.pop("token_hash", None)
@@ -375,6 +394,33 @@ class Api:
     def gpus(self, *, provisioner: Provisioner, **_kwargs: Any) -> tuple[int, dict[str, Any]]:
         return 200, provisioner.gpus()
 
+    def cpu(
+        self, *, pve: Pve, query: dict[str, list[str]], **_kwargs: Any
+    ) -> tuple[int, dict[str, Any]]:
+        """Per-core utilisation of the local node, sampled once a second.
+
+        Proxmox has no per-core endpoint, so these numbers come from this
+        host's own ``/proc/stat`` (see ``mvm/cpu.py``).  ``?node=`` naming a
+        remote node is refused rather than answered from the local host, and
+        ``?history=0`` drops the rolling series for clients that already hold a
+        copy and only need the newest sample.
+        """
+        node = ((query.get("node") or [""])[0] or "").strip() or pve.local_node
+        if node != pve.local_node:
+            raise ApiError(
+                400,
+                "per-core CPU sampling is only available on the local node"
+                f" ({pve.local_node}); {node} is remote",
+            )
+        if not cpu_mod.available():
+            raise ApiError(503, "per-core CPU sampling needs /proc/stat on the API host")
+        history = (query.get("history") or ["1"])[0].strip().lower() not in {
+            "0", "false", "no", "off",
+        }
+        payload = cpu_mod.snapshot(history=history)
+        payload["node"] = pve.local_node
+        return 200, payload
+
     def profiles(self, *, provisioner: Provisioner, **_kwargs: Any) -> tuple[int, dict[str, Any]]:
         return 200, {"profiles": provisioner.profiles()}
 
@@ -397,7 +443,12 @@ class Api:
         )
 
     def instance_create(
-        self, *, provisioner: Provisioner, body: dict[str, Any], **_kwargs: Any
+        self,
+        *,
+        provisioner: Provisioner,
+        body: dict[str, Any],
+        principal: Any = None,
+        **_kwargs: Any,
     ) -> tuple[int, dict[str, Any]]:
         name = str(self._require(body, "name"))
         profile = str(self._require(body, "profile"))
@@ -448,6 +499,7 @@ class Api:
             tags=body.get("tags"),
             start=self._bool(body.get("start"), True),
             dry_run=self._bool(body.get("dry_run"), False),
+            created_by_token=int(getattr(principal, "token_id", 0) or 0),
         )
         return 200, result
 

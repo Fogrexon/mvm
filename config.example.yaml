@@ -6,6 +6,32 @@ api:
   host: 127.0.0.1
   port: 8787
   max_body_bytes: 1048576
+  # Extra address the API listens on so guests can reach it (the host's bridge
+  # IP). Leave empty to serve loopback only.
+  agent_host: ''
+  # Agent access inside guests: scoped token + the mvm CLI, written in on
+  # create/start. False disables the bootstrap entirely.
+  auto_agent: true
+  # Default actions for a token issued without --actions, and for the automatic
+  # token of a pod the operator created.
+  agent_actions: [inspect, exec, start, stop, restart, logs]
+  # User in the guest that owns the credential; empty = first regular user.
+  agent_user: ''
+  agent_token_path: /etc/mvm/agent-token
+  agent_env_path: /etc/mvm/agent.env
+  # A pod spawned by a token inherits that token's rights (clamped, never more,
+  # never its targets). false = spawned pods only get agent_actions.
+  child_inherit: true
+  # Caps for tokens that may spawn children. 0 disables a cap; hardware grants
+  # default to deny and are intersected with the token's own grant.
+  spawn:
+    allowed_profiles: [lightweight, standard]
+    max_children_cap: 4
+    max_cores: 8
+    max_memory_mb: 16384
+    name_prefix: true
+    allow_gpu: false
+    allowed_volumes: []
 storage:
   rootfs: local-lvm
   templates: local

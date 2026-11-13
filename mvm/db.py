@@ -160,12 +160,20 @@ MIGRATIONS = (
     ("port_mappings", "target", "TEXT NOT NULL DEFAULT ''"),
     # Extra instances a token may touch besides its own (see mvm/tokens.py).
     ("api_tokens", "targets", "TEXT NOT NULL DEFAULT ''"),
+    # Spawn grants beyond the default (CPU-only, no volumes). Both are still
+    # intersected with api.spawn in config.yaml, which the agent cannot edit.
+    ("api_tokens", "spawn_gpu", "INTEGER NOT NULL DEFAULT 0"),
+    ("api_tokens", "spawn_volumes", "TEXT NOT NULL DEFAULT ''"),
     # Which agent token created this instance (0 = created by the admin).
     ("instances", "created_by_token", "INTEGER NOT NULL DEFAULT 0"),
     # Cua relay publication (see mvm/spaces.py publish()).
     ("spaces", "published", "INTEGER NOT NULL DEFAULT 0"),
     ("spaces", "relay_ref", "TEXT NOT NULL DEFAULT ''"),
     ("spaces", "relay_url", "TEXT NOT NULL DEFAULT ''"),
+    # Which agent token minted this token (0 = the admin token did).
+    # Delegated tokens are clamped to their parent's rights; see
+    # tokens.constrain_token_issue().
+    ("api_tokens", "parent_token", "INTEGER NOT NULL DEFAULT 0"),
 )
 
 
@@ -291,6 +299,7 @@ class Database:
         node: str,
         tags: str = "",
         ip: str = "",
+        created_by_token: int = 0,
     ) -> None:
         if self.get_instance(name):
             raise DbError(f"instance already exists in database: {name}")
@@ -299,9 +308,10 @@ class Database:
         with self.transaction() as conn:
             conn.execute(
                 "INSERT INTO instances(name, vmid, profile, template, gpu_id, gpu_mode,"
-                " created_at, state, tags, node, ip) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                " created_at, state, tags, node, ip, created_by_token)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                 (name, int(vmid), profile, template, gpu_id, gpu_mode, utcnow(),
-                 state, tags, node, ip),
+                 state, tags, node, ip, int(created_by_token or 0)),
             )
 
     def update_instance_state(self, name: str, state: str) -> None:
@@ -586,16 +596,19 @@ class Database:
     # -- agent tokens --------------------------------------------------
     def insert_token(self, *, token_hash: str, instance: str, actions: str,
                      targets: str = "", spawn_profiles: str = "",
+                     spawn_gpu: int = 0, spawn_volumes: str = "",
                      max_children: int = 0, expires_at: str = "",
-                     note: str = "") -> int:
+                     note: str = "", parent_token: int = 0) -> int:
         with self.transaction() as conn:
             cur = conn.execute(
                 "INSERT INTO api_tokens(token_hash, instance, actions, targets,"
-                " spawn_profiles, max_children, expires_at, created_at, note)"
-                " VALUES (?,?,?,?,?,?,?,?,?)",
+                " spawn_profiles, spawn_gpu, spawn_volumes, max_children,"
+                " expires_at, created_at, note, parent_token)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                 (token_hash, str(instance), str(actions), str(targets),
-                 str(spawn_profiles), int(max_children), str(expires_at),
-                 utcnow(), str(note)),
+                 str(spawn_profiles), int(spawn_gpu), str(spawn_volumes),
+                 int(max_children), str(expires_at), utcnow(), str(note),
+                 int(parent_token or 0)),
             )
             return int(cur.lastrowid or 0)
 

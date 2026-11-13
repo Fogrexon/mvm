@@ -67,14 +67,24 @@ DEFAULTS: dict[str, Any] = {
         "port": 8787,
         "max_body_bytes": 1048576,
         # Extra address the API also listens on, so containers can reach it
-        # (the bridge IP, e.g. 192.0.2.9). The admin token still only works
-        # from wherever the caller already had it; agent tokens are scoped.
+        # (the bridge IP on the host). The admin token still only works from
+        # wherever the caller already had it; agent tokens are scoped.
         "agent_host": "",
         # Default actions handed to a token issued without --actions.
         "agent_actions": ["inspect", "exec", "start", "stop", "restart", "logs"],
+        # Bootstrap agent access on create/start: a scoped self token plus the
+        # `mvm` CLI inside the guest (see mvm.agent).
+        "auto_agent": True,
+        # User inside the guest that owns the credential; empty = detect the
+        # first regular user (UID 1000-65533), falling back to root.
+        "agent_user": "",
         # Where `mvm token issue --install` writes the credential inside a guest.
         "agent_token_path": "/etc/mvm/agent-token",
         "agent_env_path": "/etc/mvm/agent.env",
+        # A pod spawned by a token inherits that token's rights (clamped, never
+        # more, and never its targets). False = spawned pods start with
+        # `agent_actions` only, so nothing they spawn can spawn again.
+        "child_inherit": True,
         # Caps for tokens allowed to spawn child instances.
         "spawn": {
             "allowed_profiles": ["lightweight", "standard"],
@@ -82,6 +92,12 @@ DEFAULTS: dict[str, Any] = {
             "max_cores": 8,
             "max_memory_mb": 16384,
             "name_prefix": True,
+            # Hardware grants are off by default. `allow_gpu` lets a token that
+            # was issued with --spawn-gpu request one GPU lease; `allowed_volumes`
+            # is the hard cap for --spawn-volume. Both are intersected with the
+            # token's own grant, so config alone never widens a token.
+            "allow_gpu": False,
+            "allowed_volumes": [],
         },
     },
     "storage": {
@@ -94,6 +110,10 @@ DEFAULTS: dict[str, Any] = {
     "vmid_pool": {"start": 350, "end": 399},
     "instance_prefix": "mvm-",
     "volumes_root": "/var/lib/mvm/volumes",
+    # Extra host directories that may be registered as volumes with
+    # `mvm volume adopt` (e.g. a big data disk outside volumes_root). Paths here
+    # are never chowned and are never deleted by `mvm volume remove`.
+    "volumes_extra_roots": [],
     # Node that physically owns the volumes root.  Empty = the local node mvm
     # runs on.  Set this when volumes_root is a shared filesystem.
     "volume_node": "",
@@ -398,8 +418,10 @@ def template_volid(cfg: dict[str, Any], template: str | None = None) -> str:
 
 
 def volumes_settings(cfg: dict[str, Any]) -> dict[str, Any]:
+    roots = [str(r) for r in (cfg.get("volumes_extra_roots") or []) if str(r)]
     return {
         "root": str(cfg.get("volumes_root") or "/var/lib/mvm/volumes"),
+        "extra_roots": roots,
         "node": str(cfg.get("volume_node") or ""),
         "shared": bool(cfg.get("volumes_shared", False)),
         "default_mount": str(cfg.get("volume_default_mount") or "/workspace"),

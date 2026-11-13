@@ -120,6 +120,25 @@ class Volumes:
     def _node_of(self, volume: dict[str, Any]) -> str:
         return str(volume.get("node") or self.owner_node())
 
+    @staticmethod
+    def _under(root: str, path: str) -> bool:
+        """True when ``path`` is ``root`` or lives inside it (after realpath)."""
+        try:
+            return os.path.commonpath(
+                [os.path.realpath(root), os.path.realpath(path)]
+            ) == os.path.realpath(root)
+        except ValueError:
+            return False
+
+    def _adopt_roots(self) -> list[str]:
+        roots = [str(self.settings["root"])]
+        roots.extend(str(r) for r in self.settings.get("extra_roots") or [])
+        return roots
+
+    def _managed(self, path: str) -> bool:
+        """A path mvm created and therefore may chown/delete."""
+        return self._under(str(self.settings["root"]), path)
+
     def _check_cross_node(self, volume: dict[str, Any], inst: dict[str, Any]) -> None:
         volume_node = self._node_of(volume)
         inst_node = str(inst.get("node") or self.owner_node())
@@ -136,6 +155,10 @@ class Volumes:
         )
 
     def _chown_for_containers(self, path: str) -> None:
+        if not self._managed(path):
+            # Registered host data (volumes_extra_roots) keeps its ownership:
+            # mvm must not rewrite a dataset the operator shares with the host.
+            return
         uid, gid = _usable_uid_gid(self.cfg)
         try:
             os.chown(path, uid, gid)
@@ -181,13 +204,15 @@ class Volumes:
         attachable again. Ownership inside the directory is left untouched.
         """
         root = os.path.realpath(self._root())
+        adopt_roots = [os.path.realpath(r) for r in self._adopt_roots()]
         candidate = source
         if not os.path.isabs(candidate):
             candidate = os.path.join(root, candidate)
         path = os.path.realpath(candidate)
-        if os.path.commonpath([root, path]) != root:
+        if not any(self._under(allowed, path) for allowed in adopt_roots):
             raise VolumeError(
-                f"refusing to adopt a path outside volumes_root ({root}): {path}"
+                "refusing to adopt a path outside the allowed roots"
+                f" ({', '.join(adopt_roots)}): {path}"
             )
         if not os.path.isdir(path):
             raise VolumeError(f"not a directory: {path}")
@@ -291,7 +316,8 @@ class Volumes:
             raise VolumeError(f"volume {name} is attached ({attached}); detach it first")
         path = volume["path"]
         removed_directory = False
-        if not keep_directory and os.path.isdir(path):
+        managed = self._managed(path)
+        if not keep_directory and managed and os.path.isdir(path):
             if os.listdir(path) and not force:
                 raise VolumeError(
                     f"volume directory {path} is not empty; re-run with --force to delete data"
@@ -306,9 +332,16 @@ class Volumes:
             "volume.remove",
             name,
             "ok",
-            f"path={path} node={volume['node']} directory_removed={removed_directory}",
+            f"path={path} node={volume['node']}"
+            f" directory_removed={removed_directory}"
+            f" managed={managed}",
         )
-        return {"name": name, "removed": True, "directory_removed": removed_directory}
+        return {
+            "name": name,
+            "removed": True,
+            "directory_removed": removed_directory,
+            "managed": managed,
+        }
 
     # -- attach / detach ----------------------------------------------
     def _find_mp(self, node: str, vmid: int, host_path: str,
