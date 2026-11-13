@@ -210,7 +210,7 @@ function paintRow(tr, entry, view) {
   refs.kebab.setAttribute("aria-label", `Actions for ${instance.name}`);
 }
 
-/** "192.0.2.200:8080 → node.example.ts.net:10030" for one mapping. */
+/** "192.0.2.200:8080 → host.example.ts.net:10030" for one mapping. */
 function portRouteText(port) {
   const target = port.target || "—";
   const host = port.host || "";

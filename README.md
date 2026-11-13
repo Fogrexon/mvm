@@ -436,7 +436,7 @@ sudo mvm token revoke 6
 ```bash
 # inside the container
 mvm-remote GET  /v1/auth/whoami
-mvm-remote POST /v1/instances/worker/exec '{"command":["hostname"]}'
+mvm-remote POST /v1/instances/builder/exec '{"command":["hostname"]}'
 mvm-remote POST /v1/instances '{"name":"devbox-t1","profile":"lightweight"}'
 mvm-remote DELETE /v1/instances/devbox-t1
 ```
