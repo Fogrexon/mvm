@@ -158,9 +158,31 @@ def _normalise_prefix(value: str) -> str:
 
 
 def _default_web_root() -> str:
-    """``web/`` next to the package root, for both the repo and /opt/mvm."""
+    """Locate the bundled ``web/`` assets.
+
+    Checked in order, so that a source checkout, the ``/opt/mvm`` layout and a
+    pip-installed package (where ``web/`` ships as package data) all work
+    without configuration:
+
+    1. ``<package parent>/web`` -- repository and ``/opt/mvm`` layout
+    2. ``<package>/web`` -- installed package data
+    3. ``<sys.prefix>/share/mvm/web`` -- ``data-files`` style install
+    4. ``/usr/local/share/mvm/web`` -- hand-placed assets
+
+    ``$MVM_PANEL_ROOT`` still overrides everything (see :mod:`mvm.panel`'s
+    argument parser).
+    """
     here = os.path.dirname(os.path.abspath(__file__))
-    return os.path.join(os.path.dirname(here), "web")
+    candidates = [
+        os.path.join(os.path.dirname(here), "web"),
+        os.path.join(here, "web"),
+        os.path.join(sys.prefix, "share", "mvm", "web"),
+        "/usr/local/share/mvm/web",
+    ]
+    for path in candidates:
+        if os.path.isdir(path):
+            return path
+    return candidates[0]
 
 
 def _guess_type(path: str) -> str:

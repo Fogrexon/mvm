@@ -4,18 +4,35 @@
 *.db-*
 *.token
 token
+agent-token
+agent.env
 .env
 *.log
 __pycache__/
 *.py[cod]
 *.egg-info/
+.eggs/
 .venv/
 venv/
 build/
 dist/
+*.whl
+.coverage
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
 
-# editors / OS
+# editors / OS / hand backups
 .vscode/
 .idea/
 .DS_Store
 *.swp
+*~
+*.bak
+*.bak-*
+*.orig
+*.rej
+
+# `config.yaml` is a committed symlink to `config.example.yaml` (reference
+# config only).  The live config is /etc/mvm/config.yaml and never enters the
+# repo; neither do API tokens, provider tokens or the SQLite database.

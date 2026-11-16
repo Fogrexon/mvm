@@ -4,22 +4,56 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mvm"
-version = "0.3.0"
+dynamic = ["version"]
 description = "Managed virtual environment control plane for Proxmox VE: disposable LXC instances, attachable volumes, GPU leases."
 readme = "README.md"
 requires-python = ">=3.11"
-license = { text = "MIT" }
+license = { file = "LICENSE" }
 authors = [{ name = "Fogrexon" }]
+keywords = ["proxmox", "lxc", "containers", "control-plane", "cua"]
+classifiers = [
+  "Environment :: Console",
+  "Intended Audience :: System Administrators",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: System :: Systems Administration",
+]
 dependencies = ["PyYAML>=6"]
 
 [project.optional-dependencies]
-dev = []
+dev = ["build>=1.0"]
 
 [project.scripts]
 mvm = "mvm.cli:main"
+mvm-panel = "mvm.panel:main"
 
 [project.urls]
 Homepage = "https://github.com/Fogrexon/mvm"
+Repository = "https://github.com/Fogrexon/mvm"
+Issues = "https://github.com/Fogrexon/mvm/issues"
+Documentation = "https://github.com/Fogrexon/mvm/blob/main/docs/library.md"
 
 [tool.setuptools]
 packages = ["mvm"]
+include-package-data = false
+
+[tool.setuptools.dynamic]
+version = { attr = "mvm.__version__" }
+
+[tool.setuptools.package-data]
+# The web panel assets live inside the package, so a wheel installed from
+# GitHub is a complete server (`pip install git+https://github.com/Fogrexon/mvm`).
+# Patterns are explicit rather than "web/**/*" so hand-made editor backups
+# (views.css.bak-*) never ship.  Add a line when a new directory appears.
+mvm = [
+  "py.typed",
+  "web/*.html",
+  "web/*.svg",
+  "web/css/*.css",
+  "web/js/*.js",
+  "web/js/views/*.js",
+  "web/js/views/instances/*.js",
+]

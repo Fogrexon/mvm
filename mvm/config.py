@@ -305,9 +305,32 @@ DEFAULTS: dict[str, Any] = {
 
 CONFIG_PATH_ENV = "MVM_CONFIG"
 
+#: Where a non-root user's own configuration and state live.  The system-wide
+#: ``/etc/mvm`` deployment used by root on a Proxmox node is unaffected.
+HOME_CONFIG_ENV = "XDG_CONFIG_HOME"
+HOME_DATA_ENV = "XDG_DATA_HOME"
+
 
 class ConfigError(RuntimeError):
     pass
+
+
+def _xdg_dir(env: str, fallback: tuple[str, ...]) -> str:
+    """Resolve an XDG base directory, honouring ``$<env>`` when it is set."""
+    value = os.environ.get(env, "").strip()
+    if value:
+        return value
+    return os.path.join(os.path.expanduser("~"), *fallback)
+
+
+def home_config_path() -> str:
+    """Per-user config file: ``$XDG_CONFIG_HOME/mvm/config.yaml``."""
+    return os.path.join(_xdg_dir(HOME_CONFIG_ENV, (".config",)), "mvm", "config.yaml")
+
+
+def home_data_path(*parts: str) -> str:
+    """Per-user data path: ``$XDG_DATA_HOME/mvm/<parts>``."""
+    return os.path.join(_xdg_dir(HOME_DATA_ENV, (".local", "share")), "mvm", *parts)
 
 
 def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
@@ -321,7 +344,49 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
 
 
 def default_config_path() -> str:
-    return os.environ.get(CONFIG_PATH_ENV) or DEFAULT_CONFIG_PATH
+    """Resolve the config file to read.
+
+    Precedence: ``$MVM_CONFIG`` > ``/etc/mvm/config.yaml`` >
+    ``$XDG_CONFIG_HOME/mvm/config.yaml`` > ``/etc/mvm/config.yaml`` (returned
+    even when absent, so error messages keep pointing at the canonical
+    location).
+
+    The XDG step is what lets ``import mvm`` work on a machine that is not a
+    Proxmox node and therefore has no ``/etc/mvm`` -- and lets a single
+    installation serve both root and a non-root user.
+    """
+    override = os.environ.get(CONFIG_PATH_ENV, "").strip()
+    if override:
+        return override
+    if os.path.exists(DEFAULT_CONFIG_PATH) and os.access(DEFAULT_CONFIG_PATH, os.R_OK):
+        return DEFAULT_CONFIG_PATH
+    home = home_config_path()
+    if os.path.exists(home) and os.access(home, os.R_OK):
+        return home
+    # Nothing readable: a non-root user gets their own (possibly absent) file
+    # so that the library works out of the box; root keeps the canonical path
+    # in error messages.
+    if os.geteuid() != 0:
+        return home
+    return DEFAULT_CONFIG_PATH
+
+
+def default_db_path() -> str:
+    """Resolve the SQLite registry location.
+
+    A Proxmox deployment keeps ``/var/lib/mvm/mvm.db`` (root-owned, shared by
+    the CLI, the API and the panel).  Everywhere else -- another host, a
+    non-root user, a test run -- fall back to ``$XDG_DATA_HOME/mvm/mvm.db`` so
+    that the library never requires system-wide setup.
+    """
+    system = str(DEFAULTS["db_path"])
+    directory = os.path.dirname(system)
+    if os.path.isdir(directory) and os.access(directory, os.W_OK):
+        return system
+    if os.geteuid() == 0:
+        # Root owns the deployment and may create /var/lib/mvm on first use.
+        return system
+    return home_data_path("mvm.db")
 
 
 def load_config(path: str | None = None) -> dict[str, Any]:
@@ -352,6 +417,9 @@ def load_config(path: str | None = None) -> dict[str, Any]:
         cfg["nodes"] = "auto"
     if not cfg.get("node"):
         cfg["node"] = ""
+    # Only resolve the fallback when the user did not pin a path themselves.
+    if not data.get("db_path"):
+        cfg["db_path"] = default_db_path()
     cfg["_path"] = path
     return cfg
 

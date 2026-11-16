@@ -160,6 +160,9 @@ MIGRATIONS = (
     ("port_mappings", "target", "TEXT NOT NULL DEFAULT ''"),
     # Extra instances a token may touch besides its own (see mvm/tokens.py).
     ("api_tokens", "targets", "TEXT NOT NULL DEFAULT ''"),
+    # Instances whose files/commands a token may use (exec + inspect) without
+    # gaining power/lifecycle rights over them.
+    ("api_tokens", "exec_targets", "TEXT NOT NULL DEFAULT ''"),
     # Spawn grants beyond the default (CPU-only, no volumes). Both are still
     # intersected with api.spawn in config.yaml, which the agent cannot edit.
     ("api_tokens", "spawn_gpu", "INTEGER NOT NULL DEFAULT 0"),
@@ -235,9 +238,16 @@ class Database:
     def open(cls, path: str) -> "Database":
         directory = os.path.dirname(path) or "."
         if not os.path.isdir(directory):
-            raise DbError(
-                f"database directory does not exist: {directory} (expected root-owned /var/lib/mvm)"
-            )
+            # Creating the directory keeps a fresh, non-root install working
+            # (``$XDG_DATA_HOME/mvm``) while still failing loudly with a clear
+            # message when the location is genuinely unusable.
+            try:
+                os.makedirs(directory, exist_ok=True)
+            except OSError as exc:
+                raise DbError(
+                    f"database directory does not exist: {directory} "
+                    f"(expected a writable location such as /var/lib/mvm): {exc}"
+                ) from exc
         try:
             return cls(path)
         except sqlite3.Error as exc:
@@ -598,17 +608,18 @@ class Database:
                      targets: str = "", spawn_profiles: str = "",
                      spawn_gpu: int = 0, spawn_volumes: str = "",
                      max_children: int = 0, expires_at: str = "",
-                     note: str = "", parent_token: int = 0) -> int:
+                     note: str = "", parent_token: int = 0,
+                     exec_targets: str = "") -> int:
         with self.transaction() as conn:
             cur = conn.execute(
                 "INSERT INTO api_tokens(token_hash, instance, actions, targets,"
-                " spawn_profiles, spawn_gpu, spawn_volumes, max_children,"
-                " expires_at, created_at, note, parent_token)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                " exec_targets, spawn_profiles, spawn_gpu, spawn_volumes,"
+                " max_children, expires_at, created_at, note, parent_token)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (token_hash, str(instance), str(actions), str(targets),
-                 str(spawn_profiles), int(spawn_gpu), str(spawn_volumes),
-                 int(max_children), str(expires_at), utcnow(), str(note),
-                 int(parent_token or 0)),
+                 str(exec_targets), str(spawn_profiles), int(spawn_gpu),
+                 str(spawn_volumes), int(max_children), str(expires_at),
+                 utcnow(), str(note), int(parent_token or 0)),
             )
             return int(cur.lastrowid or 0)
 
