@@ -44,10 +44,86 @@ jobs:
           print("all modules import cleanly")
           PY
 
+      - name: Library surface (what `import mvm` promises)
+        run: |
+          python - <<'PY'
+          import mvm
+          cfg = mvm.load_config()
+          assert cfg["db_path"], "config has no db_path"
+          assert mvm.default_config_path()
+          assert mvm.default_db_path()
+          assert callable(mvm.Database.open)
+          # lazy submodules
+          assert mvm.volumes.Volumes and mvm.provision.Provisioner
+          print("version:", mvm.__version__)
+          PY
+
       - name: CLI entry point responds
         run: |
           python -m mvm --version
           python -m mvm --help > /dev/null
+          python -m mvm.panel --help > /dev/null
+
+      - name: config.example.yaml is valid
+        run: |
+          python - <<'PY'
+          import yaml
+          with open("config.example.yaml") as fh:
+              data = yaml.safe_load(fh)
+          assert isinstance(data, dict) and data.get("volumes_root"), data.keys()
+          print("config.example.yaml parses")
+          PY
+
+      - name: Systemd units are consistent
+        run: |
+          set -eu
+          # UMask=0022 is required: 0077 breaks `pct create` (see README).
+          grep -q '^UMask=0022' packaging/mvm-api.service
+          for unit in packaging/*.service; do
+            grep -q '^\[Service\]' "$unit"
+            grep -q '^ExecStart=' "$unit"
+          done
+          # Leftover placeholders (@MVM_HOME@) load as "bad-setting" in systemd
+          # and only surface later, as a timer that refuses to start.
+          if grep -n '@[A-Z_][A-Z_]*@' packaging/*; then
+            echo "::error::unsubstituted placeholder in a unit file"
+            exit 1
+          fi
+          echo "units ok"
+
+      - name: deploy.sh is valid shell
+        run: |
+          set -eu
+          bash -n deploy.sh
+          sh -n bin/mvm
+          echo "shell ok"
+
+      - name: Wheel installs and ships the panel assets
+        run: |
+          set -eu
+          python -m pip install --upgrade build
+          python -m build --wheel --outdir dist
+          python -c "
+          import zipfile, glob
+          w = glob.glob('dist/*.whl')[0]
+          names = zipfile.ZipFile(w).namelist()
+          web = [n for n in names if '/web/' in n]
+          assert 'mvm/web/index.html' in names, 'panel assets missing from wheel'
+          assert not [n for n in web if '.bak-' in n], 'backup file shipped in wheel'
+          print(w, 'ok:', len(web), 'web assets')
+          "
+          python -m venv /tmp/inst && /tmp/inst/bin/pip install --no-deps dist/*.whl
+          /tmp/inst/bin/mvm --version
+          /tmp/inst/bin/mvm-panel --help > /dev/null
+          # Run from outside the checkout: otherwise `.` shadows the installed
+          # package on sys.path and we would test the sources, not the wheel.
+          cd /tmp && /tmp/inst/bin/python -c "
+          import mvm, mvm.panel, os
+          root = mvm.panel._default_web_root()
+          assert 'site-packages' in root, root
+          assert os.path.isfile(os.path.join(root, 'index.html')), root
+          print('installed panel root:', root)
+          "
 
       - name: No secrets committed
         run: |

@@ -20,9 +20,15 @@ config files.
 ```
 /opt/mvm/
 ├── README.md                 this file
-├── config.yaml               reference config (installed to /etc/mvm/config.yaml)
-├── mvm-api.service           systemd unit (installed to /etc/systemd/system/)
+├── pyproject.toml            packaging (pip install)
+├── deploy.sh                 installer / upgrader for a Proxmox node
+├── config.example.yaml       reference config (copied to /etc/mvm/config.yaml)
+├── config.yaml               symlink -> config.example.yaml (reference only)
+├── packaging/                systemd units (installed to /etc/systemd/system/)
+├── tests/                    smoke scripts (bash, run against a live node)
 ├── bin/mvm                   CLI wrapper (installed to /usr/local/bin/mvm)
+├── web -> mvm/web            panel assets, kept inside the package so a
+│                             `pip install` from GitHub serves them too
 └── mvm/                      the Python package
     ├── __main__.py           python3 -m mvm
     ├── config.py             YAML config, node pool, token handling
@@ -53,7 +59,7 @@ Installed paths:
 | `/etc/systemd/system/mvm-api.service` | API service (root, `Type=simple`, restart on failure) |
 | `/var/lib/mvm/mvm.db` | SQLite state (mode `0600`) |
 | `/var/lib/mvm/volumes/` | default volumes root |
-| `/opt/mvm/web/` | web panel assets (no build step, served locally) |
+| `/opt/mvm/mvm/web/` | web panel assets (no build step, served locally, shipped as package data; `/opt/mvm/web` is a compatibility symlink) |
 | `/etc/systemd/system/mvm-panel.service` | panel service (root, `127.0.0.1:8790`) |
 
 ## Install
@@ -62,12 +68,18 @@ Full step-by-step guide: **[INSTALL.md](INSTALL.md)** (requirements, config,
 building the base LXC template, first instance, volumes, panel, federation,
 upgrading, uninstall, troubleshooting).
 
+### On a Proxmox node (control plane)
+
 ```bash
 git clone https://github.com/Fogrexon/mvm.git /root/mvm-src
 cd /root/mvm-src
-sudo apt install -y python3-yaml
 sudo ./deploy.sh --restart
 ```
+
+That installs code to `/opt/mvm`, the CLI to `/usr/local/bin/mvm`, both systemd
+units, and creates `/etc/mvm/config.yaml` from `config.example.yaml` on first
+run. `./deploy.sh --dry-run` shows what would change; re-running it is the
+upgrade path (`git pull && sudo ./deploy.sh --restart`).
 
 Then build one base template (see [INSTALL.md §4](INSTALL.md#4-build-the-base-lxc-template-required))
 and `sudo mvm create demo --profile lightweight`.
@@ -78,6 +90,34 @@ Services installed by `deploy.sh`:
 | --- | --- | --- |
 | `mvm-api.service` | REST API (bearer token) | `127.0.0.1:8787` |
 | `mvm-panel.service` | web panel (token-injecting proxy) | `127.0.0.1:8790` |
+| `mvm-reconcile.timer` | `mvm reconcile --fix` every 5 min | — |
+| `mvm-space-autogrow.timer` | Space disk autogrow every 15 min | — |
+
+### Anywhere else (library / CLI against a remote node)
+
+Straight from GitHub — no clone, no `/etc/mvm`, no root:
+
+```bash
+pip install "git+https://github.com/Fogrexon/mvm.git"
+```
+
+```python
+import mvm
+
+cfg = mvm.load_config()                 # ~/.config/mvm/config.yaml when /etc/mvm is absent
+with mvm.Database.open(cfg["db_path"]) as db:   # ~/.local/share/mvm/mvm.db
+    print(db.counts())
+```
+
+Pin a revision if you want reproducibility:
+
+```bash
+pip install "git+https://github.com/Fogrexon/mvm.git@v0.5.0"
+```
+
+Anything that actually mutates the cluster still has to run on a node (it shells
+out to `pct`/`pvesh`); use `mvm.providers` to drive a remote node over HTTP.
+See **[docs/library.md](docs/library.md)**.
 
 ## Architecture
 
@@ -177,7 +217,11 @@ prefixed automatically.
 5. **No shell.** All Proxmox invocations receive argv lists.
 6. **No sshd requirement for access.** `enter`/`exec` use `pct enter`/`pct exec`
    through the privileged local socket; no guest ssh, keys or password needed.
-7. **GPU leases** default to `exclusive` (one holder at a time, per node id).
+7. **GPU leases** default to `exclusive` (one holder at a time, per node id)
+   and follow the **running** state: `stop` releases the lease so a parked pod
+   cannot block every other GPU pod, and `start` re-acquires it (refusing with
+   a clear error when another instance got there first). `create --no-start`
+   does not park a GPU either.
 
 ### PVE 9 device passthrough note
 
@@ -398,28 +442,28 @@ the same idea as boat.dev's scoped in-sandbox key: an action set plus a
 sandbox set, default deny, and `delete` limited to the children the token
 created itself.
 
-For a single operator-trusted sandbox (for example a dev/CI container) the action and
+For a single operator-trusted sandbox (in this cluster: **agent**) the action and
 target sets can be widened to the wildcard `*`, which grants every action -
 including ones added by a later release - on every instance:
 
 ```bash
-sudo mvm token issue devbox --all --target '*' \
+sudo mvm token issue agent --all --target '*' \
     --spawn-profile lightweight --spawn-profile standard --spawn-profile gpu \
     --spawn-profile heavy --spawn-profile xl --spawn-gpu \
-    --spawn-volume data --spawn-volume models \
+    --spawn-volume apps --spawn-volume models \
     --max-children -1 --install
 ```
 
 ```bash
-sudo mvm token issue devbox --actions inspect,exec,start,stop,restart,logs \
+sudo mvm token issue agent --actions inspect,exec,start,stop,restart,logs \
     --ttl 30d --install                 # self only
-sudo mvm token issue devbox --target builder ...       # may also operate builder
-sudo mvm token issue devbox --target '*' ...          # every instance, now and later
-sudo mvm token issue devbox --actions '*' ...         # same as --all
-sudo mvm token issue devbox --spawn-profile lightweight --max-children 2 ... --install
-sudo mvm token issue devbox --spawn-profile gpu --spawn-gpu \
-    --spawn-volume data --max-children 2 ... --install         # GPU + data disk
-sudo mvm token issue devbox --spawn-profile standard --max-children -1 ... --install
+sudo mvm token issue agent --target worker ...          # may also operate worker
+sudo mvm token issue agent --target '*' ...             # every instance, now and later
+sudo mvm token issue agent --actions '*' ...            # same as --all
+sudo mvm token issue agent --spawn-profile lightweight --max-children 2 ... --install
+sudo mvm token issue agent --spawn-profile gpu --spawn-gpu \
+    --spawn-volume models --max-children 2 ... --install   # GPU + data disk
+sudo mvm token issue agent --spawn-profile standard --max-children -1 ... --install
                                     # -1 = unlimited children (stored as 0)
 sudo mvm token ls
 sudo mvm token revoke 6
@@ -436,9 +480,9 @@ sudo mvm token revoke 6
 ```bash
 # inside the container
 mvm-remote GET  /v1/auth/whoami
-mvm-remote POST /v1/instances/builder/exec '{"command":["hostname"]}'
-mvm-remote POST /v1/instances '{"name":"devbox-t1","profile":"lightweight"}'
-mvm-remote DELETE /v1/instances/devbox-t1
+mvm-remote POST /v1/instances/worker/exec '{"command":["hostname"]}'
+mvm-remote POST /v1/instances '{"name":"agent-t1","profile":"lightweight"}'
+mvm-remote DELETE /v1/instances/agent-t1
 ```
 
 ### What a token may and may not do
@@ -473,7 +517,7 @@ writes the credential plus the CLI **into** the guest:
 | Step | What happens |
 | --- | --- |
 | token | issued for that instance only: no `targets`, never expires |
-| `/etc/mvm/agent-token` | the token, mode 0600, owned by `api.agent_user` (default: the guest's first regular user) |
+| `/etc/mvm/agent-token` | the token, mode 0600, owned by `USER` |
 | `/etc/mvm/agent.env` | `MVM_API_URL`, `MVM_INSTANCE`, `MVM_AGENT_TOKEN_FILE` |
 | `/etc/mvm/config.yaml` | API-mode config pointing at that token file |
 | `/usr/local/bin/mvm` + `/usr/local/lib/mvm` | the CLI itself (plus PyYAML vendored from the host) |
@@ -489,7 +533,7 @@ under the same name without the old token file.
 | Pod created by | Token |
 | --- | --- |
 | the operator (admin token) | `api.agent_actions` - by default `inspect, exec, start, stop, restart, logs`; no `create`, no volumes, no targets |
-| another token (e.g. `mvm create devbox-worker-1` from inside `devbox`) | the *creating* token's rights, clamped exactly like an explicit delegation: same actions, same spawn profiles/GPU/volumes, `max_children` no higher, `ttl` no longer - and **no targets** (a child has no say over its neighbours) |
+| another token (e.g. `mvm create agent-worker-1` from inside agent) | the *creating* token's rights, clamped exactly like an explicit delegation: same actions, same spawn profiles/GPU/volumes, `max_children` no higher, `ttl` no longer - and **no targets** (a child has no say over its neighbours) |
 
 `api.child_inherit: false` switches that second row to strict least privilege: a
 spawned pod gets `api.agent_actions` like an operator-created one, so nothing a
@@ -505,13 +549,13 @@ unless its creator had it.
 
 An agent token that carries the `tokens` action may mint and revoke tokens for
 the instances it owns - itself, its `--target`s and the children it created.
-A `*` token has it too, so a sandbox can bootstrap its own pods without
+The agent token has it through `*`, so a pod can bootstrap its own pods without
 the operator on the host:
 
 ```bash
-# inside devbox
+# inside agent
 mvm token ls                                   # only tokens it owns
-mvm token issue devbox-worker-01 --actions inspect,exec,logs --ttl 7d --install
+mvm token issue agent-worker-01 --actions inspect,exec,logs --ttl 7d --install
 mvm token revoke <id>
 ```
 
@@ -560,47 +604,71 @@ api:
   spawn:
     allowed_profiles: [lightweight, standard, gpu]  # `gpu` profile for GPU pods
     allow_gpu: true                                # config gate
-    allowed_volumes: [data]                        # volume names a token may attach
+    allowed_volumes: [models]                  # volume names a token may attach
     max_memory_mb: 24576                           # gpu profile default memory
 ```
 
-### Worked example: an operator-grade sandbox token
+### This cluster: the agent token is operator-grade (2026-11-14)
 
-A trusted sandbox can be given the whole toolbox - every action, every
-instance, every profile, every volume, a GPU, unlimited children:
+`agent` is the agent sandbox, so its token carries `actions=*`, `targets=*`,
+every profile, every volume, `--spawn-gpu`, and unlimited children:
 
 ```bash
-sudo mvm token issue devbox --all --target '*' \
-    --spawn-profile lightweight --spawn-profile standard --spawn-profile gpu \
-    --spawn-profile heavy --spawn-profile xl --spawn-gpu \
-    --spawn-volume data --spawn-volume models \
-    --max-children -1 --install
-sudo mvm token ls                       # the live row for that instance
-mvm token whoami                        # from inside the sandbox
+sudo mvm token ls | awk '$2=="agent" && $NF=="no"'   # find the live row
+sudo mvm token whoami                                 # from inside agent
 ```
 
-Matching config (an empty cap means "no cap"):
+Config side (`/etc/mvm/config.yaml`):
 
 ```yaml
 api:
   spawn:
     allowed_profiles: [lightweight, standard, heavy, gpu, xl]
-    max_children_cap: 0
-    max_cores: 0
-    max_memory_mb: 0
+    max_children_cap: 0     # 0 = the token's own --max-children is the only limit
+    max_cores: 0            # 0 = no cap
+    max_memory_mb: 0        # 0 = no cap
     allow_gpu: true
-    allowed_volumes: [data, models]
+    allowed_volumes: [apps, dev, audio, images, llm,
+                      data, obs, pipeline, models]
     name_prefix: true
 ```
 
-`name_prefix: true` keeps children named `<parent>-*`; it is a tidiness rule,
-not a security one.
+`name_prefix: true` keeps children named `agent-*`; it is a tidiness rule, not a
+security one.
 
-> A token with `volumes` (or `targets '*'`) can move a host volume:
-> `mvm volume attach` on a volume that is already mounted elsewhere detaches it
-> there first. Use `--shared` when several guests should see the same
-> directory, and keep read-write data volumes away from volatile workloads.
+> A `targets='*'` / `volumes` token can move a host volume: `mvm volume attach`
+> on a volume that is already mounted elsewhere **detaches it there first**. In
+> this cluster `models` is mounted in `agent-models` and `agent-tts` and
+> `data` in `news` - attach those with `--shared` (or not at all) from agent.
 
+Registered volumes must live under `volumes_root` or one of
+`volumes_extra_roots`. Directories outside `volumes_root` (for example a data
+disk such as `/mnt/data`) are never chowned by mvm and are never deleted by
+`mvm volume remove`; they only lose their registration.
+
+```bash
+mvm volume adopt /mnt/data/models --name models   # needs volumes_extra_roots: [/mnt/data]
+mvm create demo-gpu --profile gpu --volume models:/models   # operator path
+```
+
+### Why the API listens on the bridge
+
+Containers cannot reach `127.0.0.1`, so `api.agent_host` adds a second
+listener on the bridge address with the same token checks:
+
+```yaml
+api:
+  host: 127.0.0.1          # host + tailnet proxy
+  agent_host: 192.0.2.9 # containers reach this one
+```
+
+Both listeners share the same handler; the admin token still only lives on the
+host, and the tailnet proxy keeps pointing at the loopback listener.
+
+> `mvm-api.service` must run with `UMask=0022`, not `0077`. Proxmox extracts an
+> unprivileged rootfs as the mapped uid, so with `0077` the `/var/lib/lxc/<vmid>`
+> directory is created unreadable and `pct create` fails with
+> `tar: ... Cannot open: Permission denied`.
 
 ## Cua Spaces
 
@@ -860,8 +928,9 @@ ports:
 * **State drift** — cached `state` differs from live status; `--fix` refreshes.
 * **Node drift** — the guest moved to another node; `--fix` updates the recorded
   node.
-* **Stale GPU leases** — instance vanished or moved to another node than the
-  leased GPU; `--fix` releases them.
+* **Stale GPU leases** — instance vanished, moved to another node than the
+  leased GPU, or is stopped while still holding a lease (the lease follows the
+  running state); `--fix` releases them.
 * **Stale volume attachments** — instance vanished; rows are dropped only when
   the instance is gone from the database entirely.
 * **Missing volume directories** — DB volume whose directory is gone (checked

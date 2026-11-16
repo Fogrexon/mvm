@@ -351,3 +351,25 @@ journalctl -u mvm-panel -n 100
 - Never commit `/etc/mvm/token`, `/etc/mvm/providers/*.token` or your real
   `config.yaml` — `.gitignore` already excludes `*.token`, `*.db` and
   `config.yaml`.
+
+---
+
+## 14. Using mvm as a library (other machines)
+
+The package is `pip`-installable and importable on any Python 3.10+ machine,
+not just a Proxmox node:
+
+```bash
+pip install /opt/mvm              # console scripts: mvm, mvm-panel
+python -c 'import mvm; print(mvm.__version__)'
+```
+
+Configuration and the SQLite registry resolve per-user when `/etc/mvm` is not
+available (`$XDG_CONFIG_HOME/mvm/config.yaml`, `$XDG_DATA_HOME/mvm/mvm.db`), so
+`import mvm` works on a laptop with no root and no setup. Operations that
+actually mutate infrastructure still have to run on a node — use
+`mvm.providers` from elsewhere.
+
+See [`docs/library.md`](docs/library.md) for the API: the public objects
+(`Database`, `Provisioner`, `Volumes`, `Pve`, `ProviderRegistry`), the lazy
+submodule layout, and the embedded API/panel entry points.
