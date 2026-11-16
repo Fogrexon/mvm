@@ -112,7 +112,9 @@ jobs:
           assert not [n for n in web if '.bak-' in n], 'backup file shipped in wheel'
           print(w, 'ok:', len(web), 'web assets')
           "
-          python -m venv /tmp/inst && /tmp/inst/bin/pip install --no-deps dist/*.whl
+          # Install with dependencies: mvm's only one (PyYAML) must be pulled in,
+          # otherwise the console script cannot even import the package.
+          python -m venv /tmp/inst && /tmp/inst/bin/pip install dist/*.whl
           /tmp/inst/bin/mvm --version
           /tmp/inst/bin/mvm-panel --help > /dev/null
           # Run from outside the checkout: otherwise `.` shadows the installed
