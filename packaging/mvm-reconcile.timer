@@ -1,0 +1,11 @@
+[Unit]
+Description=Periodic mvm reconcile --fix
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=5min
+AccuracySec=30s
+Unit=mvm-reconcile.service
+
+[Install]
+WantedBy=timers.target

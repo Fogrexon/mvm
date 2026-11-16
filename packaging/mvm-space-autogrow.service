@@ -1,0 +1,8 @@
+[Unit]
+Description=mvm Cua Space autogrow (grow Spaces that run low on free disk)
+After=mvm-api.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/mvm space autogrow
+Nice=5

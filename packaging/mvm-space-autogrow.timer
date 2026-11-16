@@ -1,0 +1,11 @@
+[Unit]
+Description=Run mvm Cua Space autogrow every 15 minutes
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=15min
+AccuracySec=30s
+Unit=mvm-space-autogrow.service
+
+[Install]
+WantedBy=timers.target

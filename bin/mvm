@@ -1,6 +1,14 @@
 #!/bin/sh
-# Thin wrapper for the mvm control plane CLI.
-# The package lives in /opt/mvm and requires no installation step.
+# Thin wrapper for the mvm control plane CLI (installed by deploy.sh).
+# The package lives in /opt/mvm and needs no pip install.
 PYTHONPATH="/opt/mvm${PYTHONPATH:+:$PYTHONPATH}"
 export PYTHONPATH
+
+# Only pin the config when a readable one exists, so a non-root user still gets
+# the per-user fallback ($XDG_CONFIG_HOME/mvm/config.yaml).
+if [ -z "${MVM_CONFIG:-}" ] && [ -r /etc/mvm/config.yaml ]; then
+    MVM_CONFIG=/etc/mvm/config.yaml
+    export MVM_CONFIG
+fi
+
 exec python3 -m mvm "$@"
