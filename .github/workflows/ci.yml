@@ -130,7 +130,10 @@ jobs:
       - name: No secrets committed
         run: |
           set -eu
-          if git grep -nIE 'gho_[A-Za-z0-9]{20,}|github_pat_|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----' -- . ; then
+          # Exclude .github: this file contains the pattern itself, so scanning
+          # it would always match.  Only tracked files are searched.
+          if git grep -nIE 'gho_[A-Za-z0-9]{20,}|github_pat_|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----' \
+                     -- . ':!.github' ; then
             echo "::error::potential secret detected in repository"
             exit 1
           fi
