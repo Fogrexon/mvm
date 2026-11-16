@@ -212,6 +212,13 @@ class Reconciler:
                     f"instance moved to node {self._node_of(inst)}"
                     f" but the GPU lease is on {lease_node}"
                 )
+            elif str(live.get(int(inst["vmid"]), {}).get("status") or "") == "stopped":
+                # The lease follows the running state (see Provisioner.stop):
+                # a stopped guest holding a GPU blocks every other GPU pod.
+                reason = (
+                    f"instance {lease['instance']} is stopped but still holds"
+                    " the GPU lease"
+                )
             if not reason:
                 continue
             report["stale_gpu_leases"].append({**lease, "reason": reason})

@@ -34,7 +34,7 @@ import subprocess
 from typing import Any
 
 from .config import volumes_settings
-from .db import Database
+from .db import Database, DbError
 from .pve import Pve, PveError, shell_join
 
 _NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
@@ -368,6 +368,35 @@ class Volumes:
                 return f"mp{index}"
         raise VolumeError(f"container {vmid} on {node} has no free mount point (mp0..mp31)")
 
+    def _reacquire_gpu_lease(self, inst: dict[str, Any]) -> str | None:
+        """Take back the GPU lease that an auto-stop released.
+
+        The lease follows the *running* state (see Provisioner.stop).  A
+        stop/apply/start cycle must therefore give the lease back on the stop
+        and take it again before booting, exactly like Provisioner.start().
+        """
+        gpu_id = str(inst.get("gpu_id") or "")
+        if not gpu_id:
+            return None
+        name = str(inst["name"])
+        lease = self.db.get_lease(gpu_id)
+        if lease is not None:
+            if str(lease.get("instance")) == name:
+                return gpu_id
+            raise VolumeError(
+                f"cannot restart {name}: GPU {gpu_id} is leased to"
+                f" {lease['instance']} (since {lease.get('acquired_at')});"
+                " stop or destroy that instance first"
+            )
+        try:
+            self.db.acquire_lease(gpu_id, name, str(inst.get("gpu_mode") or "exclusive"))
+        except DbError as exc:
+            raise VolumeError(f"cannot restart {name}: {exc}") from exc
+        self.db.record_op(
+            "gpu.lease.acquire", gpu_id, "ok", f"instance={name} (on auto-start)"
+        )
+        return gpu_id
+
     def _cycle(self, inst: dict[str, Any], *, what: str, apply, rollback,
                no_restart: bool) -> dict[str, Any]:
         """Run apply() on the container, cycling it if it is running."""
@@ -391,8 +420,18 @@ class Volumes:
             )
         self.pve.stop(node, vmid)
         self.db.update_instance_state(inst["name"], "stopped")
+        # A stopped guest cannot use the GPU: hand the lease back, start()
+        # takes it again before booting (same rule as Provisioner.stop/start).
+        released = self.db.release_leases_for_instance(inst["name"])
+        if released:
+            self.db.record_op(
+                "gpu.lease.release", inst["name"], "ok",
+                f"released on auto-stop for {what} ({released} lease(s))",
+            )
         self.db.record_op(
-            "instance.stop", inst["name"], "ok", f"auto-stop on {node} for {what}"
+            "instance.stop", inst["name"], "ok",
+            f"auto-stop on {node} for {what}"
+            + (f" gpu_leases_released={released}" if released else ""),
         )
         try:
             apply()
@@ -400,14 +439,17 @@ class Volumes:
             # Config was not changed (or the call failed atomically): bring the
             # container back up before propagating the error.
             try:
+                self._reacquire_gpu_lease(inst)
                 self.pve.start(node, vmid)
                 self.db.update_instance_state(inst["name"], "running")
-            except PveError:
+            except (PveError, VolumeError):
                 pass
             raise
+        self._reacquire_gpu_lease(inst)
         try:
             self.pve.start(node, vmid)
         except PveError as start_exc:
+            self.db.release_leases_for_instance(inst["name"])
             try:
                 rollback()
             except Exception as rollback_exc:  # noqa: BLE001
@@ -417,8 +459,9 @@ class Volumes:
                     " is left stopped and needs manual attention"
                 ) from start_exc
             try:
+                self._reacquire_gpu_lease(inst)
                 self.pve.start(node, vmid)
-            except PveError as second_exc:
+            except (PveError, VolumeError) as second_exc:
                 raise VolumeError(
                     f"{what}: {inst['name']} failed to start ({start_exc}); config"
                     f" was rolled back but the restart also failed ({second_exc})"

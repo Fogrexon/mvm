@@ -10,6 +10,7 @@ import {
   bytes,
   clamp,
   duration,
+  heatColor,
   num,
   pct,
   ratio,
@@ -156,6 +157,157 @@ function leaseForGpu(gpu) {
   return match && match.lease ? match.lease : null;
 }
 
+/* -- pod yard -------------------------------------------------------------
+ * One dock per node, one tile per pod. The tile encodes instead of explaining:
+ * the tile's colour and its top bar are CPU load on the shared heat ramp, the
+ * violet bar is memory held and the amber hairline is disk held. Numbers,
+ * uptime and traffic stay in the tooltip, so the yard reads at a glance.
+ */
+
+function liveOf(row) {
+  return row && row.live && typeof row.live === "object" ? row.live : {};
+}
+
+function hasGpu(row) {
+  if (!row) return false;
+  if (row.gpu_id || row.gpu_lease) return true;
+  return Boolean(row.gpu && row.gpu !== "-");
+}
+
+function buildPodBar(kind) {
+  const fill = el("span", { class: "pod-fill" });
+  const bar = el("div", { class: `pod-bar pod-bar-${kind}` }, [fill]);
+  return { bar, fill };
+}
+
+function buildPod() {
+  const name = el("span", { class: "pod-name" });
+  const flag = el("span", { class: "pod-flag" });
+  const meta = el("p", { class: "pod-meta" });
+  const bars = {
+    cpu: buildPodBar("cpu"),
+    mem: buildPodBar("mem"),
+    disk: buildPodBar("disk"),
+  };
+  const pod = el("a", { class: "pod pod-enter", href: "#/instances", dataset: { state: "unknown" } }, [
+    el("header", { class: "pod-head" }, [el("span", { class: "pod-light" }), name, flag]),
+    el("div", { class: "pod-bars" }, [bars.cpu.bar, bars.mem.bar, bars.disk.bar]),
+    meta,
+  ]);
+  pod.__refs = { name, flag, meta, bars };
+  pod.addEventListener("animationend", (event) => {
+    if (event.target === pod) pod.classList.remove("pod-enter");
+  });
+  return pod;
+}
+
+function paintPod(pod, row) {
+  const refs = pod.__refs;
+  const live = liveOf(row);
+  const stateName = String(row.state || live.status || "unknown").toLowerCase();
+  const name = row.name || live.name || `#${row.vmid ?? "?"}`;
+  pod.dataset.state = stateName;
+  setText(refs.name, name);
+  pod.href = `#/instances?q=${encodeURIComponent(name)}`;
+
+  // Proxmox reports a fraction of one core, so 100 % == one core pinned and a
+  // four-core container can legitimately read past 100 %.
+  const cpu = Math.max(0, Number(live.cpu) || 0);
+  const cpuPercent = cpu * 100;
+  const cpuFill = cpu > 0 ? Math.max(1.5, clamp(cpu) * 100) : 0;
+  const heat = heatColor(cpu, { alpha: 1, floor: 0.04 });
+  // Tint = CPU load. The sqrt keeps a 2 % pod visibly cooler than a 60 % one
+  // instead of letting both disappear into the surface.
+  pod.style.setProperty(
+    "--pod-heat",
+    heatColor(cpu, { alpha: 0.1 + 0.45 * Math.sqrt(clamp(cpu)) }),
+  );
+  pod.style.setProperty("--pod-cpu", heat);
+  refs.bars.cpu.fill.style.width = `${cpuFill.toFixed(2)}%`;
+
+  const memFraction = ratio(live.mem, live.maxmem);
+  refs.bars.mem.fill.style.width = `${(memFraction * 100).toFixed(2)}%`;
+  const diskFraction = ratio(live.disk, live.maxdisk);
+  refs.bars.disk.fill.style.width = `${(diskFraction * 100).toFixed(2)}%`;
+
+  const cores = Number(live.maxcpu) || null;
+  const memTotal = Number(live.maxmem) || null;
+  setText(
+    refs.meta,
+    [cores ? `${cores}c` : null, memTotal ? bytes(memTotal) : null, row.vmid ? `#${row.vmid}` : null]
+      .filter(Boolean)
+      .join(" · "),
+  );
+
+  const gpu = hasGpu(row);
+  pod.classList.toggle("has-gpu", gpu);
+  refs.flag.replaceChildren();
+  if (gpu) {
+    const lease = row.gpu_lease || {};
+    refs.flag.title = lease.instance
+      ? `GPU lease: ${lease.gpu_id || row.gpu_id || "gpu"} → ${lease.instance}`
+      : `GPU attached: ${row.gpu_id || "gpu"}`;
+    refs.flag.append(icon("bolt"));
+  } else {
+    refs.flag.removeAttribute("title");
+  }
+
+  const detail = [
+    `${name} · ${row.profile || "custom"} · ${stateName}`,
+    row.vmid ? `vmid ${row.vmid}` : null,
+    cores ? `${cores} cores` : null,
+    `cpu ${cpuPercent.toFixed(1)}% of one core`,
+    memTotal ? `mem ${bytes(live.mem)} / ${bytes(memTotal)}` : null,
+    Number(live.maxdisk) ? `disk ${bytes(live.disk)} / ${bytes(live.maxdisk)}` : null,
+    stateName === "running" && Number(live.uptime) ? `up ${duration(live.uptime)}` : null,
+    Number(live.netin) || Number(live.netout)
+      ? `net ${bytes(live.netin)} in / ${bytes(live.netout)} out`
+      : null,
+    row.ip || null,
+    gpu ? "GPU attached" : null,
+  ].filter(Boolean);
+  pod.title = detail.join("\n");
+  pod.setAttribute("aria-label", `${detail[0]} — open in instances`);
+}
+
+function buildDock() {
+  const pods = el("div", { class: "dock-pods" });
+  const name = el("span", { class: "dock-name" });
+  const count = el("span", { class: "dock-count" });
+  const head = el("header", { class: "dock-head" }, [icon("node", "dock-icon"), name, count]);
+  const dock = el("section", { class: "dock" }, [head, pods]);
+  dock.__refs = { pods, name, count, head };
+  return dock;
+}
+
+function paintDock(dock, group) {
+  const refs = dock.__refs;
+  setText(refs.name, group.node);
+  const running = group.pods.filter((row) => String(row.state).toLowerCase() === "running").length;
+  setText(refs.count, `${running}/${group.pods.length}`);
+
+  // Node totals live in the dock's tooltip; the tiles below already show the
+  // per-pod truth, so the header stays quiet.
+  let cpu = 0;
+  let mem = 0;
+  let maxmem = 0;
+  for (const row of group.pods) {
+    const live = liveOf(row);
+    cpu += Math.max(0, Number(live.cpu) || 0);
+    mem += Number(live.mem) || 0;
+    maxmem += Number(live.maxmem) || 0;
+  }
+  refs.head.title = `${cpu.toFixed(2)} cores busy · ${bytes(mem)}`
+    + (maxmem ? ` / ${bytes(maxmem)}` : "")
+    + ` across ${group.pods.length} pods`;
+
+  reconcile(refs.pods, group.pods, {
+    key: (row) => row.name,
+    create: () => buildPod(),
+    update: (node, row) => paintPod(node, row),
+  });
+}
+
 /* -- view ----------------------------------------------------------------- */
 export const overviewView = {
   mounted: false,
@@ -189,6 +341,8 @@ export const overviewView = {
     this.gpuContainer = root.querySelector('[data-slot="gpus"]');
     this.activityContainer = root.querySelector('[data-slot="activity"]');
     this.gpuMode = root.querySelector('[data-slot="gpu-mode"]');
+    this.fleetContainer = root.querySelector('[data-slot="fleet"]');
+    this.fleetHint = root.querySelector('[data-slot="fleet-hint"]');
     this.actions = root.querySelector('[data-slot="overview-actions"]');
     this.update();
   },
@@ -197,6 +351,7 @@ export const overviewView = {
     if (!this.root) return;
     this.renderChrome();
     this.renderMetrics();
+    this.renderFleet();
     this.renderNodes();
     this.renderGpus();
     this.renderActivity();
@@ -254,6 +409,42 @@ export const overviewView = {
     }
   },
 
+  renderFleet() {
+    const rows = instanceRows();
+    const groups = new Map();
+    for (const row of rows) {
+      const node = row.node || "unassigned";
+      if (!groups.has(node)) groups.set(node, []);
+      groups.get(node).push(row);
+    }
+    const docks = [...groups.entries()]
+      .map(([node, pods]) => ({
+        node,
+        pods: pods.slice().sort((a, b) => String(a.name).localeCompare(String(b.name))),
+      }))
+      .sort((a, b) => String(a.node).localeCompare(String(b.node)));
+    const running = rows.filter((row) => String(row.state).toLowerCase() === "running").length;
+    setText(
+      this.fleetHint,
+      docks.length ? `${num(rows.length)} pods · ${running} running · ${docks.length} node${docks.length === 1 ? "" : "s"}` : "",
+    );
+    if (!this.fleetContainer) return;
+    if (!docks.length) {
+      this.fleetContainer.replaceChildren(
+        el("p", { class: "preview-empty", text: "No pods yet — create one and watch it land here." }),
+      );
+      return;
+    }
+    if (this.fleetContainer.querySelector(".preview-empty")) {
+      this.fleetContainer.replaceChildren();
+    }
+    reconcile(this.fleetContainer, docks, {
+      key: (dock) => dock.node,
+      create: () => buildDock(),
+      update: (node, dock) => paintDock(node, dock),
+    });
+  },
+
   renderNodes() {
     const payload = state.nodes;
     const nodes = payload && Array.isArray(payload.nodes) ? payload.nodes : [];
@@ -302,9 +493,11 @@ export const overviewView = {
     // CPU / RAM / rootfs rings.
     const cpuFraction = clamp(node.cpu);
     setRing(refs.cpu.__circle, cpuFraction);
+    // The CPU ring wears the heat ramp, so "how red" reads as "how loaded".
+    refs.cpu.__circle.style.stroke = heatColor(cpuFraction, { alpha: 1, floor: 0.06 });
     animateNumber(refs.cpu.__number, cpuFraction * 100, (v) => `${v.toFixed(v < 10 ? 1 : 0)}%`);
     setText(refs.cpu.__sub, `${num(node.maxcpu || 0)} cores`);
-    refs.cpu.dataset.tone = toneFor(cpuFraction) || "cpu";
+    refs.cpu.dataset.tone = "cpu";
 
     const memFraction = ratio(node.mem, node.maxmem);
     setRing(refs.mem.__circle, memFraction);

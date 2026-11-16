@@ -20,6 +20,7 @@ import { el, toast } from "./ui.js";
 import { relTime, setText } from "./format.js";
 import { demoProviders, isDemo } from "./demo.js";
 import { overviewView } from "./views/overview.js";
+import { cpuView } from "./views/cpu.js";
 import { instancesView } from "./views/instances.js";
 import { volumesView } from "./views/volumes.js";
 import { spacesView } from "./views/spaces.js";
@@ -34,6 +35,7 @@ const PROVIDERS_MAX_AGE = 30000;
 
 const VIEWS = {
   overview: overviewView,
+  cpu: cpuView,
   instances: instancesView,
   spaces: spacesView,
   images: imagesView,
@@ -46,6 +48,10 @@ const VIEWS = {
 const LOADERS = {
   health: () => api.get("health", { timeout: 30000 }),
   nodes: () => api.get("nodes", { timeout: 45000 }),
+  // The CPU view only needs the rolling series on arrival; afterwards it keeps
+  // its own copy and asks for the newest sample alone (a 30 KB payload a second
+  // over a tailnet is not free).
+  cpu: () => api.get(state.cpuWantHistory ? "cpu" : "cpu?history=0", { timeout: 15000 }),
   gpus: () => api.get("gpus", { timeout: 45000 }),
   guests: () => api.get("guests", { timeout: 45000 }),
   instances: () => api.get("instances", { timeout: 45000 }),
@@ -156,7 +162,11 @@ function schedulePoll(immediate) {
     void runTick(false);
   };
   if (immediate) run();
-  pollTimer = window.setInterval(run, FAST_MS);
+  // A view may ask for a faster cadence (the CPU view draws at 1 Hz); its own
+  // endpoints carry a matching maxAgeMs, so the slow ones keep their budget.
+  const view = VIEWS[activeName];
+  const interval = (view && view.tickMs) || FAST_MS;
+  pollTimer = window.setInterval(run, interval);
 }
 
 async function runTick(force = false) {
@@ -273,6 +283,13 @@ function routeName() {
   return Object.prototype.hasOwnProperty.call(VIEWS, hash) ? hash : "overview";
 }
 
+/** `#/instances?q=agent` -> URLSearchParams("q=agent"); views opt in via applyQuery. */
+function routeQuery() {
+  const hash = window.location.hash.replace(/^#\/?/, "");
+  const index = hash.indexOf("?");
+  return new URLSearchParams(index === -1 ? "" : hash.slice(index + 1));
+}
+
 function applyRoute(name, { initial = false } = {}) {
   activeName = name;
   activeView = VIEWS[name];
@@ -292,6 +309,10 @@ function applyRoute(name, { initial = false } = {}) {
   }
   if (activeView && typeof activeView.activate === "function") activeView.activate();
   if (activeView && typeof activeView.update === "function") activeView.update();
+  // Deep links: the pod yard hands the fleet table `?q=<pod>`.
+  if (activeView && typeof activeView.applyQuery === "function") {
+    activeView.applyQuery(routeQuery());
+  }
 
   document.title = name === "overview" ? "mvm · mission control" : `mvm · ${name}`;
 

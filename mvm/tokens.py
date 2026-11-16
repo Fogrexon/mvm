@@ -57,7 +57,7 @@ KNOWN_ACTIONS = (
 )
 
 # ``*`` grants every action, including actions added in a later release.  It is
-# meant for a single operator-trusted sandbox, not for every guest.
+# meant for a single operator-trusted sandbox (agent), not for every guest.
 WILDCARD = "*"
 
 DEFAULT_ACTIONS = ("inspect", "exec", "start", "stop", "restart", "logs")
@@ -135,9 +135,14 @@ def normalise_actions(actions: Any) -> list[str]:
 class Principal:
     """Who is calling. ``admin`` is the host token; otherwise an agent token."""
 
-    def __init__(self, *, admin: bool, token: dict[str, Any] | None = None):
+    def __init__(self, *, admin: bool, token: dict[str, Any] | None = None,
+                 family: Any = None):
         self.admin = admin
         self.token = token or {}
+        #: Every token id that ever belonged to this sandbox (``instance``),
+        #: revoked ones included.  A sandbox keeps ownership of the children it
+        #: created even after its agent token is rotated.
+        self.family = {int(item) for item in (family or ())}
         self.instance = str(self.token.get("instance") or "")
         self.token_id = int(self.token.get("id") or 0)
         self.actions = {
@@ -145,6 +150,13 @@ class Principal:
         }
         self.targets = {
             part for part in str(self.token.get("targets") or "").split(",") if part
+        }
+        #: Instances whose files/commands this token may use, without gaining
+        #: any power or lifecycle rights over them (files are read/written
+        #: through ``exec``).
+        self.exec_targets = {
+            part for part in str(self.token.get("exec_targets") or "").split(",")
+            if part
         }
         self.spawn_profiles = [
             part for part in str(self.token.get("spawn_profiles") or "").split(",")
@@ -172,6 +184,7 @@ class Principal:
             "token_id": self.token_id,
             "actions": sorted(self.actions) if not self.admin else ["*"],
             "targets": sorted(self.targets),
+            "exec_targets": sorted(self.exec_targets),
             "spawn_profiles": self.spawn_profiles,
             "spawn_gpu": self.spawn_gpu,
             "spawn_volumes": self.spawn_volumes,
@@ -190,10 +203,36 @@ class Principal:
             return True
         if name == self.instance or name in self.targets:
             return True
-        return (
-            self.token_id > 0
-            and int(row.get("created_by_token") or 0) == self.token_id
-        )
+        return self.created(row)
+
+    def may_exec(self, row: dict[str, Any] | None) -> bool:
+        """Files and commands only: ``exec_targets`` plus everything it owns.
+
+        Reading/writing files inside a guest goes through ``exec``, so this is
+        the "may work inside other pods" grant.  It deliberately says nothing
+        about stop/restart/delete, which stay with :meth:`owns`.
+        """
+        if not row or self.admin:
+            return True
+        if WILDCARD in self.exec_targets:
+            return True
+        if str(row.get("name") or "") in self.exec_targets:
+            return True
+        return self.owns(row)
+
+    def created(self, row: dict[str, Any] | None) -> bool:
+        """True when a token of this sandbox created ``row``.
+
+        Ownership follows the sandbox, not one credential: rotating the agent
+        token (``mvm token issue --install``) must not orphan the pods the
+        previous token spawned.
+        """
+        if not row:
+            return False
+        creator = int(row.get("created_by_token") or 0)
+        if creator <= 0:
+            return False
+        return creator == self.token_id or creator in self.family
 
 
 def resolve(db: Any, cfg: dict[str, Any], supplied: str, admin_token: str) -> Principal | None:
@@ -213,7 +252,12 @@ def resolve(db: Any, cfg: dict[str, Any], supplied: str, admin_token: str) -> Pr
             when = None
         if when and when <= utcnow():
             return None
-    return Principal(admin=False, token=row)
+    family = {
+        int(item["id"])
+        for item in db.list_tokens(include_revoked=True)
+        if str(item.get("instance") or "") == str(row.get("instance") or "")
+    }
+    return Principal(admin=False, token=row, family=family)
 
 
 def issue(
@@ -223,6 +267,7 @@ def issue(
     actions: Any = None,
     ttl: Any = None,
     targets: Any = None,
+    exec_targets: Any = None,
     spawn_profiles: Any = None,
     spawn_gpu: bool | int | str = False,
     spawn_volumes: Any = None,
@@ -259,6 +304,16 @@ def issue(
             f"no such instance: {', '.join(unknown)}", status=404,
             code="not_found",
         )
+    if isinstance(exec_targets, str):
+        exec_list = [t.strip() for t in exec_targets.split(",") if t.strip()]
+    else:
+        exec_list = [str(t) for t in (exec_targets or []) if str(t)]
+    unknown_exec = [t for t in exec_list if t != WILDCARD and not db.get_instance(t)]
+    if unknown_exec:
+        raise TokenError(
+            f"no such instance: {', '.join(unknown_exec)}", status=404,
+            code="not_found",
+        )
     if isinstance(spawn_profiles, str):
         profiles = [p.strip() for p in spawn_profiles.split(",") if p.strip()]
     else:
@@ -290,6 +345,7 @@ def issue(
         instance=instance,
         actions=",".join(action_list),
         targets=",".join(target_list),
+        exec_targets=",".join(exec_list),
         spawn_profiles=",".join(profiles),
         spawn_gpu=1 if want_gpu else 0,
         spawn_volumes=",".join(volume_list),
@@ -456,7 +512,7 @@ def authorize(
                     "a token cannot delete its own instance",
                     status=403, code="target_forbidden",
                 )
-            if int(row.get("created_by_token") or 0) != principal.token_id:
+            if not principal.created(row):
                 raise TokenError(
                     f"token for {principal.instance} did not create {target};"
                     " only its own children can be deleted",
@@ -471,6 +527,8 @@ def authorize(
                 "a token cannot stop or restart its own instance",
                 status=403, code="target_forbidden",
             )
+        if action in ("exec", "inspect") and principal.may_exec(row):
+            return
         if not principal.owns(row):
             raise TokenError(
                 f"token for {principal.instance} cannot touch {target}",
@@ -487,7 +545,7 @@ def authorize(
         if guest and row is None:
             raise TokenError(f"no such instance: {guest}", status=404,
                              code="not_found")
-        if row is not None and not principal.owns(row):
+        if row is not None and not principal.may_exec(row):
             raise TokenError(
                 f"token for {principal.instance} cannot exec in {guest}",
                 status=403, code="target_forbidden",
@@ -800,6 +858,26 @@ def constrain_token_issue(
         if not principal.owns(row):
             raise TokenError(
                 f"cannot delegate {target}: your token does not own it",
+                status=403, code="target_forbidden",
+            )
+
+    exec_targets = _split(body.get("exec_targets"))
+    for target in exec_targets:
+        if target == WILDCARD:
+            if WILDCARD not in principal.exec_targets:
+                raise TokenError(
+                    "only a token with exec targets '*' can delegate '*'",
+                    status=403, code="action_forbidden",
+                )
+            continue
+        row = db.get_instance(target)
+        if row is None:
+            raise TokenError(f"no such instance: {target}", status=404,
+                             code="not_found")
+        if not principal.may_exec(row):
+            raise TokenError(
+                f"cannot delegate file/command access to {target}:"
+                " your token cannot exec there either",
                 status=403, code="target_forbidden",
             )
 

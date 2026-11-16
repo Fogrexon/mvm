@@ -91,6 +91,16 @@ export const instancesView = {
     { name: "profiles", maxAgeMs: 30000 },
   ],
 
+  /** Deep link support: `#/instances?q=<text>` pre-fills the search box. */
+  applyQuery(params) {
+    const wanted = (params.get("q") || "").trim();
+    if (!wanted || wanted === this.query) return;
+    this.query = wanted;
+    if (this.searchInput) this.searchInput.value = wanted;
+    this.page = 1;
+    this.render();
+  },
+
   /* -- mount -------------------------------------------------------------- */
   mount(root) {
     this.root = root;

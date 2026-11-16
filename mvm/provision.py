@@ -41,7 +41,7 @@ from .config import (
     volumes_settings,
     ip_pool_settings,
 )
-from .db import Database
+from .db import Database, DbError
 from .profiles import get_profile, load_profiles
 from .pve import PCT, PVESH, Pve, PveError, shell_join
 from .volumes import VolumeError, Volumes, validate_mount_path
@@ -808,6 +808,14 @@ class Provisioner:
                 self.db.record_op(
                     "instance.start", plan["name"], "ok", f"vmid={vmid} node={node}"
                 )
+            if plan["gpu_id"] and state == "stopped":
+                # Created but not started (--no-start): the lease follows the
+                # running state, so hand the GPU back until someone starts it.
+                self.db.release_lease(plan["gpu_id"])
+                self.db.record_op(
+                    "gpu.lease.release", plan["gpu_id"], "ok",
+                    f"instance={plan['name']} created without starting",
+                )
             self.db.record_op(
                 "instance.create",
                 plan["name"],
@@ -951,19 +959,55 @@ class Provisioner:
             inst["node"] = self.default_node()
         return inst
 
+    def _reacquire_gpu_lease(self, name: str, inst: dict[str, Any]) -> str | None:
+        """Take back the GPU lease that ``stop()`` released.
+
+        The lease follows the *running* state: a stopped guest must not park a
+        GPU, otherwise one parked pod blocks every other GPU pod forever.
+        Starting therefore re-takes the lease, or refuses with a clear error
+        when someone else got it in the meantime.
+        """
+        gpu_id = str(inst.get("gpu_id") or "")
+        if not gpu_id:
+            return None
+        lease = self.db.get_lease(gpu_id)
+        if lease is not None:
+            if str(lease.get("instance")) == name:
+                return gpu_id
+            raise ProvisionError(
+                f"cannot start {name}: GPU {gpu_id} is leased to"
+                f" {lease['instance']} (since {lease.get('acquired_at')});"
+                " stop or destroy that instance first"
+            )
+        try:
+            self.db.acquire_lease(gpu_id, name, str(inst.get("gpu_mode") or "exclusive"))
+        except DbError as exc:
+            raise ProvisionError(f"cannot start {name}: {exc}") from exc
+        self.db.record_op(
+            "gpu.lease.acquire", gpu_id, "ok", f"instance={name} (on start)"
+        )
+        return gpu_id
+
     def start(self, name: str) -> dict[str, Any]:
         inst = self._owned(name)
         node, vmid = str(inst["node"]), int(inst["vmid"])
+        gpu_id = self._reacquire_gpu_lease(name, inst)
         try:
             self.pve.start(node, vmid)
         except PveError as exc:
+            if gpu_id:
+                self.db.release_lease(gpu_id)
+                self.db.record_op(
+                    "gpu.lease.release", gpu_id, "ok",
+                    f"instance={name} (start failed, lease given back)",
+                )
             self.db.record_op("instance.start", name, "failed", f"node={node} {exc}")
             raise ProvisionError(f"failed to start {name}: {exc}") from exc
         self.db.update_instance_state(name, "running")
         self.db.record_op("instance.start", name, "ok", f"vmid={vmid} node={node}")
         agent = self._provision_agent(name)
         return {"name": name, "vmid": vmid, "node": node, "state": "running",
-                "agent": agent}
+                "gpu_id": gpu_id, "agent": agent}
 
     def stop(self, name: str) -> dict[str, Any]:
         inst = self._owned(name)
@@ -974,8 +1018,20 @@ class Provisioner:
             self.db.record_op("instance.stop", name, "failed", f"node={node} {exc}")
             raise ProvisionError(f"failed to stop {name}: {exc}") from exc
         self.db.update_instance_state(name, "stopped")
-        self.db.record_op("instance.stop", name, "ok", f"vmid={vmid} node={node}")
-        return {"name": name, "vmid": vmid, "node": node, "state": "stopped"}
+        # A stopped guest cannot use the GPU, so holding the lease only blocks
+        # other instances.  start() takes it back before booting.
+        released = self.db.release_leases_for_instance(name)
+        if released:
+            self.db.record_op(
+                "gpu.lease.release", name, "ok",
+                f"released on stop ({released} lease(s)); start() re-acquires",
+            )
+        self.db.record_op(
+            "instance.stop", name, "ok",
+            f"vmid={vmid} node={node} gpu_leases_released={released}",
+        )
+        return {"name": name, "vmid": vmid, "node": node, "state": "stopped",
+                "gpu_leases_released": released}
 
     def restart(self, name: str) -> dict[str, Any]:
         inst = self._owned(name)

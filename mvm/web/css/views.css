@@ -55,7 +55,9 @@
 
 .overview-grid {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 360px;
+  /* The side column scales with the viewport instead of pinning 360px next to
+     a first column that never filled the rest. */
+  grid-template-columns: minmax(0, 1fr) clamp(340px, 22vw, 460px);
   gap: var(--pf-t--global--spacer--md);
   align-items: start;
 }
@@ -69,7 +71,9 @@
 
 .node-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  /* auto-fit, not auto-fill: a single node owns the row instead of leaving a
+     hole where a second card would have gone. */
+  grid-template-columns: repeat(auto-fit, minmax(420px, 1fr));
   gap: var(--pf-t--global--spacer--md);
   min-width: 0;
 }
@@ -158,12 +162,18 @@
   transition: stroke-dashoffset 400ms var(--transition);
 }
 
+/* Ring colours are a legend: CPU is set inline on the heat ramp, memory is
+   violet and disk is amber -- the same three encodings as the pod bars. */
 .ring[data-tone="mem"] .ring-value {
-  stroke: var(--pf-t--global--color--status--info--default);
+  stroke: #7a5bd6;
 }
 
 .ring[data-tone="disk"] .ring-value {
-  stroke: var(--pf-t--global--color--status--success--default);
+  stroke: #d79a00;
+}
+
+.storage-row .meter-fill {
+  background: #d79a00;
 }
 
 .ring[data-tone="warn"] .ring-value {
@@ -219,6 +229,46 @@
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+
+/* Wide node card: rings on the left, storages filling the rest, so one node on
+   a big screen reads like a console panel instead of a narrow strip. */
+@media (min-width: 1280px) {
+  .node-card {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    grid-template-areas:
+      "head    head"
+      "rings   storages"
+      "summary summary"
+      "gpus    gpus";
+    gap: 14px 28px;
+    align-items: start;
+  }
+
+  .node-head {
+    grid-area: head;
+  }
+
+  .node-rings {
+    grid-area: rings;
+  }
+
+  .node-summary {
+    grid-area: summary;
+  }
+
+  .storage-list {
+    grid-area: storages;
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+    align-content: start;
+    gap: 8px 20px;
+  }
+
+  .gpu-chips {
+    grid-area: gpus;
+  }
 }
 
 .storage-row {
@@ -1385,4 +1435,517 @@
 
 .pf-table-ports-chip:hover {
   text-decoration: underline;
+}
+
+/* ============================================================ pod yard ====
+   One dock per node, one tile per pod. The tile is a reading, not a sentence:
+     colour of the tile + of the top bar  = CPU load      (the panel heat ramp)
+     violet bar                           = memory held
+     amber bar                            = disk held
+     dot                                  = state, bolt = GPU
+   Numbers, uptime and traffic live in the tooltip; the face stays graphical. */
+
+.fleet {
+  margin-bottom: var(--pf-t--global--spacer--lg);
+}
+
+.fleet-docks {
+  display: grid;
+  /* auto-fit: one node owns the yard instead of sitting in the first track. */
+  grid-template-columns: repeat(auto-fit, minmax(420px, 1fr));
+  gap: var(--pf-t--global--spacer--md);
+  margin-top: var(--pf-t--global--spacer--sm);
+}
+
+.dock {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  padding: 10px 12px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--bg-secondary);
+}
+
+.dock-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.dock-icon {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  color: var(--icon-subtle);
+}
+
+.dock-name {
+  overflow: hidden;
+  font-size: 13px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dock-count {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--ink-subtle);
+  font-variant-numeric: tabular-nums;
+}
+
+.dock-pods {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(178px, 1fr));
+  gap: 8px;
+}
+
+/* -- pod tile ------------------------------------------------------------- */
+.pod {
+  --pod-heat: transparent;
+  --pod-cpu: #2a7fd4;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+  padding: 7px 9px 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background-color: var(--bg);
+  background-image: linear-gradient(var(--pod-heat), var(--pod-heat));
+  color: inherit;
+  text-decoration: none;
+  transition: border-color var(--transition), box-shadow var(--transition);
+}
+
+.pod:hover,
+.pod:focus-visible {
+  border-color: var(--line-hover);
+  box-shadow: var(--shadow-sm);
+  text-decoration: none;
+}
+
+.pod[data-state="stopped"],
+.pod[data-state="unknown"] {
+  border-style: dashed;
+}
+
+.pod-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.pod-light {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--success);
+  box-shadow: 0 0 0 3px rgba(91, 163, 82, 0.14);
+}
+
+.pod[data-state="stopped"] .pod-light,
+.pod[data-state="unknown"] .pod-light {
+  background: var(--ink-disabled);
+  box-shadow: none;
+}
+
+.pod-name {
+  overflow: hidden;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pod-flag {
+  display: flex;
+  align-items: center;
+  margin-left: auto;
+  color: var(--ink-disabled);
+}
+
+.pod-flag .icon {
+  width: 12px;
+  height: 12px;
+}
+
+.pod.has-gpu .pod-flag {
+  color: var(--pf-t--global--color--status--warning--default);
+}
+
+.pod-bars {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.pod-bar {
+  height: 7px;
+  border-radius: var(--radius-pill);
+  overflow: hidden;
+  background: var(--pf-t--global--background--color--disabled--default);
+}
+
+.pod-bar-mem {
+  height: 4px;
+}
+
+.pod-bar-disk {
+  height: 2px;
+}
+
+.pod-fill {
+  display: block;
+  width: 0;
+  height: 100%;
+  border-radius: inherit;
+  transition: width 320ms var(--transition), background-color 320ms var(--transition);
+}
+
+.pod-bar-cpu .pod-fill {
+  background: var(--pod-cpu);
+}
+
+.pod-bar-mem .pod-fill {
+  background: var(--core-system, #7a5bd6);
+}
+
+.pod-bar-disk .pod-fill {
+  background: var(--core-irq, #d79a00);
+}
+
+.pod-meta {
+  overflow: hidden;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--ink-subtle);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* New pods fade/slide in once; no idle motion. */
+@keyframes pod-in {
+  from { opacity: 0; transform: translateY(8px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+.pod-enter {
+  animation: pod-in 0.25s ease-out both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pod-enter {
+    animation: none;
+  }
+  .pod-fill {
+    transition: none;
+  }
+}
+
+@media (max-width: 760px) {
+  .fleet-docks {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .dock-pods {
+    grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  }
+}
+
+/* ================================================================== cpu ===
+   Per-core view: the core wall, the scrolling heatmap and the aggregate line.
+   Segment colours are mid-tone on purpose so they read on both the light and
+   the dark theme without a second palette. */
+
+.core-wall {
+  --core-user: #2a7fd4;
+  --core-system: #7a5bd6;
+  --core-irq: #d79a00;
+  --core-disk: #c9502a;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(158px, 1fr));
+  gap: 8px;
+}
+
+.core {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 7px 9px 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--bg-secondary);
+  transition: border-color var(--transition), box-shadow var(--transition);
+}
+
+.core[data-tone="warn"] {
+  border-color: #d79a00;
+}
+
+.core[data-tone="danger"] {
+  border-color: #c9502a;
+  box-shadow: inset 0 0 0 1px rgba(201, 80, 42, 0.35);
+}
+
+.core-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.core-id {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  color: var(--ink-subtle);
+}
+
+.core-id::before {
+  content: "cpu";
+  margin-right: 2px;
+  font-weight: 500;
+  opacity: 0.55;
+}
+
+.core-pct {
+  font-family: var(--font-mono);
+  font-size: 14px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.core-bar {
+  display: flex;
+  height: 7px;
+  border-radius: var(--radius-pill);
+  overflow: hidden;
+  background: var(--pf-t--global--background--color--disabled--default);
+}
+
+.core-seg {
+  flex: 0 0 auto;
+  width: 0;
+  height: 100%;
+  transition: width 320ms var(--transition);
+}
+
+.core-seg-user {
+  background: var(--core-user);
+}
+
+.core-seg-system {
+  background: var(--core-system);
+}
+
+.core-seg-irq {
+  background: var(--core-irq);
+}
+
+.core-seg-iowait {
+  background: var(--core-disk);
+}
+
+.core-foot {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--ink-subtle);
+}
+
+.core-freq {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.core-proc {
+  max-width: 9ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink);
+}
+
+.cpu-wall-meta {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.cpu-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 11px;
+  color: var(--ink-subtle);
+}
+
+.cpu-legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.cpu-legend i {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+}
+
+.cpu-legend-user {
+  background: var(--core-user, #2a7fd4);
+}
+
+.cpu-legend-system {
+  background: var(--core-system, #7a5bd6);
+}
+
+.cpu-legend-irq {
+  background: var(--core-irq, #d79a00);
+}
+
+.cpu-legend-iowait {
+  background: var(--core-disk, #c9502a);
+}
+
+.cpu-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 380px;
+  gap: var(--pf-t--global--spacer--md);
+  align-items: start;
+  margin-bottom: var(--pf-t--global--spacer--md);
+}
+
+.cpu-heatmap {
+  display: block;
+  width: 100%;
+  height: 272px;
+  border-radius: var(--radius);
+}
+
+.cpu-total {
+  display: block;
+  width: 100%;
+  height: 132px;
+}
+
+.cpu-procs {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: 272px;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.cpu-proc {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.cpu-proc-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: var(--font-size-sm);
+}
+
+.cpu-proc-name {
+  overflow: hidden;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cpu-proc-value {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-subtle);
+}
+
+.cpu-proc-bar {
+  height: 5px;
+  border-radius: var(--radius-pill);
+  overflow: hidden;
+  background: var(--pf-t--global--background--color--disabled--default);
+}
+
+.cpu-proc-fill {
+  width: 0;
+  height: 100%;
+  background: var(--core-user, #2a7fd4);
+  transition: width 320ms var(--transition);
+}
+
+.cpu-proc-fill[data-tone="warn"] {
+  background: var(--core-irq, #d79a00);
+}
+
+.cpu-proc-fill[data-tone="danger"] {
+  background: var(--core-disk, #c9502a);
+}
+
+.cpu-proc-foot {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  color: var(--ink-subtle);
+}
+
+.cpu-proc-core {
+  margin-top: 1px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  opacity: 0.9;
+}
+
+.cpu-proc-foot .chip {
+  padding: 0 6px;
+  font-size: 10.5px;
+}
+
+.cpu-proc-empty {
+  padding: 12px 0;
+  font-size: var(--font-size-sm);
+  color: var(--ink-subtle);
+}
+
+@media (max-width: 1200px) {
+  .cpu-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .cpu-procs {
+    max-height: 240px;
+  }
+}
+
+@media (max-width: 760px) {
+  .core-wall {
+    grid-template-columns: repeat(auto-fill, minmax(132px, 1fr));
+  }
+  .cpu-legend {
+    display: none;
+  }
+  .cpu-heatmap {
+    height: 220px;
+  }
 }

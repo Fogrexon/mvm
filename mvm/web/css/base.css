@@ -90,7 +90,9 @@
   --font-size-sm: 14px;
   --font-size-xs: 12px;
   --line-height: 1.5;
-  --maxw: 1640px;
+  /* Wide monitors are the normal case here and the dashboard is cards, so
+     let the shell breathe instead of stopping at a laptop width. */
+  --maxw: 2320px;
   --gutter: clamp(16px, 2.2vw, 32px);
   --sidebar-w: 244px;
   --transition: 150ms cubic-bezier(0.4, 0, 0.2, 1);
@@ -261,10 +263,13 @@ samp {
 }
 
 @media (prefers-color-scheme: dark) {
+  /* The masthead stays a dark bar in both themes: its chips, link state and
+     icon button are drawn for a dark surface, so flipping --inverse here only
+     made the brand, the state pill and the refresh icon disappear. */
   .masthead {
-    color: var(--pf-t--global--text--color--inverse);
-    background: var(--inverse);
-    border-bottom-color: var(--line);
+    color: #f0f0f0;
+    background: #151515;
+    border-bottom-color: #292929;
   }
 }
 
@@ -321,7 +326,7 @@ samp {
 
 @media (prefers-color-scheme: dark) {
   .brand-sub {
-    color: var(--pf-t--global--text--color--subtle);
+    color: rgba(255, 255, 255, 0.72);
   }
 }
 

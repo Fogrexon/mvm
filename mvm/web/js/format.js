@@ -154,6 +154,52 @@ export function setMeter(fill, fraction) {
   fill.style.width = `${(clamp(fraction) * 100).toFixed(2)}%`;
 }
 
+/* -- heat ramp -------------------------------------------------------------
+ * One colour scale for "how busy": brand blue at idle, teal, amber, red at
+ * saturation. The CPU heatmap, the core wall and every per-pod meter use it, so
+ * a colour means the same thing everywhere on the panel.
+ */
+const HEAT_STOPS = [
+  [0.0, [0, 102, 204]],
+  [0.3, [0, 168, 190]],
+  [0.55, [232, 182, 0]],
+  [0.8, [222, 82, 20]],
+  [1.0, [176, 0, 32]],
+];
+
+export function heatRgb(fraction) {
+  const t = clamp(fraction);
+  let lower = HEAT_STOPS[0];
+  let upper = HEAT_STOPS[HEAT_STOPS.length - 1];
+  for (let index = 1; index < HEAT_STOPS.length; index += 1) {
+    if (t <= HEAT_STOPS[index][0]) {
+      lower = HEAT_STOPS[index - 1];
+      upper = HEAT_STOPS[index];
+      break;
+    }
+  }
+  const span = upper[0] - lower[0] || 1;
+  const ratio = clamp((t - lower[0]) / span);
+  return lower[1].map((channel, index) =>
+    Math.round(channel + (upper[1][index] - channel) * ratio),
+  );
+}
+
+/**
+ * Heat colour for a 0..1 fraction.
+ *
+ * `alpha` defaults to the heatmap ramp (idle fades into the surface). Pass a
+ * number for solid fills, and `floor` to keep a low-but-real value visible.
+ */
+export function heatColor(fraction, { alpha = null, floor = 0 } = {}) {
+  const t = clamp(Math.max(Number(fraction) || 0, floor));
+  const [r, g, b] = heatRgb(t);
+  const a = alpha === null ? (t <= 0.005 ? 0 : 0.05 + 0.95 * Math.pow(t, 0.85)) : alpha;
+  return a === 1
+    ? `rgb(${r}, ${g}, ${b})`
+    : `rgba(${r}, ${g}, ${b}, ${Number(a).toFixed(3)})`;
+}
+
 export function toneFor(fraction) {
   if (fraction >= 0.9) return "danger";
   if (fraction >= 0.72) return "warn";

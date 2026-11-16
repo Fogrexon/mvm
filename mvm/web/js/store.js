@@ -7,6 +7,10 @@
 export const state = {
   health: null,
   nodes: null,
+  cpu: null,
+  // The CPU view asks for the server's rolling series once, then keeps its own
+  // copy and polls the newest sample only.
+  cpuWantHistory: true,
   gpus: null,
   guests: null,
   instances: null,
