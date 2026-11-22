@@ -85,8 +85,6 @@ export const instancesView = {
     { name: "instances", maxAgeMs: 2500 },
     { name: "health", maxAgeMs: 5000 },
     { name: "volumes", maxAgeMs: 15000 },
-    // Published ports are shown in each row's detail panel.
-    { name: "ports", maxAgeMs: 8000 },
     { name: "gpus", maxAgeMs: 20000 },
     { name: "profiles", maxAgeMs: 30000 },
   ],

@@ -90,7 +90,7 @@ class Reconciler:
             "missing_gpu_leases": [],
             "stale_volume_attachments": [],
             "missing_volume_dirs": [],
-            "port_drift": {},
+
             "fixed": [],
             "pve_error": pve_error,
             "ok": pve_error is None,
@@ -225,7 +225,7 @@ class Reconciler:
                 continue
             report["stale_gpu_leases"].append({**lease, "reason": reason})
             if fix:
-                self.db.release_lease(gpu_id)
+                self.db.release_lease(gpu_id, str(lease["instance"]))
                 self.db.record_op(
                     "gpu.lease.release",
                     gpu_id,
@@ -249,9 +249,9 @@ class Reconciler:
             guest = live.get(int(inst["vmid"]))
             if not guest or str(guest.get("status") or "") != "running":
                 continue
-            lease = self.db.get_lease(gpu_id)
-            if lease is not None and str(lease.get("instance")) == inst["name"]:
+            if self.db.has_lease(gpu_id, inst["name"]):
                 continue
+            lease = self.db.get_lease(gpu_id)
             entry = {
                 "name": inst["name"],
                 "vmid": int(inst["vmid"]),
@@ -325,17 +325,6 @@ class Reconciler:
                     {"name": volume["name"], "node": node, "path": volume["path"]}
                 )
 
-        # Published ports: DB is the intent, tailscale serve is the reality.
-        try:
-            from .ports import PortError, PortMapper
-
-            ports = PortMapper(self.cfg, self.db, self.pve)
-            report["port_drift"] = ports.drift() if ports.enabled else {}
-        except PortError as exc:
-            report["port_drift"] = {"error": str(exc), "drift": False}
-        except Exception as exc:  # noqa: BLE001 - reconcile must not fail on this
-            report["port_drift"] = {"error": str(exc), "drift": False}
-
         report["counts"].update(
             {
                 "db_only": len(report["db_only"]),
@@ -347,8 +336,6 @@ class Reconciler:
                 "missing_gpu_leases": len(report["missing_gpu_leases"]),
                 "stale_volume_attachments": len(report["stale_volume_attachments"]),
                 "missing_volume_dirs": len(report["missing_volume_dirs"]),
-                "port_drift": len(report["port_drift"].get("missing_in_serve") or [])
-                + len(report["port_drift"].get("retargeted") or []),
                 "fixed": len(report["fixed"]),
             }
         )
@@ -362,22 +349,9 @@ class Reconciler:
                 "stale_gpu_leases",
                 "stale_volume_attachments",
                 "missing_volume_dirs",
-                "port_drift",
             )
         )
         report["drift"] = bool(drift)
-        if fix and report["port_drift"].get("drift"):
-            try:
-                from .ports import PortMapper
-
-                repaired = PortMapper(self.cfg, self.db, self.pve).repair()
-                for item in repaired.get("fixed") or []:
-                    report["fixed"].append({"action": "port_repair", **item})
-                for item in repaired.get("errors") or []:
-                    report["fixed"].append({"action": "port_repair_failed", **item})
-            except Exception as exc:  # noqa: BLE001
-                report["fixed"].append({"action": "port_repair_failed",
-                                        "error": str(exc)})
         if fix:
             self.db.record_op(
                 "reconcile",

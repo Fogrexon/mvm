@@ -232,27 +232,31 @@ again (PVE cannot hot-remove a mountpoint). `--no-restart` refuses instead.
 
 ---
 
-## 7. Publishing ports on the tailnet
+## 7. Networking: pod to pod, and one way out
 
-Expose a container port on a port of this node's Tailscale address:
+Every container gets a bridged address; containers reach each other directly
+over the bridge, which covers pipelines and internal APIs. mvm does not publish
+ports, proxy traffic or touch tailscale - by design.
 
-```bash
-mvm port map demo 8080                # https://<node>.<tailnet>:10000/
-mvm port map demo 8080 --as 8443      # choose the tailnet port
-mvm port map demo 22 --transport tcp --as 12222
-mvm port ls --verify
-mvm port rm --instance demo --guest-port 8080
-mvm port sync [--fix]
+To expose something to another machine, run a **gateway container** (Caddy,
+nginx, Traefik) that terminates TLS and forwards to guest addresses, and let
+that gateway own the outward-facing address. Only the gateway is reachable from
+outside, so certificates and access control live in one place:
+
+```yaml
+# gateway pod's Caddyfile, inside the container
+app.example.com {
+    reverse_proxy 192.0.2.31:8080
+}
+api.example.com {
+    reverse_proxy 192.0.2.32:3000
+}
 ```
 
-Requires the `tailscale` binary on the host and this node joined to a tailnet.
-`https` mode gets a real certificate from Tailscale, so no local TLS setup is
-needed. Mappings are removed automatically by `mvm destroy`, and
-`mvm reconcile` reports any drift between the database and
-`tailscale serve status`.
-
-If `mvm` runs as a user that is not a Tailscale operator, set
-`ports.use_sudo: true` in the config.
+Find the current address of a pod with `mvm inspect <name> -o json` (field
+`guest_ip`), or `mvm exec <name> -- hostname -I`. When a pod is recreated with a
+new address, update the gateway config and reload it - nothing on the host has
+to change.
 
 ## 8. Web panel (optional but recommended)
 

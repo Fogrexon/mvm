@@ -463,6 +463,7 @@ def build_create_body(name: str, kwargs: dict[str, Any]) -> dict[str, Any]:
         "profile": options.get("profile"),
         "template": options.get("template"),
         "gpu": gpu_id or None,
+        "gpu_mode": options.get("gpu_mode"),
         "cores": options.get("cores"),
         "memory": options.get("memory"),
         "ip": options.get("ip"),

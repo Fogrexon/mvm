@@ -59,7 +59,6 @@ from .pve import Pve, PveError, shell_join
 from .reconcile import Reconciler
 from .spaces import SpaceError, Spaces
 from .volumes import VolumeError, Volumes
-from .ports import PortError, PortMapper
 
 
 class CliError(RuntimeError):
@@ -399,39 +398,6 @@ class ApiBackend:
             {"source": source, "name": name, "size_hint": size_hint},
         )
 
-    # -- published ports -----------------------------------------------
-    def port_map(self, instance: str, guest_port: int, *, tailnet_port=None,
-                 mode=None, path="/") -> dict[str, Any]:
-        body: dict[str, Any] = {
-            "instance": instance,
-            "guest_port": int(guest_port),
-            "path": path,
-        }
-        if tailnet_port not in (None, ""):
-            body["tailnet_port"] = int(tailnet_port)
-        if mode:
-            body["mode"] = mode
-        return self._request("POST", "/v1/ports", body, timeout=180)
-
-    def port_list(self, *, verify: bool = False) -> list[dict[str, Any]]:
-        query = "?verify=true" if verify else ""
-        return self._request("GET", f"/v1/ports{query}")["ports"]
-
-    def port_get(self, mapping_id: int) -> dict[str, Any]:
-        return self._request("GET", f"/v1/ports/{int(mapping_id)}")
-
-    def port_unmap(self, *, mapping_id=None, instance=None,
-                   guest_port=None) -> dict[str, Any]:
-        if mapping_id is not None:
-            return self._request("DELETE", f"/v1/ports/{int(mapping_id)}")
-        query = f"?instance={instance}"
-        if guest_port not in (None, ""):
-            query += f"&guest_port={int(guest_port)}"
-        return self._request("DELETE", f"/v1/ports{query}")
-
-    def port_sync(self, *, fix: bool = False) -> dict[str, Any]:
-        return self._request("POST", "/v1/ports/sync", {"fix": bool(fix)}, timeout=300)
-
     def volume_list(self) -> list[dict[str, Any]]:
         return self._request("GET", "/v1/volumes")["volumes"]
 
@@ -508,6 +474,11 @@ class ApiBackend:
 
     def token_install_cli(self, instance: str) -> dict[str, Any]:
         return self._request("POST", f"/v1/instances/{instance}/agent", {}, timeout=300)
+
+    def gpu_set_mode(self, instance: str, mode: str) -> dict[str, Any]:
+        return self._request(
+            "POST", f"/v1/instances/{instance}/gpu-mode", {"mode": mode}, timeout=300
+        )
 
     def provider_forward(self, provider: str, method: str, path: str,
                          body: Any = None, *, timeout: float | None = None) -> Any:
@@ -616,7 +587,6 @@ class DirectBackend:
         self.pve = Pve()
         self.provisioner = Provisioner(cfg, self.db, self.pve)
         self.volumes = Volumes(cfg, self.db, self.pve)
-        self.ports = PortMapper(cfg, self.db, self.pve)
         self.reconciler = Reconciler(cfg, self.db, self.pve,
                                      default_node=self.provisioner.default_node())
 
@@ -677,28 +647,6 @@ class DirectBackend:
 
     def volume_adopt(self, source: str, name: str, size_hint: str) -> dict[str, Any]:
         return self.volumes.adopt(source, name=name, size_hint=size_hint)
-
-    def port_map(self, instance: str, guest_port: int, *, tailnet_port=None,
-                 mode=None, path="/") -> dict[str, Any]:
-        return self.ports.map(
-            instance, guest_port,
-            tailnet_port=tailnet_port, mode=mode, path=path,
-        )
-
-    def port_list(self, *, verify: bool = False) -> list[dict[str, Any]]:
-        return self.ports.list(verify=verify)
-
-    def port_get(self, mapping_id: int) -> dict[str, Any]:
-        return self.ports.inspect(int(mapping_id))
-
-    def port_unmap(self, *, mapping_id=None, instance=None,
-                   guest_port=None) -> dict[str, Any]:
-        return self.ports.unmap(
-            mapping_id, instance=instance, guest_port=guest_port
-        )
-
-    def port_sync(self, *, fix: bool = False) -> dict[str, Any]:
-        return self.ports.repair() if fix else self.ports.drift()
 
     def volume_list(self) -> list[dict[str, Any]]:
         return self.volumes.list()
@@ -767,6 +715,9 @@ class DirectBackend:
 
     def token_install_cli(self, instance: str) -> dict[str, Any]:
         return agent_mod.install_cli(self.cfg, instance, db=self.db, pve=self.pve)
+
+    def gpu_set_mode(self, instance: str, mode: str) -> dict[str, Any]:
+        return self.provisioner.set_gpu_mode(instance, mode)
 
     # -- operators -----------------------------------------------------
     def operators(self) -> dict[str, Any]:
@@ -1160,6 +1111,7 @@ def cmd_create(cfg: dict[str, Any], args: argparse.Namespace) -> int:
         start=not args.no_start,
         dry_run=args.dry_run,
         volumes=volumes,
+        gpu_mode=getattr(args, "gpu_mode", None),
     )
     if args.output == "json":
         _emit_json(result)
@@ -1388,6 +1340,8 @@ def cmd_gpu_list(cfg: dict[str, Any], args: argparse.Namespace) -> int:
     rows = []
     for gpu in data.get("gpus", []):
         lease = gpu.get("lease") or {}
+        holders = gpu.get("leases") or ([lease] if lease else [])
+        modes = {str(row.get("mode") or "") for row in holders}
         rows.append(
             {
                 "node": gpu.get("node") or "-",
@@ -1397,12 +1351,13 @@ def cmd_gpu_list(cfg: dict[str, Any], args: argparse.Namespace) -> int:
                 "online": "yes" if gpu["online"] else "no",
                 "remote": "yes" if gpu.get("remote") else "no",
                 "devices": gpu["device_count"],
-                "lease": lease.get("instance", "-"),
-                "mode": gpu.get("mode", "-"),
+                "lease": ", ".join(str(row.get("instance")) for row in holders) or "-",
+                "mode": ", ".join(sorted(m for m in modes if m)) or gpu.get("mode", "-"),
                 "available": "yes" if gpu.get("available") else "no",
             }
         )
-    print(f"gpu allocation mode: {data.get('mode')}")
+    allow = "shared allowed" if data.get("allow_shared", True) else "shared disabled"
+    print(f"gpu allocation mode: {data.get('mode')} ({allow})")
     _emit_table(
         rows,
         [
@@ -1418,6 +1373,25 @@ def cmd_gpu_list(cfg: dict[str, Any], args: argparse.Namespace) -> int:
             ("available", "AVAILABLE"),
         ],
     )
+    return 0
+
+
+def cmd_gpu_mode(cfg: dict[str, Any], args: argparse.Namespace) -> int:
+    """Switch one instance's GPU lease between shared and exclusive."""
+    backend = get_backend(cfg)
+    result = backend.gpu_set_mode(args.instance, args.lease_mode)
+    if args.output == "json":
+        _emit_json(result)
+        return 0
+    print(
+        f"{result['instance']}: GPU {result.get('gpu_id') or '-'}"
+        f" lease mode = {result['mode']}"
+    )
+    others = [row for row in (result.get("leases") or [])
+              if str(row.get("instance")) != result["instance"]]
+    if others:
+        print("  shared with: "
+              + ", ".join(f"{row['instance']} ({row['mode']})" for row in others))
     return 0
 
 
@@ -1604,110 +1578,6 @@ def cmd_volume(cfg: dict[str, Any], args: argparse.Namespace) -> int:
             print(f"removed volume {result['name']} ({note})")
         return 0
     raise CliError(f"unknown volume action: {action}")
-
-
-def cmd_port(cfg: dict[str, Any], args: argparse.Namespace) -> int:
-    backend = get_backend(cfg)
-    action = args.port_action
-
-    if action == "map":
-        result = backend.port_map(
-            args.instance,
-            args.guest_port,
-            tailnet_port=getattr(args, "tailnet_port", None),
-            mode=getattr(args, "transport", None),
-            path=getattr(args, "path", "/") or "/",
-        )
-        if args.output == "json":
-            _emit_json(result)
-        else:
-            print(
-                f"published {result['instance']}:{result['guest_port']}"
-                f" -> tailnet port {result['tailnet_port']} ({result['mode']})"
-            )
-            print(f"  target: {result['target']}")
-            print(f"  url:    {result['url']}")
-            print(f"  mapping #{result['id']}")
-        return 0
-
-    if action in {"list", "ls"}:
-        rows = backend.port_list(verify=bool(getattr(args, "verify", False)))
-        if args.output == "json":
-            _emit_json(rows)
-        else:
-            if not rows:
-                print("(no published ports)")
-                return 0
-            _emit_table(
-                rows,
-                [
-                    ("id", "ID"),
-                    ("instance", "INSTANCE"),
-                    ("guest_port", "GUEST"),
-                    ("tailnet_port", "TAILNET"),
-                    ("mode", "MODE"),
-                    ("target", "ROUTES-TO"),
-                    ("url", "URL"),
-                    ("drift", "DRIFT"),
-                ],
-            )
-        return 0
-
-    if action in {"inspect", "show"}:
-        result = backend.port_get(args.mapping_id)
-        _emit_json(result) if args.output == "json" else _emit_table([result], [
-            ("id", "ID"), ("instance", "INSTANCE"), ("guest_port", "GUEST"),
-            ("tailnet_port", "TAILNET"), ("mode", "MODE"), ("path", "PATH"),
-            ("url", "URL"), ("guest_ip", "GUEST-IP"),
-        ])
-        return 0
-
-    if action in {"unmap", "rm", "remove"}:
-        result = backend.port_unmap(
-            mapping_id=getattr(args, "mapping_id", None),
-            instance=getattr(args, "instance", None),
-            guest_port=getattr(args, "guest_port", None),
-        )
-        if args.output == "json":
-            _emit_json(result)
-        else:
-            for item in result["removed"]:
-                print(
-                    f"unpublished {item['instance']}:{item['guest_port']}"
-                    f" (tailnet {item['tailnet_port']}): {item['note']}"
-                )
-            if not result["removed"]:
-                print("(nothing to remove)")
-        return 0
-
-    if action in {"sync", "reconcile"}:
-        result = backend.port_sync(fix=bool(getattr(args, "fix", False)))
-        if args.output == "json":
-            _emit_json(result)
-        else:
-            if "fixed" in result:
-                report = result["report"]
-                for item in result["fixed"]:
-                    print(f"  re-created tailnet port {item['tailnet_port']} -> {item['target']}")
-                for item in result["errors"]:
-                    print(f"  error: mapping #{item['id']} ({item['instance']}): {item['error']}")
-                if not result["fixed"] and not result["errors"]:
-                    print("  nothing to repair")
-            else:
-                report = result
-                print(
-                    f"mappings={report['mappings']} live_entries={report['live_entries']}"
-                    f" drift={'yes' if report['drift'] else 'no'}"
-                )
-                for row in report["missing_in_serve"]:
-                    print(f"  missing in serve: #{row['id']} {row['instance']}:{row['guest_port']} (tailnet {row['tailnet_port']})")
-                for row in report["retargeted"]:
-                    print(f"  retargeted: #{row['id']} {row['instance']}:{row['guest_port']} (tailnet {row['tailnet_port']} -> {row.get('live_target')})")
-                for row in report["unmanaged_entries"]:
-                    print(f"  unmanaged serve entry: tailnet {row['tailnet_port']} ({row['mode']} -> {row['target']}) - left alone")
-        return 0
-
-    raise CliError(f"unknown port action: {action}")
 
 
 def cmd_ip(cfg: dict[str, Any], args: argparse.Namespace) -> int:
@@ -2487,6 +2357,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--gpu", nargs="?", const="auto", default=None, metavar="ID",
         help="attach a GPU (optional id/lease id, default: any available)",
     )
+    create.add_argument(
+        "--gpu-mode", default=None, choices=["exclusive", "shared"],
+        help="lease mode for --gpu (default: gpu.mode in the config)",
+    )
     create.add_argument("--cores", type=int, default=None)
     create.add_argument("--memory", type=int, default=None, metavar="MB")
     create.add_argument("--ip", default=None, help="\'dhcp\', \'manual\', \'pool\' or CIDR (default from config)")
@@ -2577,63 +2451,14 @@ def build_parser() -> argparse.ArgumentParser:
     gpu_sub = gpu.add_subparsers(dest="gpu_command", metavar="ACTION")
     gpu_list = gpu_sub.add_parser("list", parents=[common], help="list GPUs and leases")
     gpu_list.set_defaults(func=cmd_gpu_list)
-
-    port = sub.add_parser(
-        "port",
-        help="publish an instance port on the tailnet (tailscale serve)",
-    )
-    port_sub = port.add_subparsers(dest="port_action", metavar="ACTION")
-
-    port_map = port_sub.add_parser(
-        "map", parents=[common],
-        help="publish <instance>:<guest-port> on a tailnet port",
-    )
-    port_map.add_argument("instance")
-    port_map.add_argument("guest_port", type=int)
-    port_map.add_argument("--as", dest="tailnet_port", type=int, default=None,
-                          help="tailnet port to expose (default: auto from ports.range)")
-    # NOTE: the global parser owns `--mode` (api|direct), so the transport flag
-    # is spelled `--transport` (alias `--proto`) to avoid the collision.
-    port_map.add_argument("--transport", "--proto", "--publish-mode",
-                          dest="transport", default=None,
-                          choices=["https", "http", "tcp", "tls-tcp"],
-                          help="transport (default: ports.mode, usually https)")
-    port_map.add_argument("--path", default="/",
-                          help="URL path prefix for https/http modes (default: /)")
-    port_map.set_defaults(func=cmd_port)
-
-    port_list = port_sub.add_parser(
-        "ls", parents=[common], aliases=["list"],
-        help="list published ports",
-    )
-    port_list.add_argument("--verify", action="store_true",
-                           help="also check the live tailscale serve config")
-    port_list.set_defaults(func=cmd_port)
-
-    port_inspect = port_sub.add_parser(
-        "inspect", parents=[common], aliases=["show"], help="show one mapping",
-    )
-    port_inspect.add_argument("mapping_id", type=int)
-    port_inspect.set_defaults(func=cmd_port)
-
-    port_unmap = port_sub.add_parser(
-        "rm", parents=[common], aliases=["unmap", "remove"],
-        help="stop publishing (by mapping id, or --instance/--guest-port)",
-    )
-    port_unmap.add_argument("mapping_id", type=int, nargs="?", default=None)
-    port_unmap.add_argument("--instance", default=None,
-                            help="remove every mapping of this instance")
-    port_unmap.add_argument("--guest-port", type=int, default=None,
-                            help="only this guest port of --instance")
-    port_unmap.set_defaults(func=cmd_port)
-
-    port_sync = port_sub.add_parser(
-        "sync", parents=[common], aliases=["reconcile"],
-        help="compare the database with the live serve config (--fix re-creates)",
-    )
-    port_sync.add_argument("--fix", action="store_true",
-                           help="re-create serve entries missing from tailscale")
-    port_sync.set_defaults(func=cmd_port)
+    gpu_mode = gpu_sub.add_parser(
+        "mode", parents=[common],
+        help="switch an instance's GPU lease between shared and exclusive")
+    gpu_mode.add_argument("instance")
+    # `dest` must not be "mode": that is the global --mode option.
+    gpu_mode.add_argument("lease_mode", metavar="MODE",
+                          choices=["shared", "exclusive"])
+    gpu_mode.set_defaults(func=cmd_gpu_mode)
 
     volume = sub.add_parser("volume", help="persistent volume management")
     volume_sub = volume.add_subparsers(dest="volume_action", metavar="ACTION")

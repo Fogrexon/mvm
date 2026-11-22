@@ -120,7 +120,6 @@ with mvm.Database.open(cfg["db_path"]) as db:
 | `mvm.volumes` | `Volumes`: host directories bind-mounted into containers |
 | `mvm.spaces` | disposable CUDA workspaces with persistent per-space storage |
 | `mvm.gpu` / `mvm.cpu` | hardware inventory and leasing |
-| `mvm.ports` | tailnet publishing |
 | `mvm.tokens` | scoped API tokens |
 | `mvm.providers` | federation: drive other mvm instances over HTTP |
 | `mvm.reconcile` | drift detection between the DB and Proxmox |

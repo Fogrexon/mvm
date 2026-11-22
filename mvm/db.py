@@ -46,11 +46,14 @@ CREATE TABLE IF NOT EXISTS volume_attachments (
     PRIMARY KEY (volume, instance)
 );
 
+-- One row per (GPU, instance): `shared` mode lets several instances hold the
+-- same GPU, `exclusive` refuses any second holder.  gpu_id alone is not unique.
 CREATE TABLE IF NOT EXISTS gpu_leases (
-    gpu_id     TEXT PRIMARY KEY,
+    gpu_id     TEXT NOT NULL,
     instance   TEXT NOT NULL,
     mode       TEXT NOT NULL,
-    acquired_at TEXT NOT NULL
+    acquired_at TEXT NOT NULL,
+    PRIMARY KEY (gpu_id, instance)
 );
 
 CREATE TABLE IF NOT EXISTS vmid_reservations (
@@ -124,8 +127,8 @@ CREATE TABLE IF NOT EXISTS api_tokens (
     note           TEXT NOT NULL DEFAULT ''
 );
 
--- Published ports: one row per guest port exposed on a tailnet port via
--- `tailscale serve` (see mvm/ports.py).  mvm only removes entries it created.
+-- Legacy: port publishing (`mvm port ...`, tailscale serve) was removed in
+-- 0.7.0.  The table stays so old databases keep working; nothing writes to it.
 CREATE TABLE IF NOT EXISTS port_mappings (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
     instance     TEXT NOT NULL,
@@ -134,6 +137,7 @@ CREATE TABLE IF NOT EXISTS port_mappings (
     tailnet_port INTEGER NOT NULL UNIQUE,
     mode         TEXT NOT NULL DEFAULT 'https',
     path         TEXT NOT NULL DEFAULT '/',
+    target       TEXT NOT NULL DEFAULT '',
     created_at   TEXT NOT NULL,
     UNIQUE (instance, guest_port)
 );
@@ -211,6 +215,7 @@ class Database:
             pass
 
     def _migrate(self) -> None:
+        self._migrate_gpu_leases()
         for table, column, definition in MIGRATIONS:
             existing = {
                 row["name"]
@@ -220,6 +225,32 @@ class Database:
                 self.conn.execute(
                     f"ALTER TABLE {table} ADD COLUMN {column} {definition}"
                 )
+
+    def _migrate_gpu_leases(self) -> None:
+        """Rebuild gpu_leases when it still has ``gpu_id`` as the only key.
+
+        Sharing a GPU means several rows per gpu_id, which a single-column
+        primary key cannot store; SQLite cannot alter a primary key in place,
+        so the table is rebuilt once and the rows carried over.
+        """
+        rows = self.conn.execute("PRAGMA table_info(gpu_leases)").fetchall()
+        if not rows:
+            return
+        primary = [row["name"] for row in rows if int(row["pk"] or 0) > 0]
+        if primary != ["gpu_id"]:
+            return
+        self.conn.execute("ALTER TABLE gpu_leases RENAME TO gpu_leases_old")
+        self.conn.execute(
+            "CREATE TABLE gpu_leases (gpu_id TEXT NOT NULL, instance TEXT NOT NULL,"
+            " mode TEXT NOT NULL, acquired_at TEXT NOT NULL,"
+            " PRIMARY KEY (gpu_id, instance))"
+        )
+        self.conn.execute(
+            "INSERT OR IGNORE INTO gpu_leases(gpu_id, instance, mode, acquired_at)"
+            " SELECT gpu_id, instance, mode, acquired_at FROM gpu_leases_old"
+        )
+        self.conn.execute("DROP TABLE gpu_leases_old")
+        self.conn.commit()
 
     # -- lifecycle -----------------------------------------------------
     def close(self) -> None:
@@ -324,6 +355,12 @@ class Database:
                  state, tags, node, ip, int(created_by_token or 0)),
             )
 
+    def update_instance_gpu_mode(self, name: str, mode: str) -> None:
+        with self.transaction() as conn:
+            conn.execute(
+                "UPDATE instances SET gpu_mode = ? WHERE name = ?", (str(mode), name)
+            )
+
     def update_instance_state(self, name: str, state: str) -> None:
         with self.transaction() as conn:
             conn.execute("UPDATE instances SET state = ? WHERE name = ?", (state, name))
@@ -368,104 +405,7 @@ class Database:
         ).fetchall()
         return {str(row["ip"]): str(row["name"]) for row in rows}
 
-    # -- port mappings -------------------------------------------------
-    def list_port_mappings(self, instance: str | None = None) -> list[dict[str, Any]]:
-        if instance is None:
-            cur = self.conn.execute(
-                "SELECT * FROM port_mappings ORDER BY tailnet_port"
-            )
-        else:
-            cur = self.conn.execute(
-                "SELECT * FROM port_mappings WHERE instance = ? ORDER BY guest_port",
-                (instance,),
-            )
-        return [dict(row) for row in cur.fetchall()]
 
-    def get_port_mapping(self, mapping_id: int) -> dict[str, Any] | None:
-        row = self.conn.execute(
-            "SELECT * FROM port_mappings WHERE id = ?", (int(mapping_id),)
-        ).fetchone()
-        return dict(row) if row else None
-
-    def get_port_mapping_by_tailnet(self, tailnet_port: int) -> dict[str, Any] | None:
-        row = self.conn.execute(
-            "SELECT * FROM port_mappings WHERE tailnet_port = ?", (int(tailnet_port),)
-        ).fetchone()
-        return dict(row) if row else None
-
-    def insert_port_mapping(
-        self,
-        *,
-        instance: str,
-        node: str,
-        guest_port: int,
-        tailnet_port: int,
-        mode: str,
-        path: str = "/",
-        target: str = "",
-    ) -> int:
-        with self.transaction() as conn:
-            cur = conn.execute(
-                "INSERT INTO port_mappings(instance, node, guest_port, tailnet_port,"
-                " mode, path, target, created_at) VALUES (?,?,?,?,?,?,?,?)",
-                (instance, node, int(guest_port), int(tailnet_port), mode, path,
-                 target, utcnow()),
-            )
-            return int(cur.lastrowid)
-
-    def update_port_mapping_target(self, mapping_id: int, target: str) -> None:
-        with self.transaction() as conn:
-            conn.execute(
-                "UPDATE port_mappings SET target = ? WHERE id = ?",
-                (str(target), int(mapping_id)),
-            )
-
-    def delete_port_mapping(self, mapping_id: int) -> None:
-        with self.transaction() as conn:
-            conn.execute("DELETE FROM port_mappings WHERE id = ?", (int(mapping_id),))
-
-    def delete_port_mappings_for_instance(self, instance: str) -> int:
-        with self.transaction() as conn:
-            cur = conn.execute(
-                "DELETE FROM port_mappings WHERE instance = ?", (str(instance),)
-            )
-            return int(cur.rowcount or 0)
-
-    # -- vmid reservations (make parallel `create` safe) -----------------
-    def reserve_vmid(self, vmid: int, name: str) -> bool:
-        """Atomically claim a vmid. Returns False if someone else already holds it."""
-        import sqlite3 as _sq
-        try:
-            self.conn.execute(
-                "INSERT INTO vmid_reservations (vmid, name, created_at) VALUES (?, ?, ?)",
-                (int(vmid), str(name), utcnow()),
-            )
-            self.conn.commit()
-            return True
-        except _sq.IntegrityError:
-            self.conn.rollback()
-            return False
-
-    def release_vmid(self, vmid: int) -> None:
-        self.conn.execute(
-            "DELETE FROM vmid_reservations WHERE vmid = ?", (int(vmid),)
-        )
-        self.conn.commit()
-
-    def list_reserved_vmids(self) -> set[int]:
-        rows = self.conn.execute("SELECT vmid FROM vmid_reservations").fetchall()
-        return {int(r["vmid"]) for r in rows}
-
-    def clear_stale_reservations(self, max_age_seconds: int = 3600) -> int:
-        """Drop reservations that were never turned into an instance (crashed create)."""
-        import datetime as _dt
-        cutoff = (_dt.datetime.now(_dt.timezone.utc)
-                  - _dt.timedelta(seconds=max_age_seconds)).isoformat()
-        cur = self.conn.execute(
-            "DELETE FROM vmid_reservations WHERE created_at < ?", (cutoff,)
-        )
-        self.conn.commit()
-        return cur.rowcount
 
     def get_volume(self, name: str) -> dict[str, Any] | None:
         cur = self.conn.execute("SELECT * FROM volumes WHERE name = ?", (name,))
@@ -547,40 +487,92 @@ class Database:
 
     # -- gpu leases ----------------------------------------------------
     def get_lease(self, gpu_id: str) -> dict[str, Any] | None:
-        cur = self.conn.execute("SELECT * FROM gpu_leases WHERE gpu_id = ?", (gpu_id,))
-        row = cur.fetchone()
+        """The exclusive holder of a GPU (None when it is free or shared)."""
+        for row in self.list_leases(gpu_id):
+            if str(row.get("mode")) == "exclusive":
+                return row
+        return None
+
+    def get_instance_lease(self, gpu_id: str, instance: str) -> dict[str, Any] | None:
+        row = self.conn.execute(
+            "SELECT * FROM gpu_leases WHERE gpu_id = ? AND instance = ?",
+            (gpu_id, str(instance)),
+        ).fetchone()
         return dict(row) if row else None
 
-    def list_leases(self) -> list[dict[str, Any]]:
-        cur = self.conn.execute("SELECT * FROM gpu_leases ORDER BY gpu_id")
+    def has_lease(self, gpu_id: str, instance: str) -> bool:
+        cur = self.conn.execute(
+            "SELECT 1 FROM gpu_leases WHERE gpu_id = ? AND instance = ?",
+            (gpu_id, str(instance)),
+        )
+        return cur.fetchone() is not None
+
+    def list_leases(self, gpu_id: str | None = None) -> list[dict[str, Any]]:
+        if gpu_id is None:
+            cur = self.conn.execute(
+                "SELECT * FROM gpu_leases ORDER BY gpu_id, instance"
+            )
+        else:
+            cur = self.conn.execute(
+                "SELECT * FROM gpu_leases WHERE gpu_id = ? ORDER BY instance",
+                (gpu_id,),
+            )
         return [dict(row) for row in cur.fetchall()]
 
     def acquire_lease(self, gpu_id: str, instance: str, mode: str) -> None:
-        existing = self.get_lease(gpu_id)
-        if existing:
-            if existing["instance"] == instance:
-                raise DbError(f"GPU {gpu_id} is already leased to {instance}")
-            if existing["mode"] == "exclusive" or mode == "exclusive":
+        """Take (or refresh) ``mode`` on ``gpu_id`` for ``instance``.
+
+        ``shared`` holders coexist; an ``exclusive`` holder blocks everyone, and
+        asking for ``exclusive`` while someone else holds the GPU is refused
+        (you cannot un-share a GPU that another pod is already using).
+        """
+        mode = "shared" if str(mode) == "shared" else "exclusive"
+        holders = [row for row in self.list_leases(gpu_id)
+                   if str(row.get("instance")) != str(instance)]
+        if holders:
+            exclusive = [row for row in holders if row.get("mode") == "exclusive"]
+            if exclusive:
                 raise DbError(
-                    f"GPU {gpu_id} is exclusively leased to {existing['instance']}"
-                    f" since {existing['acquired_at']}"
+                    f"GPU {gpu_id} is exclusively leased to"
+                    f" {exclusive[0]['instance']} since {exclusive[0]['acquired_at']}"
+                )
+            if mode == "exclusive":
+                raise DbError(
+                    f"GPU {gpu_id} is shared with "
+                    + ", ".join(str(row["instance"]) for row in holders)
+                    + "; it cannot be taken exclusively while they hold it"
                 )
         with self.transaction() as conn:
             conn.execute(
-                "INSERT INTO gpu_leases(gpu_id, instance, mode, acquired_at) VALUES (?,?,?,?)"
-                " ON CONFLICT(gpu_id) DO UPDATE SET instance=excluded.instance,"
+                "INSERT INTO gpu_leases(gpu_id, instance, mode, acquired_at)"
+                " VALUES (?,?,?,?) ON CONFLICT(gpu_id, instance) DO UPDATE SET"
                 " mode=excluded.mode, acquired_at=excluded.acquired_at",
-                (gpu_id, instance, mode, utcnow()),
+                (gpu_id, str(instance), mode, utcnow()),
             )
 
-    def release_lease(self, gpu_id: str) -> bool:
+    def set_lease_mode(self, gpu_id: str, instance: str, mode: str) -> None:
+        """Change the mode of an existing lease (see acquire_lease for the rules)."""
+        self.acquire_lease(gpu_id, instance, mode)
+
+    def release_lease(self, gpu_id: str, instance: str | None = None) -> int:
+        """Drop one instance's lease (or every holder when ``instance`` is None)."""
         with self.transaction() as conn:
-            cur = conn.execute("DELETE FROM gpu_leases WHERE gpu_id = ?", (gpu_id,))
-            return cur.rowcount > 0
+            if instance is None:
+                cur = conn.execute(
+                    "DELETE FROM gpu_leases WHERE gpu_id = ?", (gpu_id,)
+                )
+            else:
+                cur = conn.execute(
+                    "DELETE FROM gpu_leases WHERE gpu_id = ? AND instance = ?",
+                    (gpu_id, str(instance)),
+                )
+            return cur.rowcount
 
     def release_leases_for_instance(self, instance: str) -> int:
         with self.transaction() as conn:
-            cur = conn.execute("DELETE FROM gpu_leases WHERE instance = ?", (instance,))
+            cur = conn.execute(
+                "DELETE FROM gpu_leases WHERE instance = ?", (str(instance),)
+            )
             return cur.rowcount
 
     def migrate_gpu_lease_ids(self, default_node: str) -> int:

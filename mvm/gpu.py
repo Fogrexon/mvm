@@ -440,19 +440,51 @@ def plan_attach(gpu: GpuInventory, cfg: dict[str, Any], start_index: int = 0) ->
     }
 
 
+def lease_mode(cfg: dict[str, Any], requested: str | None = None) -> str:
+    """Resolve the lease mode: explicit request, else ``gpu.mode`` from config.
+
+    ``shared`` is refused when the operator turned it off with
+    ``gpu.allow_shared: false``.
+    """
+    gpu_cfg = cfg.get("gpu") or {}
+    default = str(gpu_cfg.get("mode", "exclusive")).strip().lower() or "exclusive"
+    if default not in {"exclusive", "shared"}:
+        raise ConfigError(
+            f"gpu.mode must be 'exclusive' or 'shared', got {default!r}"
+        )
+    mode = (str(requested).strip().lower() if requested else "") or default
+    if mode not in {"exclusive", "shared"}:
+        raise ConfigError(f"unknown GPU lease mode {requested!r} (use exclusive or shared)")
+    if mode == "shared" and not bool(gpu_cfg.get("allow_shared", True)):
+        raise ConfigError(
+            "gpu.allow_shared is false: this node only hands GPUs out exclusively"
+        )
+    return mode
+
+
 def describe(cfg: dict[str, Any], pve: Any,
-             leases: dict[str, dict[str, Any]] | None = None) -> list[dict[str, Any]]:
-    """All GPUs across all nodes annotated with lease state."""
+             leases: dict[str, list[dict[str, Any]]] | None = None) -> list[dict[str, Any]]:
+    """All GPUs across all nodes annotated with their lease holders."""
     leases = leases or {}
-    default_mode = str((cfg.get("gpu") or {}).get("mode", "exclusive"))
+    default_mode = lease_mode(cfg)
     out: list[dict[str, Any]] = []
     for gpu in inventory_all(cfg, pve):
         entry = gpu.as_dict()
-        lease = leases.get(gpu.lease_id)
-        entry["lease"] = lease
-        entry["mode"] = (lease or {}).get("mode", default_mode)
-        entry["available"] = gpu.online and (
-            lease is None or (lease or {}).get("mode") == "shared"
-        )
+        holders = leases.get(gpu.lease_id) or []
+        exclusive = next((row for row in holders
+                          if str(row.get("mode")) == "exclusive"), None)
+        entry["leases"] = holders
+        # `lease` stays the single exclusive holder for older clients.
+        entry["lease"] = exclusive
+        entry["mode"] = (exclusive or (holders[0] if holders else {})).get(
+            "mode", default_mode)
+        if not holders:
+            entry["available"] = gpu.online
+        elif exclusive is not None:
+            entry["available"] = False
+        else:
+            # Only shared holders: another shared pod may join, an exclusive one
+            # may not.
+            entry["available"] = gpu.online and default_mode == "shared"
         out.append(entry)
     return out

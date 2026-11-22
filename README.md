@@ -1,6 +1,6 @@
 # mvm — managed virtual environment control plane
 
-`mvm` (v0.6.0) manages unprivileged LXC containers across a Proxmox VE cluster,
+`mvm` (v0.7.0) manages unprivileged LXC containers across a Proxmox VE cluster,
 and **Cua Spaces**: a Space is one LXC, created and driven by the Cua Spaces
 runtime through a JSON provider (see [Cua Spaces](#cua-spaces)).
 It owns the full lifecycle (`create / start / stop / restart / destroy`), node
@@ -19,7 +19,7 @@ their containers ("pods") from a single place.
 [Access model](#access-model) · [REST API](#rest-api) · [Usage](#usage) ·
 [Agent tokens](#agent-tokens-letting-a-container-drive-other-containers) ·
 [Cua Spaces](#cua-spaces) · [Address allocation](#address-allocation-dhcp-vs-static-pool) ·
-[Publishing ports](#publishing-ports-tailscale-serve) ·
+[Networking](#networking-and-exposure) ·
 [Reconciliation](#reconciliation-semantics) · [Service management](#service-management) ·
 [Web panel](#web-panel) · [Federation](#federation-manage-other-mvm-instances)
 
@@ -54,7 +54,6 @@ config files.
     ├── reconcile.py          cluster-wide DB ↔ Proxmox drift report and --fix
     ├── api.py                REST API (TCP + operator unix socket)
     ├── providers.py          federation: remote mvm instances over HTTP
-    ├── ports.py              publish a guest port on the tailnet (tailscale serve)
     ├── panel.py              web panel server (static + token-injecting proxy)
     └── cli.py                argparse CLI (api or direct backend)
 ```
@@ -129,7 +128,7 @@ with mvm.Database.open(cfg["db_path"]) as db:   # ~/.local/share/mvm/mvm.db
 Pin a revision if you want reproducibility:
 
 ```bash
-pip install "git+https://github.com/Fogrexon/mvm.git@v0.6.0"
+pip install "git+https://github.com/Fogrexon/mvm.git@v0.7.0"
 ```
 
 Anything that actually mutates the cluster still has to run on a node (it shells
@@ -239,10 +238,15 @@ prefixed automatically.
    uid (`SO_PEERCRED`), and the daemon checks that uid against
    `/etc/mvm/operators` (or `api.socket_groups`) on every request. The admin
    token never has to leave `root 0600`. See [Access model](#access-model).
-8. **GPU leases** default to `exclusive` (one holder at a time, per node id)
-   and follow the **running** state: `stop` releases the lease so a parked pod
-   cannot block every other GPU pod, and `start` re-acquires it (refusing with
-   a clear error when another instance got there first). `create --no-start`
+8. **GPU leases** are `exclusive` by default (one holder at a time, per node
+   id) and follow the **running** state: `stop` releases this instance's lease
+   so a parked pod cannot block every other GPU pod, and `start` re-acquires it
+   (refusing with a clear error when an exclusive holder got there first).
+   `shared` mode lets several pods hold the same GPU: the hardware is then
+   contended by them, which is the operator's decision (`gpu.mode: shared` as
+   the default, or `create --gpu-mode shared` / `gpu mode NAME shared` per
+   instance). An exclusive lease always wins: it blocks new holders, and asking
+   for `exclusive` while shared holders exist is refused. `create --no-start`
    does not park a GPU either.
 
 ### PVE 9 device passthrough note
@@ -289,7 +293,8 @@ important ones:
 | `placement.weights` | 0.5/0.3/0.2 | CPU/memory/disk scoring weights |
 | `network.bridge` | `vmbr0` | container bridge |
 | `network.default_ip` | `dhcp` | `--ip` fallback: `dhcp`, `manual`, or CIDR |
-| `gpu.mode` | `exclusive` | `exclusive` or `shared` |
+| `gpu.mode` | `exclusive` | default lease mode: `exclusive` or `shared` |
+| `gpu.allow_shared` | `true` | allow `--gpu-mode shared` even when `gpu.mode` is exclusive |
 | `gpu.device_mode` | `0666` | device node mode inside the container |
 | `gpu.vendors.*.candidates` / `globs` | — | local inventory sources (stat'ed) |
 
@@ -477,6 +482,8 @@ mvm ip pool                   # static address pool usage
 
 mvm create dev1 --profile standard
 mvm create gpu1 --profile gpu --gpu nvidia-gpu0
+mvm create gpu2 --profile gpu --gpu amd-igpu0 --gpu-mode shared   # share one GPU
+mvm gpu mode gpu1 shared     # switch an existing instance, no restart
 mvm create dev2 --profile lightweight --dry-run   # placement + argv, no changes
 mvm inspect dev1
 mvm start dev1
@@ -498,13 +505,6 @@ mvm volume detach data
 mvm volume ls
 mvm volume inspect data
 mvm volume rm data --force
-
-mvm port map web-01 8080                 # -> https://<node>.<tailnet>:10000/
-mvm port map web-01 8080 --as 8443       # choose the tailnet port
-mvm port map db-01 5432 --transport tcp --as 15432
-mvm port ls --verify
-mvm port rm --instance web-01 --guest-port 8080
-mvm port sync --fix
 
 mvm reconcile                            # drift report (read-only)
 mvm reconcile --fix                      # repair DB drift, stale leases, state
@@ -566,7 +566,7 @@ Options below are the long form; `--help` on any action shows the same list.
 
 | Command | Options |
 | --- | --- |
-| `create NAME` | `--profile`, `--volume NAME:PATH` (repeatable), `--gpu ID`, `--cores`, `--memory MB`, `--ip CIDR`, `--tags`, `--template`, `--onboot`, `--no-start`, `--dry-run` |
+| `create NAME` | `--profile`, `--volume NAME:PATH` (repeatable), `--gpu ID`, `--gpu-mode {exclusive,shared}`, `--cores`, `--memory MB`, `--ip CIDR`, `--tags`, `--template`, `--onboot`, `--no-start`, `--dry-run` |
 | `ls` / `list` / `pods` | `--all` (federated) |
 | `inspect NAME` | — |
 | `start` / `stop` / `restart NAME` | — |
@@ -574,7 +574,9 @@ Options below are the long form; `--help` on any action shows the same list.
 | `enter [GUEST]` / `shell` | `--dry-run` |
 | `exec GUEST -- CMD...` | `--timeout SECONDS` |
 | `logs GUEST` | `--lines N` |
-| `nodes` / `guests` / `gpu list` / `ip pool` / `profile list` | — |
+| `nodes` / `guests` / `ip pool` / `profile list` | — |
+| `gpu list` | — (shows every holder: `LEASED_TO` is a list) |
+| `gpu mode INSTANCE {shared,exclusive}` | switch one instance's lease mode |
 | `providers` | `--probe` |
 | `volume create NAME` | `--size-hint 100G` (metadata only) |
 | `volume adopt PATH` | `--name`, `--size-hint` |
@@ -582,10 +584,6 @@ Options below are the long form; `--help` on any action shows the same list.
 | `volume detach NAME [INSTANCE]` | `--no-restart` |
 | `volume ls` / `volume inspect NAME` | — |
 | `volume rm NAME` | `--force`, `--keep-directory` |
-| `port map INSTANCE GUEST_PORT` | `--as TAILNET_PORT`, `--transport {https,http,tcp,tls-tcp}`, `--path`, `--proto`/`--publish-mode` (aliases) |
-| `port ls` | `--verify` |
-| `port inspect ID` / `port rm ID` | `port rm` also takes `--instance NAME --guest-port N` |
-| `port sync` | `--fix` |
 | `space create NAME` | `--image`, `--cpus`, `--memory MB`, `--disk GB`, `--env K=V` (repeatable), `--volume NAME:PATH`, `--ready-timeout`, `--dry-run` |
 | `space exec NAME -- CMD...` | `--env K=V`, `--timeout` |
 | `space resize NAME` | `--grow GB`, `--disk GB`, `--dry-run` |
@@ -605,6 +603,28 @@ Options below are the long form; `--help` on any action shows the same list.
 `--dry-run` on `create`/`destroy`/`prune`/`space create` prints the exact argv it
 would run, including the selected node, placement score, skipped nodes with
 reasons and the GPU allowlist when applicable.
+
+### GPU sharing
+
+A GPU is leased by an instance, not by a node, and the lease follows the
+running state. Two pods can hold the same GPU when the lease is `shared`:
+
+```bash
+mvm create llm1 --profile gpu --gpu amd-igpu0 --gpu-mode shared
+mvm create cast1 --profile gpu --gpu amd-igpu0 --gpu-mode shared
+mvm gpu list                  # LEASED_TO: llm1, cast1   MODE: shared, shared
+mvm gpu mode cast1 exclusive  # refused while llm1 still shares it
+```
+
+- `gpu.mode` (config) is the default for `create` without `--gpu-mode`;
+  `gpu.allow_shared: false` pins everything to exclusive.
+- An **exclusive** holder blocks everyone; asking for exclusive while shared
+  holders exist is refused (a GPU cannot be un-shared from under a running pod).
+- mvm does not schedule around the contention inside the GPU: two inference
+  servers on one iGPU simply share VRAM/queueing. Use `shared` only where that
+  is acceptable (an iGPU with a small model, or a GPU with MPS/MIG).
+- The devices are attached at container start, so a mode switch on a running
+  instance is a bookkeeping change - both pods already have `/dev/kfd` etc.
 
 ### Volume ergonomics details
 
@@ -682,7 +702,6 @@ mvm-remote DELETE /v1/instances/agent-t1
 | `inspect` its own instance (and children/targets) | token administration: `/v1/tokens` (issue/revoke) |
 | `exec` in itself, its children, its `--target`s | exec in an instance it neither owns nor targets |
 | `start` / `stop` / `restart` / `logs` on those | stopping/restarting/deleting **itself** |
-| `ports` for its own instance | deleting anything it did not create |
 | `create` (with `--spawn-profile` + `--max-children`) | profiles the operator did not allow |
 | `delete` **only its own children** (`delete-own`) | touching another token's children |
 | `volumes`: create/adopt/attach/detach/remove host volumes | attaching to a volume's target it does not own |
@@ -1054,57 +1073,43 @@ answering on the LAN, and it persists the address on the instance so
 > the lease files when building the template (see INSTALL.md step 4); this is
 > covered in the troubleshooting table too.
 
-## Publishing ports (tailscale serve)
+## Networking and exposure
 
-Expose one container port on one port of this node's tailnet address, without
-touching firewall rules or the container's network config:
+mvm gives every instance a plain bridged interface on `network.bridge`
+(`vmbr0` by default) and an address (DHCP, `--ip`, or the static pool). That is
+the whole network story: **containers talk to each other over the bridge**, by
+IP or by `mvm exec`, and mvm does not publish, proxy or terminate anything.
 
-```bash
-mvm port map web-01 8080                # https://<node>.<tailnet>:10000/
-mvm port map web-01 8080 --as 8443      # choose the tailnet port
-mvm port map db-01 5432 --transport tcp --as 15432
-mvm port map api-01 8000 --path /api    # served under a URL prefix
-mvm port ls [--verify]                  # --verify also reads the live config
-mvm port inspect 3
-mvm port rm --instance web-01 --guest-port 8080
-mvm port sync [--fix]
+Deliberate consequences:
+
+- **No tailscale integration.** mvm never touches `tailscale serve`, MagicDNS
+  names, certificates or funnel settings. Publishing is not its job.
+- **Pod to pod is fine.** Two instances reach each other directly
+  (`http://192.0.2.37:8080`), which is all a pipeline, a database or an internal
+  API needs. Nothing has to be opened on the host for that.
+- **Exposing a service outward goes through a gateway instance.** Run a
+  container that terminates TLS and routes by hostname/path to guest addresses
+  (Caddy, nginx, Traefik), give it the tailnet/public address, and point it at
+  the pods. The gateway is the only thing that is reachable from outside, so
+  certificates, auth and rate limits live in one place instead of per pod.
+
+Typical layout:
+
+```
+client ──► gateway pod (Caddy, one address, TLS) ──► 10.0.0.11:8080  app-01
+                                                 └──► 10.0.0.12:3000  api-01
 ```
 
-| mode | tailscale flag | use for |
-| --- | --- | --- |
-| `https` (default) | `--https=` | HTTP apps; tailscale issues the TLS certificate |
-| `http` | `--http=` | plain HTTP |
-| `tcp` | `--tcp=` | any raw TCP protocol (ssh, postgres, games) |
-| `tls-tcp` | `--tls-terminated-tcp=` | TLS terminated at the node, forwarded as TCP |
+`mvm` only needs to keep the gateway pod running (`mvm start gateway`), and the
+gateway's config lists the guest addresses. When a pod is recreated, tell the
+gateway the new address (`mvm inspect <pod> -o json | jq -r .guest_ip`) and it is
+back in service - no host-level port mapping involved.
 
-Details that matter:
-
-- **The guest IP is resolved for you** (from inside the container, falling back
-  to the host's neighbour table), and re-resolved on every repair, so a guest
-  that gets a new DHCP lease keeps working.
-- **Ports are auto-allocated** from `ports.range` (default `10000-10999`) when
-  `--as` is omitted, and collisions are refused - both against mvm's own
-  mappings and against any `tailscale serve` entry mvm does not own.
-- **Mappings die with the instance.** `mvm destroy` removes its serve entries;
-  a leftover listener pointing at a deleted container is never left behind.
-- **Drift is detected, not silently repaired.** `mvm port sync` compares the
-  database with `tailscale serve status --json`; `--fix` re-creates entries that
-  disappeared or were retargeted. Serve entries mvm did not create are reported
-  as *unmanaged* and left alone.
-- Publishing requires the instance to be **running** and to have an address;
-  `mvm reconcile` includes port drift in its report.
-
-Configuration:
-
-```yaml
-ports:
-  enabled: true
-  mode: https
-  range: [10000, 10999]
-  tailnet_host: auto       # or an explicit MagicDNS name
-  binary: /usr/bin/tailscale
-  use_sudo: false          # true if the mvm user is not a tailscale operator
-```
+> **Upgrading from a release that had `mvm port ...`:** the command and the
+> `ports:` config section are gone. `tailscale serve` entries that mvm created
+> stay in place until you remove them yourself (`tailscale serve --https=<port>
+> off`), and the old `port_mappings` rows in the database are simply unused.
+> Re-point that traffic at your gateway pod instead.
 
 ## Reconciliation semantics
 

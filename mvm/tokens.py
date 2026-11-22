@@ -8,7 +8,7 @@ delete volumes.
 An **agent token** is issued for one instance and carries:
 
 * a set of **actions** (``inspect``, ``exec``, ``start``, ``stop``,
-  ``restart``, ``ports``; plus ``create`` when the token may spawn children,
+  ``restart``; plus ``create`` when the token may spawn children,
   ``delete`` for the children it created, ``volumes`` for host volume
   create/adopt/attach/detach/remove, ``spaces`` for Cua Spaces and ``tokens``
   to mint/revoke tokens for the instances it owns), or the
@@ -45,7 +45,6 @@ KNOWN_ACTIONS = (
     "stop",
     "restart",
     "logs",
-    "ports",
     "create",
     "delete",
     # Host volumes (``mvm volume ...``): create/adopt/inspect/attach/detach/rm.
@@ -421,6 +420,9 @@ def classify(method: str, path: str, params: dict[str, str]) -> tuple[str, str |
         return "delete", params.get("name")
     if method == "POST" and path.startswith("/v1/instances/") and path.endswith("/exec"):
         return "exec", params.get("name")
+    if method == "POST" and path.startswith("/v1/instances/") and path.endswith("/gpu-mode"):
+        # Changing the lease mode of an instance the token owns.
+        return "inspect", params.get("name")
     if method == "POST" and path.startswith("/v1/instances/") and path.endswith("/agent"):
         # (Re)install the in-guest CLI: a credential operation on an instance
         # the token must own.
@@ -433,12 +435,6 @@ def classify(method: str, path: str, params: dict[str, str]) -> tuple[str, str |
         return "exec", None
     if method == "POST" and path == "/v1/logs":
         return "logs", None
-    if method == "POST" and path == "/v1/ports":
-        return "ports", None
-    if method == "GET" and path == "/v1/ports":
-        return "ports", None
-    if method == "DELETE" and path.startswith("/v1/ports"):
-        return "ports", None
     # ---- read-only, cluster-wide introspection -----------------------
     # Nothing here mutates state, so any live token may look.
     if method == "GET" and path in {
@@ -576,20 +572,6 @@ def authorize(
                 f"token for {principal.instance} cannot {action} {guest}",
                 status=403, code="target_forbidden",
             )
-        return
-
-    if action == "ports":
-        instance = str(body.get("instance") or "")
-        if instance:
-            row = db.get_instance(instance)
-            if row is None:
-                raise TokenError(f"no such instance: {instance}", status=404,
-                                 code="not_found")
-            if not principal.owns(row):
-                raise TokenError(
-                    f"token for {principal.instance} cannot publish {instance}",
-                    status=403, code="target_forbidden",
-                )
         return
 
     if action == "volumes":
@@ -780,6 +762,22 @@ def constrain_create(
                 " token issued with --spawn-gpu are both required)",
                 status=403, code="action_forbidden",
             )
+        # Sharing is a config-level decision: a spawn token may never widen the
+        # operator's `gpu.mode` / `gpu.allow_shared` policy.
+        gpu_cfg = cfg.get("gpu") or {}
+        requested_mode = str(body.get("gpu_mode") or "").strip().lower()
+        if requested_mode == "shared" and not bool(gpu_cfg.get("allow_shared", True)):
+            raise TokenError(
+                "gpu.allow_shared is false: this node only hands GPUs out"
+                " exclusively", status=403, code="action_forbidden",
+            )
+        if requested_mode not in {"", "shared", "exclusive"}:
+            raise TokenError(f"unknown gpu_mode {body.get('gpu_mode')!r}",
+                             status=400, code="invalid_argument")
+        if requested_mode == "exclusive" and str(gpu_cfg.get("mode")) == "shared":
+            # Narrowing is allowed; the default stays whatever the operator set.
+            pass
+        body["gpu_mode"] = requested_mode or str(gpu_cfg.get("mode") or "exclusive")
     requested = _requested_volumes(body)
     if requested:
         config_volumes = [str(v) for v in spawn_cfg.get("allowed_volumes") or []]

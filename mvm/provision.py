@@ -45,7 +45,6 @@ from .db import Database, DbError
 from .profiles import get_profile, load_profiles
 from .pve import PCT, PVESH, Pve, PveError, shell_join
 from .volumes import VolumeError, Volumes, validate_mount_path
-from .ports import PortError, PortMapper
 
 _NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,37}$")
 MIB = 1024 * 1024
@@ -515,6 +514,7 @@ class Provisioner:
         onboot: bool | None = None,
         tags: str | None = None,
         start: bool = True,
+        gpu_mode: str | None = None,
     ) -> dict[str, Any]:
         validate_instance_name(name)
         hostname = instance_name(self.cfg, name)
@@ -554,16 +554,24 @@ class Provisioner:
 
         gpu_plan: dict[str, Any] | None = None
         resolved_gpu_id: str | None = None
-        gpu_mode = str((self.cfg.get("gpu") or {}).get("mode", "exclusive"))
+        gpu_mode = gpu_mod.lease_mode(self.cfg, gpu_mode)
         if want_gpu:
             gpu = chosen.gpus[0] if chosen.gpus else gpu_mod.for_node(
                 self.cfg, self.pve, node, gpu_reference
             )
-            lease = self.db.get_lease(gpu.lease_id)
-            if lease and (lease["mode"] == "exclusive" or gpu_mode == "exclusive"):
+            holders = self.db.list_leases(gpu.lease_id)
+            exclusive = next((row for row in holders
+                              if str(row.get("mode")) == "exclusive"), None)
+            if exclusive is not None:
                 raise ProvisionError(
-                    f"GPU {gpu.lease_id} is leased to {lease['instance']}"
-                    f" ({lease['mode']}, since {lease['acquired_at']})"
+                    f"GPU {gpu.lease_id} is exclusively leased to"
+                    f" {exclusive['instance']} (since {exclusive['acquired_at']})"
+                )
+            if holders and gpu_mode == "exclusive":
+                raise ProvisionError(
+                    f"GPU {gpu.lease_id} is shared with "
+                    + ", ".join(str(row["instance"]) for row in holders)
+                    + "; pass --gpu-mode shared (or set gpu.mode: shared)"
                 )
             resolved_gpu_id = gpu.lease_id
             gpu_plan = gpu_mod.plan_attach(gpu, self.cfg, start_index=0)
@@ -735,7 +743,8 @@ class Provisioner:
         recorded = False
         try:
             if plan["gpu_id"]:
-                self.db.acquire_lease(plan["gpu_id"], plan["name"], plan["gpu_mode"] or "exclusive")
+                self.db.acquire_lease(plan["gpu_id"], plan["name"],
+                                      plan["gpu_mode"] or "exclusive")
             for volume in plan["volumes"]:
                 if volume["node"] == self.pve.local_node:
                     self.volumes._chown_for_containers(volume["host_path"])
@@ -984,15 +993,6 @@ class Provisioner:
                 f"failed to destroy {name} (vmid {vmid} on {node}): {exc}"
             ) from exc
         released = self.db.release_leases_for_instance(name)
-        # Published ports die with the instance: leaving them behind would leak
-        # tailnet listeners pointing at a container that no longer exists.
-        published = []
-        try:
-            published = PortMapper(self.cfg, self.db, self.pve).cleanup_instance(name)
-        except Exception as exc:  # noqa: BLE001 - never block a destroy
-            self.db.record_op(
-                "port.unmap", name, "failed", f"cleanup error={exc}"
-            )
         self.db.delete_attachments_for_instance(name)
         # Tokens belong to the guest that held them; a destroyed instance must
         # not leave a usable credential behind (its name may be reused later).
@@ -1005,10 +1005,8 @@ class Provisioner:
             name,
             "ok",
             f"vmid={vmid} node={node} gpu_leases_released={released} purge={force}"
-            f" container_present={guest is not None}"
-            f" ports_unpublished={len(published)}",
+            f" container_present={guest is not None}",
         )
-        plan["ports_unpublished"] = published
         plan["result"] = "destroyed"
         return plan
 
@@ -1020,6 +1018,34 @@ class Provisioner:
         if not inst.get("node"):
             inst["node"] = self.default_node()
         return inst
+
+    def set_gpu_mode(self, name: str, mode: str) -> dict[str, Any]:
+        """Change an instance's GPU lease mode (shared <-> exclusive).
+
+        The instance row records the mode for future starts; if it currently
+        holds a lease, the lease row is updated in place (refused when another
+        exclusive holder exists, or when going exclusive while shared holders
+        remain).
+        """
+        inst = self._owned(name)
+        gpu_id = str(inst.get("gpu_id") or "")
+        if not gpu_id:
+            raise ProvisionError(f"{name} has no GPU attached")
+        mode = gpu_mod.lease_mode(self.cfg, mode)
+        if self.db.has_lease(gpu_id, name):
+            try:
+                self.db.set_lease_mode(gpu_id, name, mode)
+            except DbError as exc:
+                raise ProvisionError(str(exc)) from exc
+        self.db.update_instance_gpu_mode(name, mode)
+        self.db.record_op("gpu.lease.mode", gpu_id, "ok",
+                          f"instance={name} mode={mode}")
+        return {
+            "instance": name,
+            "gpu_id": gpu_id,
+            "mode": mode,
+            "leases": self.db.list_leases(gpu_id),
+        }
 
     def _ensure_gpu_lease(self, name: str, inst: dict[str, Any], *,
                           strict: bool) -> tuple[str | None, str | None]:
@@ -1033,13 +1059,13 @@ class Provisioner:
         gpu_id = str(inst.get("gpu_id") or "")
         if not gpu_id:
             return None, None
+        if self.db.has_lease(gpu_id, name):
+            return gpu_id, None
         lease = self.db.get_lease(gpu_id)
         if lease is not None:
-            if str(lease.get("instance")) == name:
-                return gpu_id, None
-            note = (f"GPU {gpu_id} is leased to {lease['instance']} (since"
-                    f" {lease.get('acquired_at')}) while {name} is running it too;"
-                    " fix the double booking by hand")
+            note = (f"GPU {gpu_id} is exclusively leased to {lease['instance']}"
+                    f" (since {lease.get('acquired_at')}) while {name} is running"
+                    " it too; fix the double booking by hand")
             if strict:
                 raise ProvisionError(f"cannot start {name}: {note}")
             self.db.record_op("gpu.lease.conflict", gpu_id, "conflict",
@@ -1047,7 +1073,7 @@ class Provisioner:
             return gpu_id, note
         try:
             self.db.acquire_lease(gpu_id, name,
-                                  str(inst.get("gpu_mode") or "exclusive"))
+                                  gpu_mod.lease_mode(self.cfg, inst.get("gpu_mode")))
         except DbError as exc:
             if strict:
                 raise ProvisionError(f"cannot start {name}: {exc}") from exc
@@ -1067,17 +1093,18 @@ class Provisioner:
         gpu_id = str(inst.get("gpu_id") or "")
         if not gpu_id:
             return None
+        if self.db.has_lease(gpu_id, name):
+            return gpu_id
         lease = self.db.get_lease(gpu_id)
         if lease is not None:
-            if str(lease.get("instance")) == name:
-                return gpu_id
             raise ProvisionError(
-                f"cannot start {name}: GPU {gpu_id} is leased to"
+                f"cannot start {name}: GPU {gpu_id} is exclusively leased to"
                 f" {lease['instance']} (since {lease.get('acquired_at')});"
                 " stop or destroy that instance first"
             )
         try:
-            self.db.acquire_lease(gpu_id, name, str(inst.get("gpu_mode") or "exclusive"))
+            self.db.acquire_lease(gpu_id, name,
+                                  gpu_mod.lease_mode(self.cfg, inst.get("gpu_mode")))
         except DbError as exc:
             raise ProvisionError(f"cannot start {name}: {exc}") from exc
         self.db.record_op(
@@ -1280,7 +1307,8 @@ class Provisioner:
             config = self.pve.config(node, vmid) if guest else {}
         except PveError as exc:
             config = f"<unavailable: {exc}>"
-        lease = self.db.get_lease(inst["gpu_id"]) if inst.get("gpu_id") else None
+        gpu_id = str(inst.get("gpu_id") or "")
+        lease = self.db.get_instance_lease(gpu_id, name) if gpu_id else None
         return {
             "instance": inst,
             "node": node,
@@ -1288,6 +1316,7 @@ class Provisioner:
             "state": guest["status"] if guest else "missing",
             "config": config,
             "gpu_lease": lease,
+            "gpu_leases": self.db.list_leases(gpu_id) if gpu_id else [],
             "volumes": self.db.list_attachments(name),
         }
 
@@ -1306,8 +1335,9 @@ class Provisioner:
             entry["node"] = node
             entry["live"] = guest
             entry["state"] = guest["status"] if guest else inst["state"]
+            gpu_id = str(inst.get("gpu_id") or "")
             entry["gpu_lease"] = (
-                self.db.get_lease(inst["gpu_id"]) if inst.get("gpu_id") else None
+                self.db.get_instance_lease(gpu_id, inst["name"]) if gpu_id else None
             )
             rows.append(entry)
         return rows
@@ -1318,9 +1348,12 @@ class Provisioner:
 
     # -- inventory -----------------------------------------------------
     def gpus(self) -> dict[str, Any]:
-        leases = {lease["gpu_id"]: lease for lease in self.db.list_leases()}
+        leases: dict[str, list[dict[str, Any]]] = {}
+        for lease in self.db.list_leases():
+            leases.setdefault(str(lease["gpu_id"]), []).append(lease)
         return {
-            "mode": str((self.cfg.get("gpu") or {}).get("mode", "exclusive")),
+            "mode": gpu_mod.lease_mode(self.cfg),
+            "allow_shared": bool((self.cfg.get("gpu") or {}).get("allow_shared", True)),
             "gpus": gpu_mod.describe(self.cfg, self.pve, leases),
         }
 

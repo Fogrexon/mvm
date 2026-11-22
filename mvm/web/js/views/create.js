@@ -194,10 +194,15 @@ export const createView = {
     gpuSelect.append(el("option", { value: "auto", text: "Any available GPU (auto)" }));
     for (const gpu of gpus()) {
       const lease = gpu.lease;
+      const holders = Array.isArray(gpu.leases) ? gpu.leases : [];
       gpuSelect.append(
         el("option", {
           value: gpu.lease_id || gpu.id,
-          text: `${gpu.model || gpu.id} · ${gpu.lease_id}${lease ? ` (leased to ${lease.instance})` : ""}`,
+          text: `${gpu.model || gpu.id} · ${gpu.lease_id}${
+            holders.length
+              ? ` (${holders.map((row) => `${row.instance}/${row.mode}`).join(", ")})`
+              : ""
+          }`,
         }),
       );
     }
