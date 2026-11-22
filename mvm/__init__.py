@@ -75,6 +75,7 @@ _SUBMODULES = frozenset(
         "providers",
         "pve",
         "reconcile",
+        "session",
         "spaces",
         "tokens",
         "volumes",

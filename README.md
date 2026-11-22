@@ -424,6 +424,10 @@ Responses are JSON; errors use a non-200 status and `{"error": "..."}`.
 | DELETE | `/v1/volumes/{name}` | remove (`?force=true`, `?keep_directory=true`) |
 | POST | `/v1/volumes/{name}/attach` | attach (`instance`, optional `mount_path`, `no_restart`) |
 | POST | `/v1/volumes/{name}/detach` | detach (`instance` optional, `no_restart`) |
+| GET | `/v1/sessions` | open sessions |
+| POST | `/v1/sessions` | start one (`{"instance","command"?,"rows","cols"}`) |
+| DELETE | `/v1/sessions/{id}` | kill it |
+| POST | `/v1/sessions/{id}/attach` | hijack the connection into the terminal stream (operator socket only) |
 | GET | `/v1/names` | pod name -> address (the `/etc/hosts` block) |
 | POST | `/v1/names/sync` | rewrite the block (`{"name": "..."}` for one guest) |
 | GET | `/v1/exposures` | published internal ports |
@@ -510,8 +514,13 @@ mvm restart dev1
 mvm destroy dev1 --dry-run
 mvm destroy dev1
 
-mvm enter dev1                # interactive console (also: mvm enter 301 / <pve name>)
+mvm enter dev1                # persistent shell: Ctrl-P Ctrl-Q detaches
+mvm enter dev1                # ... run it again to re-attach to that shell
+mvm session ls                # open sessions (instance, command, age, size)
+mvm session attach 3f2a1b    # join one from any terminal
+mvm session kill 3f2a1b      # end it
 mvm exec dev1 -- hostname     # one command, no ssh
+mvm exec -t dev1 -- top       # a command with a terminal (session-backed)
 mvm logs dev1 --lines 200     # journal of the container
 
 mvm volume create data
@@ -596,8 +605,10 @@ Options below are the long form; `--help` on any action shows the same list.
 | `inspect NAME` | — |
 | `start` / `stop` / `restart NAME` | — |
 | `destroy NAME` | `--dry-run`, `--force` (purge disks and options) |
-| `enter [GUEST]` / `shell` | `--dry-run` |
-| `exec GUEST -- CMD...` | `--timeout SECONDS` |
+| `enter [GUEST]` / `shell` | `--dry-run` (attaches to the instance's live session) |
+| `exec GUEST -- CMD...` | `--timeout SECONDS`, `-t`/`--tty` |
+| `session new INSTANCE [-- CMD...]` | `--attach` |
+| `session ls` / `attach ID` / `kill ID` | `attach --dry-run` |
 | `logs GUEST` | `--lines N` |
 | `nodes` / `guests` / `ip pool` / `profile list` | — |
 | `gpu list` | — (shows every holder: `LEASED_TO` is a list) |
@@ -1133,6 +1144,31 @@ bridge; mvm adds two conveniences on top of it, both **inside** the cluster:
   from any other pod.
 
 No DNS server, resolver change or daemon is involved.
+
+### Persistent sessions (`mvm enter`, `mvm session`)
+
+A shell that survives the terminal, the network and an API restart - the same
+model `docker exec -it` / `docker attach` use, adapted to `pct`:
+
+```
+client ──framed stream over the operator socket──► mvm-api ──relay──► holder
+                                                                       │ pty
+                                                                       ▼
+                                                          pct enter/exec in the guest
+```
+
+- `mvm enter POD` opens a session (or **re-attaches** to the one already
+  running for that pod). `Ctrl-P Ctrl-Q` detaches; the shell keeps running.
+- `mvm session new POD [-- CMD]`, `mvm session ls`, `mvm session attach ID`,
+  `mvm session kill ID`.
+- `mvm exec -t POD -- CMD` runs one command with a terminal.
+- The holder is a separate process in its own systemd unit, so restarting or
+  upgrading `mvm-api` does not kill your shell; closing the lid, losing the
+  network or killing the CLI only detaches.
+- A 256 KiB scrollback is replayed on attach, several clients can share one
+  session, and window size changes are forwarded to the pty.
+- Sessions end with the pod (`stop`/`destroy`), when the command exits (the exit
+  code comes back to the client), or with `mvm session kill`.
 
 ### Internal ports (`mvm expose`)
 

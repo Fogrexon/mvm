@@ -21,6 +21,9 @@ api:
   # the listening port from this range.
   expose:
     range: [17000, 17999]
+  # `mvm session` (and `mvm enter`) register here: one socket + state file per
+  # open shell.  tmpfs on purpose - a session does not survive a reboot.
+  session_dir: /run/mvm/sessions
   # Agent access inside guests: scoped token + the mvm CLI, written in on
   # create/start. False disables the bootstrap entirely.
   auto_agent: true

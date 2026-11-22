@@ -1002,6 +1002,7 @@ class Provisioner:
             if str(token_row.get("instance")) == name:
                 self.db.revoke_token(int(token_row["id"]))
         self.db.delete_instance(name)
+        self._kill_sessions(name)
         self.sync_names()
         self.db.record_op(
             "instance.destroy",
@@ -1021,6 +1022,21 @@ class Provisioner:
         if not inst.get("node"):
             inst["node"] = self.default_node()
         return inst
+
+    def _kill_sessions(self, name: str) -> list[str]:
+        """End the sessions of an instance that stops or disappears."""
+        from .session import DEFAULT_DIR, kill_sessions_for_instance
+
+        directory = str((self.cfg.get("api") or {}).get("session_dir") or DEFAULT_DIR)
+        try:
+            killed = kill_sessions_for_instance(name, directory)
+        except Exception as exc:  # noqa: BLE001 - never block a stop/destroy
+            self.db.record_op("session.kill", name, "failed", str(exc))
+            return []
+        if killed:
+            self.db.record_op("session.kill", name, "ok",
+                              f"ids={','.join(killed)} (instance went away)")
+        return killed
 
     def guest_names(self) -> dict[str, str]:
         """name -> address for every running instance (pod-to-pod DNS)."""
@@ -1197,6 +1213,7 @@ class Provisioner:
             f"vmid={vmid} node={node} gpu_leases_released={released}",
         )
         # A stopped pod has no address, so it must leave the other pods' names.
+        self._kill_sessions(name)
         self.sync_names()
         return {"name": name, "vmid": vmid, "node": node, "state": "stopped",
                 "gpu_leases_released": released}

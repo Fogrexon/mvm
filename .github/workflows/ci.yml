@@ -105,6 +105,9 @@ jobs:
       - name: Create path (vmid reservation -> instance row -> state)
         run: sh tests/create_smoke.sh
 
+      - name: Persistent sessions (pty, detach, re-attach, exit codes)
+        run: sh tests/session_smoke.sh
+
       - name: Pod-to-pod names and internal ports
         run: sh tests/net_smoke.sh
 
