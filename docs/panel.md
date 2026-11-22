@@ -19,7 +19,7 @@ browser ──HTTP──▶ mvm/panel.py (127.0.0.1:8790, root)
 | `web/index.html` | SPA shell, nav, inline icon sprite |
 | `web/css/base.css` | tokens, background layers, topbar, footer, layout |
 | `web/css/components.css` | glass panels, buttons, chips, rings, toasts, modals, fields |
-| `web/css/views.css` | overview / instances / volumes / create layouts + breakpoints |
+| `web/css/views.css` | overview / instances / volumes / create / spaces layouts + breakpoints |
 | `web/js/app.js` | hash router, poll loop, chrome (status, providers, sync) |
 | `web/js/api.js` | same-origin fetch client (`<base>/api/...`) |
 | `web/js/store.js` | shared state + refresh hook |

@@ -21,6 +21,11 @@ The API is cluster-aware: ``/v1/nodes`` reports every node, instances carry the
 node they were placed on, and ``/v1/exec`` accepts any guest reference (mvm
 instance name, PVE hostname, or VMID).
 
+Pod-to-pod networking: ``/v1/names`` (name -> address, the managed
+``/etc/hosts`` block), ``/v1/names/sync`` and ``/v1/exposures`` (a listener on
+the bridge address that forwards into one pod).  Both are cluster-internal; the
+API never publishes anything to the outside world.
+
 Federation: ``GET /v1/providers`` reports the local provider plus every
 configured remote one (with per-provider timeouts - an unreachable remote is
 reported, never raised), and ``GET /v1/instances?provider=<name>`` reads one

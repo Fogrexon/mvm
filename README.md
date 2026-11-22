@@ -9,7 +9,11 @@ live Proxmox state, a SQLite state database and a small REST API.
 It also gives you a keyless way into **any** container on the node — mvm-managed
 or hand-managed infra — with `mvm enter` / `mvm exec` (no sshd, no guest keys).
 On a node, operators use the CLI over a unix socket: **no `sudo`, no group and no
-shared secret** ([Access model](#access-model)). Two extras round it out: a
+shared secret** ([Access model](#access-model)). Pods find each other by name
+(`mvm dns`, a managed `/etc/hosts` block) and a pod port can be published on the
+bridge for the other pods (`mvm expose`) — both **cluster-internal only**: mvm
+does not touch tailscale or the outside world, a gateway pod does that
+([Networking](#networking-and-exposure)). Two extras round it out: a
 **graphical web panel** (`mvm panel`, boat.dev-style mission control) and
 **federation** — one `mvm` can drive other `mvm` instances over HTTP to manage
 their containers ("pods") from a single place.
@@ -51,6 +55,8 @@ config files.
     ├── provision.py          placement, lifecycle, guest resolution
     ├── images.py             OCI image -> LXC template containers (Cua Spaces)
     ├── spaces.py             Cua Spaces: one Space == one Proxmox LXC
+    ├── dns.py                pod names: the managed /etc/hosts block
+    ├── expose.py             internal port publishing (bridge -> pod)
     ├── reconcile.py          cluster-wide DB ↔ Proxmox drift report and --fix
     ├── api.py                REST API (TCP + operator unix socket)
     ├── providers.py          federation: remote mvm instances over HTTP
@@ -248,6 +254,12 @@ prefixed automatically.
    instance). An exclusive lease always wins: it blocks new holders, and asking
    for `exclusive` while shared holders exist is refused. `create --no-start`
    does not park a GPU either.
+
+9. **Nothing is exposed outside the cluster.** `mvm expose` binds the bridge
+   address (`api.agent_host`) only, never `0.0.0.0`, and mvm never edits
+   tailscale, firewall or DNS settings. Publishing to another machine is a
+   gateway pod's job; pods reach each other over the bridge
+   ([Networking](#networking-and-exposure)).
 
 ### PVE 9 device passthrough note
 
@@ -889,12 +901,13 @@ listener on the bridge address with the same token checks:
 
 ```yaml
 api:
-  host: 127.0.0.1          # host + tailnet proxy
+  host: 127.0.0.1          # the host itself (and any proxy you run)
   agent_host: 192.0.2.9    # containers reach this one
 ```
 
 Both listeners share the same handler; the admin token still only lives on the
-host, and the tailnet proxy keeps pointing at the loopback listener.
+host, and a proxy you run in front of it keeps pointing at the loopback
+listener.
 
 > `mvm-api.service` must run with `UMask=0022`, not `0077`. Proxmox extracts an
 > unprivileged rootfs as the mapped uid, so with `0077` the `/var/lib/lxc/<vmid>`
