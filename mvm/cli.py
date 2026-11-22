@@ -4,8 +4,8 @@ Two backends:
 
   * ``api``    - talk to mvm-api (default when ``mode: api``).  On the host the
                  CLI uses the operator unix socket (``api.socket``): root and
-                 members of ``api.socket_group`` are authenticated by uid, so
-                 no sudo and no shared secret are needed.  Elsewhere (inside a
+                 users listed in ``api.socket_operators_file`` are authenticated
+                 by uid, so no sudo and no shared secret are needed.  Elsewhere (inside a
                  guest, or with the socket disabled) it uses TCP plus the token
                  in ``token_file``.
   * ``direct`` - operate on Proxmox and SQLite in-process (requires root).
@@ -24,6 +24,7 @@ import argparse
 import http.client
 import json
 import os
+import pwd
 import shlex
 import signal
 import socket
@@ -37,9 +38,11 @@ from .config import (
     LOCAL_PROVIDER_NAME,
     default_config_path,
     load_config,
+    read_operators,
     read_token_file,
     require_config_file,
     socket_settings,
+    write_operators,
 )
 from .db import Database, DbError
 from .images import ImageError, Images
@@ -191,7 +194,7 @@ class ApiBackend:
         self.token_path = str(cfg["token_file"])
         sock = socket_settings(cfg)
         self.socket_path = sock["path"]
-        self.socket_group = sock["group"]
+        self.socket_operators = sock["operators"]
         self.cfg = cfg
         self._transport: str | None = None
         self._token_value: str | None = None
@@ -212,11 +215,10 @@ class ApiBackend:
             try:
                 probe.connect(self.socket_path)
             except PermissionError:
-                group = self.socket_group or "mvm"
                 reasons.append(
-                    f"permission denied on {self.socket_path}: this user is not in"
-                    f" the {group!r} group (grant it with: sudo usermod -aG {group}"
-                    f" $USER, then log in again or run `newgrp {group}`)"
+                    f"permission denied on {self.socket_path}: this user is not an"
+                    " mvm operator (ask an operator to run: sudo mvm operator add"
+                    f" {pwd.getpwuid(os.getuid()).pw_name})"
                 )
             except FileNotFoundError:
                 reasons.append(f"{self.socket_path} does not exist"
@@ -472,6 +474,16 @@ class ApiBackend:
 
     def operations(self, limit: int) -> list[dict[str, Any]]:
         return self._request("GET", f"/v1/operations?limit={limit}")["operations"]
+
+    # -- operators (who may use the unix socket) -----------------------
+    def operators(self) -> dict[str, Any]:
+        return self._request("GET", "/v1/operators")
+
+    def operator_add(self, user: str) -> dict[str, Any]:
+        return self._request("POST", "/v1/operators", {"user": user})
+
+    def operator_remove(self, user: str) -> dict[str, Any]:
+        return self._request("DELETE", f"/v1/operators/{user}")
 
     # -- agent tokens --------------------------------------------------
     def whoami(self) -> dict[str, Any]:
@@ -741,6 +753,62 @@ class DirectBackend:
 
     def token_install_cli(self, instance: str) -> dict[str, Any]:
         return agent_mod.install_cli(self.cfg, instance, db=self.db, pve=self.pve)
+
+    # -- operators -----------------------------------------------------
+    def operators(self) -> dict[str, Any]:
+        import pwd as pwd_mod
+
+        settings = socket_settings(self.cfg)
+        rows = []
+        for entry in read_operators(settings["operators"]):
+            row: dict[str, Any] = {"entry": entry, "uid": None, "user": None}
+            try:
+                account = (pwd_mod.getpwuid(int(entry)) if entry.isdigit()
+                           else pwd_mod.getpwnam(entry))
+            except (KeyError, ValueError):
+                row["note"] = "unknown user (kept as written)"
+            else:
+                row.update(uid=account.pw_uid, user=account.pw_name)
+            rows.append(row)
+        return {"file": settings["operators"], "groups": settings["groups"],
+                "operators": rows}
+
+    def operator_add(self, user: str) -> dict[str, Any]:
+        import pwd as pwd_mod
+
+        settings = socket_settings(self.cfg)
+        path = settings["operators"]
+        if not path:
+            raise CliError("api.socket_operators_file is empty; set it to manage"
+                           " operators, or use api.socket_groups")
+        try:
+            account = (pwd_mod.getpwuid(int(user)) if user.isdigit()
+                       else pwd_mod.getpwnam(user))
+        except (KeyError, ValueError) as exc:
+            raise CliError(f"no such local user: {user}") from exc
+        entries = read_operators(path)
+        if account.pw_name not in entries and str(account.pw_uid) not in entries:
+            entries.append(account.pw_name)
+            write_operators(path, entries)
+        return {"file": path, "user": account.pw_name, "uid": account.pw_uid,
+                "operators": entries}
+
+    def operator_remove(self, user: str) -> dict[str, Any]:
+        import pwd as pwd_mod
+
+        path = socket_settings(self.cfg)["operators"]
+        entries = read_operators(path)
+        names = {user}
+        try:
+            names.add(pwd_mod.getpwuid(int(user)).pw_name if user.isdigit()
+                      else pwd_mod.getpwnam(user).pw_name)
+        except (KeyError, ValueError):
+            pass
+        kept = [item for item in entries if item not in names]
+        if len(kept) == len(entries):
+            raise CliError(f"{user} is not in {path}")
+        write_operators(path, kept)
+        return {"file": path, "removed": user, "operators": kept}
 
     def token_list(self) -> list[dict[str, Any]]:
         rows = self.db.list_tokens(include_revoked=True)
@@ -1854,6 +1922,48 @@ def cmd_token(cfg: dict[str, Any], args: argparse.Namespace) -> int:
     raise CliError(f"unknown token action {action!r}")
 
 
+def cmd_operator(cfg: dict[str, Any], args: argparse.Namespace) -> int:
+    """Who may use the operator socket: `mvm operator ls|add|rm`."""
+    action = args.operator_action or "ls"
+    backend = get_backend(cfg)
+    if action == "add":
+        result = backend.operator_add(args.user)
+    elif action == "rm":
+        result = backend.operator_remove(args.user)
+    else:
+        result = backend.operators()
+    if action in {"add", "rm"}:
+        if args.output == "json":
+            _emit_json(result)
+        else:
+            verb = "added" if action == "add" else "removed"
+            print(f"{verb} {result.get('user') or result.get('removed')}"
+                  f" ({result['file']})")
+            print("  effective immediately; no re-login or group needed")
+        return 0
+    if args.output == "json":
+        _emit_json(result)
+        return 0
+    print(f"operators file: {result.get('file') or '-'}")
+    print(f"extra groups:   {', '.join(result.get('groups') or []) or '-'}")
+    rows = result.get("operators") or []
+    if not rows:
+        print("(root only; add a user with `sudo mvm operator add USER`)")
+        return 0
+    _emit_table(
+        [
+            {
+                "user": row.get("user") or row.get("entry"),
+                "uid": row.get("uid") if row.get("uid") is not None else "-",
+                "note": row.get("note") or "",
+            }
+            for row in rows
+        ],
+        [("user", "USER"), ("uid", "UID"), ("note", "NOTE")],
+    )
+    return 0
+
+
 def cmd_operations(cfg: dict[str, Any], args: argparse.Namespace) -> int:
     backend = get_backend(cfg)
     rows = backend.operations(args.limit)
@@ -2582,6 +2692,23 @@ def build_parser() -> argparse.ArgumentParser:
                                         aliases=["rm"], help="revoke a token")
     token_revoke.add_argument("id", type=int)
     token_revoke.set_defaults(func=cmd_token)
+
+    operator = sub.add_parser(
+        "operator", help="who may use the operator socket (no sudo needed)")
+    operator_sub = operator.add_subparsers(dest="operator_action", metavar="ACTION")
+    operator_ls = operator_sub.add_parser("ls", parents=[common],
+                                          aliases=["list"],
+                                          help="list operators")
+    operator_ls.set_defaults(func=cmd_operator)
+    operator_add = operator_sub.add_parser("add", parents=[common],
+                                           help="let a local user run mvm without sudo")
+    operator_add.add_argument("user")
+    operator_add.set_defaults(func=cmd_operator)
+    operator_rm = operator_sub.add_parser("rm", parents=[common],
+                                          aliases=["remove"],
+                                          help="take the permission away again")
+    operator_rm.add_argument("user")
+    operator_rm.set_defaults(func=cmd_operator)
 
     operations = sub.add_parser("operations", parents=[common],
                                 help="show the operations log")

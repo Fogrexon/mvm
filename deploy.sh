@@ -9,20 +9,21 @@
 #   sudo ./deploy.sh --dry-run       show what would change, change nothing
 #   sudo ./deploy.sh --uninstall     remove code, CLI and units (keeps data)
 #
-# Operators are root and the members of the `mvm` group (api.socket_group).
-# They use the CLI without sudo: mvm-api listens on /run/mvm/mvm.sock and
-# authenticates them by uid (SO_PEERCRED) - no token is shared.  The user who
-# runs this script through sudo is added by default (they are root already,
-# so it grants nothing new).  Membership is equivalent to the admin token:
-# grant it like the docker / incus-admin group.
+# Operators use the CLI without sudo: mvm-api listens on /run/mvm/mvm.sock and
+# authenticates them by uid (SO_PEERCRED) - no token, no group, no re-login.
+# The list lives in /etc/mvm/operators (one line per user, edit it with
+# `mvm operator ls|add|rm`).  The user who runs this script through sudo is
+# recorded automatically; --grant USER adds more.  Being listed is equivalent
+# to holding the admin token, so only add people you would give root on a
+# container to.
 #
 # Live layout:
 #   /opt/mvm              Python package (PYTHONPATH root) + docs/ + web/
 #   /usr/local/bin/mvm    CLI wrapper
 #   /usr/local/bin/mvm-panel  panel launcher
-#   /etc/mvm/             config.yaml (root:mvm 0640) + token (root 0600)
-#                         (never overwritten; modes are enforced)
-#   /run/mvm/mvm.sock     operator socket (made by mvm-api, root:mvm 0660)
+#   /etc/mvm/             config.yaml (0644: no secrets) + token (root 0600)
+#                         + operators (who may use the socket), never overwritten
+#   /run/mvm/mvm.sock     operator socket (made by mvm-api; uid auth)
 #   /etc/systemd/system/  mvm-*.service, mvm-*.timer
 #   /var/lib/mvm/         database + volumes    (never overwritten)
 #
@@ -134,7 +135,7 @@ if [ "$UNINSTALL" = 1 ]; then
     info "removed code, CLI and systemd units."
     warn "kept on purpose — delete by hand if you really want to:"
     info "  $MVM_ETC/    config + API token"
-    info "  group mvm    operator group (groupdel mvm)"
+    info "  $MVM_ETC/operators   who may run mvm without root"
     info "  $MVM_STATE/  database + volumes (your data)"
     warn "destroy mvm containers (mvm list, mvm destroy) before deleting the database"
     exit 0
@@ -196,18 +197,22 @@ info "$BIN_DIR/mvm, $BIN_DIR/mvm-panel"
 # ------------------------------------------------------------------- state --
 step "Preparing $MVM_ETC and $MVM_STATE"
 if [ "$DRY_RUN" = 1 ]; then
-    printf '    %s+ install -d -m 0750 %s %s/providers%s\n' "$DIM" "$MVM_ETC" "$MVM_ETC" "$OFF"
+    printf '    %s+ install -d -m 0755 %s %s/providers %s/providers 0700%s\n' \
+        "$DIM" "$MVM_ETC" "$MVM_ETC" "$MVM_STATE" "$OFF"
     printf '    %s+ install -d -m 0700 %s%s\n' "$DIM" "$MVM_STATE" "$OFF"
 else
-    install -d -m 0750 "$MVM_ETC"
+    install -d -m 0755 "$MVM_ETC"
     install -d -m 0750 "$MVM_ETC/providers"
     install -d -m 0700 "$MVM_STATE"
 fi
 
+# config.yaml carries no secrets (tokens are separate 0600 files), and any
+# local user may need to read it to find the API: keep it world-readable.
 if [ -e "$MVM_ETC/config.yaml" ]; then
-    info "$MVM_ETC/config.yaml exists — left untouched"
+    run chmod 0644 "$MVM_ETC/config.yaml"
+    info "$MVM_ETC/config.yaml exists — left untouched (mode 0644)"
 else
-    run install -m 0640 "$HERE/config.example.yaml" "$MVM_ETC/config.yaml"
+    run install -m 0644 "$HERE/config.example.yaml" "$MVM_ETC/config.yaml"
     warn "$MVM_ETC/config.yaml created from the example — EDIT IT"
     dim "  at minimum: network (bridge, ip_pool), storage.*, volumes_root"
 fi
@@ -215,42 +220,43 @@ fi
 run install -m 0644 "$HERE/config.example.yaml" "$MVM_HOME/config.yaml"
 
 # ---------------------------------------------------------------- operators --
-# The socket group comes from the live config (api.socket_group, default mvm).
-MVM_GROUP=$(PYTHONPATH="$HERE" MVM_CONFIG="$MVM_ETC/config.yaml" python3 -c '
+# Who may use the operator socket.  No group is needed: the daemon authorises
+# each request by uid against this file, so changes apply at once.
+MVM_OPERATORS=$(PYTHONPATH="$HERE" MVM_CONFIG="$MVM_ETC/config.yaml" python3 -c '
 import mvm.config as c
-print(c.socket_settings(c.load_config())["group"])' 2>/dev/null) || MVM_GROUP=mvm
-step "Operator access (group ${MVM_GROUP:-<none>})"
-if [ -z "$MVM_GROUP" ]; then
-    warn "api.socket_group is empty: only root can use the operator socket"
+print(c.socket_settings(c.load_config())["operators"])' 2>/dev/null) || \
+    MVM_OPERATORS=$MVM_ETC/operators
+step "Operators (${MVM_OPERATORS:-<none>})"
+if [ -z "$MVM_OPERATORS" ]; then
+    warn "api.socket_operators_file is empty: only root can use the operator socket"
 else
-    if getent group "$MVM_GROUP" >/dev/null; then
-        info "group $MVM_GROUP: exists"
-    else
-        run groupadd --system "$MVM_GROUP"
-        info "group $MVM_GROUP: created"
+    run install -d -m 0755 "$MVM_ETC"
+    if [ ! -e "$MVM_OPERATORS" ]; then
+        if [ "$DRY_RUN" = 1 ]; then
+            printf '    %s+ create %s%s\n' "$DIM" "$MVM_OPERATORS" "$OFF"
+        else
+            printf '# Users who may run mvm without sudo (one name or uid per line).\n# They are operators, i.e. equivalent to the admin token.\n# Manage with: mvm operator ls | add USER | rm USER\n' \
+                > "$MVM_OPERATORS"
+            chmod 0644 "$MVM_OPERATORS"
+        fi
     fi
-    # Members read the config (it holds no secrets) and reach the socket.
-    # Tokens stay root-only: the socket authenticates by uid instead.
-    run chown root:"$MVM_GROUP" "$MVM_ETC"
-    run chmod 0750 "$MVM_ETC"
-    if [ -e "$MVM_ETC/config.yaml" ]; then
-        run chown root:"$MVM_GROUP" "$MVM_ETC/config.yaml"
-        run chmod 0640 "$MVM_ETC/config.yaml"
-    fi
-    info "$MVM_ETC: root:$MVM_GROUP 0750, config.yaml 0640"
-
     if [ "$GRANT_INVOKER" = 1 ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then
         GRANTS+=("$SUDO_USER")
     fi
     for user in "${GRANTS[@]}"; do
         id "$user" >/dev/null 2>&1 || die "--grant: no such user: $user"
-        if id -nG "$user" | tr ' ' '\n' | grep -qx "$MVM_GROUP"; then
+        if grep -qx "$user" "$MVM_OPERATORS" 2>/dev/null; then
             info "$user: already an operator"
+        elif [ "$DRY_RUN" = 1 ]; then
+            printf '    %s+ echo %s >> %s%s\n' "$DIM" "$user" "$MVM_OPERATORS" "$OFF"
         else
-            run usermod -aG "$MVM_GROUP" "$user"
-            info "$user: added to $MVM_GROUP (effective at next login, or: newgrp $MVM_GROUP)"
+            printf '%s\n' "$user" >> "$MVM_OPERATORS"
+            info "$user: is now an operator (effective immediately)"
         fi
     done
+    if [ "$DRY_RUN" = 0 ]; then
+        info "operators: $(grep -v '^#' "$MVM_OPERATORS" | grep -v '^$' | tr '\n' ' ' || true)"
+    fi
 fi
 # Secrets are never group- or world-readable, whatever an older install left.
 for secret in "$MVM_ETC/token" "$MVM_ETC"/providers/*.token; do
@@ -347,7 +353,7 @@ else
     if systemctl is-active --quiet mvm-api.service 2>/dev/null; then
         sock=/run/mvm/mvm.sock
         if [ -S "$sock" ]; then
-            info "socket: $(stat -c '%n %U:%G %a' "$sock")"
+            info "socket: $(stat -c '%n %U:%G %a' "$sock") (uid-authenticated)"
             for user in "${GRANTS[@]}"; do
                 if out=$(runuser -u "$user" -- "$BIN_DIR/mvm" token whoami 2>&1); then
                     info "$user: CLI works without root ($(printf '%s' "$out" | tr -s ' \n' ' ' | cut -c1-70))"
@@ -378,5 +384,5 @@ ${OK}deployed to $MVM_HOME${OFF}
   next, on a fresh install:
     1. edit $MVM_ETC/config.yaml
     2. build a base template       (INSTALL.md §4)
-    3. mvm create demo --profile lightweight    (as root or a member of ${MVM_GROUP:-mvm})
+    3. mvm create demo --profile lightweight    (as root or an operator: mvm operator ls)
 EOF

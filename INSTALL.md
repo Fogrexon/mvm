@@ -38,20 +38,26 @@ That installs the package to `/opt/mvm`, the CLI to `/usr/local/bin/mvm`, both
 systemd units, and generates `/etc/mvm/token` on first API start. You still need
 a **base template** (step 4) before you can create instances.
 
-It also creates the **`mvm` group** and adds you (the user who ran `sudo`) to it.
-Members run `mvm` without `sudo`: the CLI talks to `mvm-api` over
+It also records you (the user who ran `sudo`) in **`/etc/mvm/operators`**.
+Operators run `mvm` without `sudo`: the CLI talks to `mvm-api` over
 `/run/mvm/mvm.sock`, which authenticates them by uid - no token is copied or
-shared. Log in again (or run `newgrp mvm`) once so your shell has the group,
-then check:
+shared, no group to join, no re-login:
 
 ```bash
 mvm token whoami      # kind admin, via socket, user <you>
 ```
 
-More operators: `sudo ./deploy.sh --grant alice` (or `sudo usermod -aG mvm alice`).
-Revoke with `sudo gpasswd -d alice mvm` (effective immediately). Group membership
-is equivalent to the admin token - grant it like the `docker` group.
-`--no-grant` skips adding yourself.
+More operators, from your normal shell (effective immediately):
+
+```bash
+mvm operator ls
+mvm operator add alice
+mvm operator rm alice
+```
+
+`sudo ./deploy.sh --grant alice` does the same during an install/upgrade, and
+`--no-grant` skips adding yourself. Being an operator is equivalent to holding
+the admin token - only add people you would give root on a guest to.
 
 ---
 
@@ -342,7 +348,8 @@ before deleting the database, otherwise they become unowned Proxmox guests.
 | `pct stop: Unknown option: force` | PVE 9 removed it; already handled by `mvm` |
 | Panel shows "offline" | `mvm-api` is down or the token file is unreadable: `systemctl status mvm-api`, `ls -l /etc/mvm/token` |
 | Provider probe fails with `token file … is mode 06xx` | provider tokens must be `0600` |
-| `permission denied on /run/mvm/mvm.sock: this user is not in the 'mvm' group` | `sudo usermod -aG mvm $USER`, then log in again (or `newgrp mvm`) |
+| `uid 1000(you) is not an mvm operator on this host` | an operator runs `mvm operator add you` (or `sudo mvm operator add you`); no re-login needed |
+| `permission denied on /run/mvm/mvm.sock` | `api.socket_mode: '0660'` is set and you are in none of `api.socket_groups`: use 0666, or add a group |
 | `/run/mvm/mvm.sock does not exist` | `mvm-api` is not running (or older than this release): `sudo systemctl restart mvm-api` |
 | `mvm enter` says the console needs the operator socket | you are talking to the API over TCP (inside a guest, or `api.socket: ''`); use `mvm exec` there |
 

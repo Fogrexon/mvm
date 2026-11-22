@@ -6,12 +6,14 @@ api:
   host: 127.0.0.1
   port: 8787
   max_body_bytes: 1048576
-  # Operator socket: root and members of socket_group use the CLI without sudo;
-  # the API authenticates them by uid (SO_PEERCRED), no token involved.
-  # Membership is equivalent to the admin token. '' disables the socket.
+  # Operator socket: root and the users listed in socket_operators_file use the
+  # CLI without sudo; the API authenticates them by uid (SO_PEERCRED), no token
+  # and no group involved.  Being listed is equivalent to holding the admin
+  # token.  Manage the list with `mvm operator ls|add|rm` (takes effect at once).
   socket: /run/mvm/mvm.sock
-  socket_group: mvm
-  socket_mode: '0660'     # never world-accessible (0xx7 is refused)
+  socket_operators_file: /etc/mvm/operators
+  socket_groups: []        # optional: also accept members of these groups
+  socket_mode: '0666'      # connect + authorise per request; 0660 = group gate
   # Extra address the API listens on so guests can reach it (the host's bridge
   # IP). Leave empty to serve loopback only.
   agent_host: ''

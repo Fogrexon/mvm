@@ -54,9 +54,10 @@ Installed paths:
 | --- | --- |
 | `/opt/mvm` | package (root-owned) |
 | `/usr/local/bin/mvm` | thin wrapper: `PYTHONPATH=/opt/mvm python3 -m mvm` |
-| `/etc/mvm/config.yaml` | configuration (`root:mvm 0640`; holds no secrets) |
+| `/etc/mvm/config.yaml` | configuration (`0644`; holds no secrets) |
+| `/etc/mvm/operators` | who may use the socket without sudo (`0644`) |
 | `/etc/mvm/token` | admin bearer token, `root 0600`, generated on first use |
-| `/run/mvm/mvm.sock` | operator socket, `root:mvm 0660` (created by `mvm-api`) |
+| `/run/mvm/mvm.sock` | operator socket (created by `mvm-api`) |
 | `/etc/systemd/system/mvm-api.service` | API service (root, `Type=simple`, restart on failure) |
 | `/var/lib/mvm/mvm.db` | SQLite state (mode `0600`) |
 | `/var/lib/mvm/volumes/` | default volumes root |
@@ -82,10 +83,9 @@ units, and creates `/etc/mvm/config.yaml` from `config.example.yaml` on first
 run. `./deploy.sh --dry-run` shows what would change; re-running it is the
 upgrade path (`git pull && sudo ./deploy.sh --restart`).
 
-`deploy.sh` also creates the `mvm` group and adds the user who ran it through
-`sudo` (`--grant USER` adds more, `--no-grant` skips it). Members of that group
-use `mvm` **without sudo** - see [Access model](#access-model). Log in again (or
-`newgrp mvm`) once so the new group applies to your shell.
+`deploy.sh` also records the user who ran it through `sudo` as an **operator**,
+so they use `mvm` **without sudo** from the next command on - no group to join, no
+re-login (see [Access model](#access-model)).
 
 Then build one base template (see [INSTALL.md §4](INSTALL.md#4-build-the-base-lxc-template-required))
 and `mvm create demo --profile lightweight`.
@@ -118,7 +118,7 @@ with mvm.Database.open(cfg["db_path"]) as db:   # ~/.local/share/mvm/mvm.db
 Pin a revision if you want reproducibility:
 
 ```bash
-pip install "git+https://github.com/Fogrexon/mvm.git@v0.5.0"
+pip install "git+https://github.com/Fogrexon/mvm.git@v0.6.0"
 ```
 
 Anything that actually mutates the cluster still has to run on a node (it shells
@@ -225,9 +225,9 @@ prefixed automatically.
    through the privileged local socket; no guest ssh, keys or password needed.
 7. **No shared secret for local operators.** On the host the CLI talks to
    `mvm-api` over `/run/mvm/mvm.sock`; the kernel tells the daemon the caller's
-   uid (`SO_PEERCRED`), and only root and members of `api.socket_group` are
-   accepted (re-checked against the account database on every request). The
-   admin token never has to leave `root 0600`. See [Access model](#access-model).
+   uid (`SO_PEERCRED`), and the daemon checks that uid against
+   `/etc/mvm/operators` (or `api.socket_groups`) on every request. The admin
+   token never has to leave `root 0600`. See [Access model](#access-model).
 8. **GPU leases** default to `exclusive` (one holder at a time, per node id)
    and follow the **running** state: `stop` releases the lease so a parked pod
    cannot block every other GPU pod, and `start` re-acquires it (refusing with
@@ -261,6 +261,10 @@ important ones:
 | `db_path` | `/var/lib/mvm/mvm.db` | SQLite state |
 | `token_file` | `/etc/mvm/token` | API bearer token, `0600` |
 | `api.host` / `api.port` | `127.0.0.1` / `8787` | API bind address |
+| `api.socket` | `/run/mvm/mvm.sock` | operator socket (`''` disables it) |
+| `api.socket_operators_file` | `/etc/mvm/operators` | who may use it ([Access model](#access-model)) |
+| `api.socket_groups` | `[]` | optional: also accept these groups |
+| `api.socket_mode` | `0666` | `0666` = authorise per request, `0660` = group gate |
 | `storage.rootfs` | `local-lvm` | storage for instance rootfs |
 | `storage.templates` | `local` | storage holding the LXC template |
 | `template` | `local:vztmpl/mvm-base.tar.zst` | default LXC template |
@@ -295,40 +299,75 @@ Who may do what, and how they prove it:
 
 | Caller | Transport | Credential | Rights |
 | --- | --- | --- | --- |
-| root, or a member of `api.socket_group` (default `mvm`) on the host | `/run/mvm/mvm.sock` | none - the kernel reports the uid (`SO_PEERCRED`) | operator (everything) |
+| root, or a user in `/etc/mvm/operators` (or `api.socket_groups`) on the host | `/run/mvm/mvm.sock` | none - the kernel reports the uid (`SO_PEERCRED`) | operator (everything) |
 | a script / the web panel / a remote mvm | TCP `api.host:api.port` | admin token (`/etc/mvm/token`, root 0600) | operator |
 | an agent inside a guest | TCP `api.agent_host:api.port` | scoped agent token | what the token allows ([Agent tokens](#agent-tokens-letting-a-container-drive-other-containers)) |
 
+There is nothing to join and nothing to log out of. `deploy.sh` records the
+user who ran it; after that:
+
 ```bash
-sudo usermod -aG mvm alice      # or: sudo ./deploy.sh --grant alice
-# alice, after logging in again:
-mvm token whoami                # kind=admin via=socket uid=... user=alice
-mvm ls && mvm enter dev1        # no sudo
-sudo gpasswd -d alice mvm        # revoke: effective immediately
+mvm token whoami            # kind=admin via=socket uid=... user=alice
+mvm ls && mvm enter dev1    # no sudo, no group, no re-login
+
+mvm operator ls             # who is allowed right now
+mvm operator add bob        # ... or: sudo mvm operator add bob
+mvm operator rm bob         # effective immediately
 ```
+
+Why this instead of a `docker`-style group:
+
+* **No group means no re-login.** A group is only read at login, so a fresh
+  grant seems broken until the user logs out and back in, and every new machine
+  needs `groupadd` + `usermod`. Here the daemon reads one small text file per
+  request, so `mvm operator add` works in the current shell, on every machine,
+  without touching `/etc/group`.
+* **Auditable and copyable.** `/etc/mvm/operators` is one name per line next to
+  the config; it goes into your provisioning (Ansible, cloud-init, a dotfiles
+  script) as a file, not as a side effect of running `usermod`.
+* **Groups still work** if you want them: `api.socket_groups: [mvm]` accepts
+  members of those groups too (checked against the account database, so
+  `gpasswd -d` is immediate). `socket_mode: '0660'` makes the socket file itself
+  the gate instead.
 
 Design notes:
 
-* **Membership of the group is equivalent to the admin token.** An operator can
-  exec as root inside any guest, attach host directories under the volume roots
-  and pass GPUs through - grant it like the `docker` or `incus-admin` group.
-  `api.socket_mode` refuses any mode that opens the socket to other users, and
-  `api.socket: ''` disables the socket entirely (root then uses the token).
+* **Being listed is equivalent to the admin token.** An operator can exec as
+  root inside any guest, attach host directories under the volume roots and
+  pass GPUs through. Only add people you would give root on a guest.
+* **The socket is connectable but not usable by everyone.** `api.socket_mode:
+  '0666'` lets any local user *connect* - authorisation happens per request and
+  a rejected peer gets 403 and is closed. That is the same exposure as the
+  loopback TCP port, which every local user can already reach (and is refused
+  without a token). Set `0660` if you prefer the filesystem to gate it too.
 * **Nothing needs `direct` mode any more.** Every command goes through the API:
   `logs` is `POST /v1/logs`, `token issue --install` / `token install-cli` are
   done by the daemon, remote providers whose token files are root-only are
   reached through `POST /v1/providers/NAME/forward`, and the interactive
   console (`mvm enter`/`shell`) hands the caller's terminal to the daemon with
-  `SCM_RIGHTS`, which runs `pct enter` on it (resizes are relayed, exit codes
-  come back). `--mode direct` remains as a break-glass path **for root only**
-  when the API is down; a non-root user gets the precise reason instead
-  (API not running, or not a member of the group).
+  `SCM_RIGHTS`, which runs `pct enter` on a pty it relays (resizes are relayed,
+  exit codes come back). `--mode direct` remains as a break-glass path **for
+  root only** when the API is down; a non-root user gets the precise reason
+  instead (API not running, or not listed as an operator).
 * **Audit.** Every mutating request is logged in the `mvm-api` journal with its
   caller (`by uid=1000(alice) via socket`, `by token #12 (worker)`), and console
   sessions are recorded in the operations log.
 * **Agents never get the socket.** A guest has no path to `/run/mvm`, its
   installed CLI config pins `socket: ''`, and agent tokens cannot reach the
-  console or provider-forward routes at all.
+  console, provider-forward or operator routes at all.
+
+### PVE 9 device passthrough note
+
+On PVE 9, `pct create`/`pct set` validate options against the PVE API schema and
+reject raw `lxc.mount.entry` / `lxc.cgroup2.*` options, and `/etc/pve` is outside
+this component's write scope. mvm therefore applies GPU devices with PVE 9's
+native `--devN path=/dev/...,mode=...` passthrough, which internally writes
+exactly the per-device allowlist and binds the device node into the container at
+startup. `gpu.plan_attach()` still produces the canonical `lxc.mount.entry` /
+allowlist lines and every dry run prints them, so the intended configuration is
+auditable. Volume attachment uses `mp[n]` with a host directory, which PVE renders
+as an `lxc.mount.entry` bind mount at start; volume directories are chowned to
+`volume_uid:volume_gid` (default `100000:100000`) for unprivileged containers.
 
 ## REST API
 
@@ -351,6 +390,9 @@ Responses are JSON; errors use a non-200 status and `{"error": "..."}`.
 | POST | `/v1/instances/{name}/agent` | (re)install the in-guest CLI |
 | POST | `/v1/tokens` | issue a token (`"install": true` writes it into the running guest) |
 | POST | `/v1/providers/{name}/forward` | relay one request to a remote provider (operator only) |
+| GET | `/v1/operators` | who may use the operator socket |
+| POST | `/v1/operators` | add an operator (`{"user": "alice"}`) |
+| DELETE | `/v1/operators/{user}` | remove an operator |
 | POST | `/v1/instances` | create (`dry_run` supported; response includes node) |
 | GET | `/v1/instances` | list owned instances (includes node) |
 | GET | `/v1/instances/{name}` | inspect (DB + live config + node) |
@@ -405,9 +447,9 @@ curl -s -X POST -H "$H" -H 'Content-Type: application/json' \
 ## CLI
 
 `mvm` is a thin wrapper (`/usr/local/bin/mvm`) and an API client. On the host it
-uses the operator socket, so root and members of the `mvm` group run every
-command - including `enter`, `logs` and `token issue --install` - without
-`sudo`. If the API is down, root (only) falls back to operating directly and says
+uses the operator socket, so root and the users listed in `/etc/mvm/operators`
+run every command - including `enter`, `logs` and `token issue --install` -
+without `sudo`. If the API is down, root (only) falls back to operating directly and says
 so on stderr; anyone else gets the reason (API not running / not in the group).
 
 ```sh

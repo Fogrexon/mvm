@@ -8,10 +8,11 @@ transports:
   ``token_file`` (default /etc/mvm/token, mode 0600) or a scoped agent token.
 * **Unix socket** (``api.socket``, default /run/mvm/mvm.sock, root:mvm 0660):
   no secret at all.  The kernel reports the caller's uid (``SO_PEERCRED``);
-  root and members of ``api.socket_group`` are the operator.  This is how a
-  local admin runs ``mvm`` without sudo, and it is also the only transport for
-  the interactive console (``mvm enter``), whose terminal file descriptors are
-  handed to the daemon with ``SCM_RIGHTS``.
+  root and every user in ``api.socket_operators_file`` (or ``api.socket_groups``)
+  are the operator, re-checked per request - so granting takes effect at once,
+  without a re-login.  This is how a local admin runs ``mvm`` without sudo, and
+  it is also the only transport for the interactive console (``mvm enter``),
+  whose terminal file descriptors are handed to the daemon with ``SCM_RIGHTS``.
 
 Responses are JSON; errors are JSON objects with an ``error`` key and a
 non-200 status.
@@ -63,8 +64,10 @@ from .config import (
     ConfigError,
     LOCAL_PROVIDER_NAME,
     ensure_token_file,
+    read_operators,
     read_token_file,
     socket_settings,
+    write_operators,
 )
 from .db import Database, DbError
 from .images import ImageError, Images
@@ -235,16 +238,53 @@ class Api:
         )
         routes.add("POST", r"/v1/reconcile", self.reconcile)
         routes.add("GET", r"/v1/operations", self.operations)
+        # Who may use the operator socket (operator-only; agent tokens have no
+        # route for it, so `tokens.classify` never lets them in).
+        routes.add("GET", r"/v1/operators", self.operators_list)
+        routes.add("POST", r"/v1/operators", self.operator_add)
+        routes.add("DELETE", r"/v1/operators/(?P<user>[A-Za-z0-9_.@-]{1,64}|\d+)",
+                   self.operator_remove)
 
     # -- authentication ------------------------------------------------
+    def is_operator(self, uid: int, user: str) -> bool:
+        """May this local uid use the operator socket?
+
+        Yes for root, for a user listed in the operators file (name or uid), and
+        for a member of one of ``api.socket_groups``.  Both lists are read on
+        every request, so adding or removing an operator takes effect at once -
+        no re-login, no group to join.
+        """
+        if uid == 0:
+            return True
+        operators = self.socket.get("operators") or ""
+        for entry in read_operators(operators):
+            if entry == user or entry == str(uid):
+                return True
+        for group in self.socket.get("groups") or []:
+            try:
+                gid = grp.getgrnam(str(group)).gr_gid
+            except KeyError:
+                continue
+            try:
+                groups = set(os.getgrouplist(user, pwd.getpwnam(user).pw_gid))
+            except KeyError:
+                return False
+            if gid in groups:
+                return True
+        return False
+
+    def operator_reason(self, uid: int, user: str) -> str:
+        operators = self.socket.get("operators") or "/etc/mvm/operators"
+        groups = ", ".join(self.socket.get("groups") or []) or "(none)"
+        return (f"uid {uid}({user}) is not an mvm operator on this host: add it"
+                f" with `sudo mvm operator add {user}` (writes {operators})"
+                f" or add the user to one of the groups {groups}")
+
     def peer_principal(self, peer: tuple[int, int, int] | None) -> Any:
         """Operator principal for a unix-socket peer, or None.
 
         ``peer`` is ``(pid, uid, gid)`` from ``SO_PEERCRED`` - filled in by the
-        kernel, so it cannot be forged by the client.  The socket's file mode
-        already keeps other users out; this re-checks group membership from
-        the account database on every request, so removing a user from the
-        group takes effect immediately (not at their next login).
+        kernel, so a client cannot claim another user.
         """
         if not peer:
             return None
@@ -253,18 +293,7 @@ class Api:
             account = pwd.getpwuid(uid)
         except KeyError:
             return None
-        if uid == 0:
-            return tokens_mod.Principal(admin=True, via="socket", uid=0,
-                                        user=account.pw_name)
-        group = str(self.socket.get("group") or "")
-        if not group:
-            return None
-        try:
-            gid = grp.getgrnam(group).gr_gid
-        except KeyError:
-            return None
-        groups = set(os.getgrouplist(account.pw_name, account.pw_gid))
-        if gid not in groups:
+        if not self.is_operator(uid, account.pw_name):
             return None
         return tokens_mod.Principal(admin=True, via="socket", uid=uid,
                                     user=account.pw_name)
@@ -286,9 +315,7 @@ class Api:
                 principal = tokens_mod.resolve(db, self.cfg, bearer, admin_token)
             if principal is None and peer is not None and not bearer:
                 raise tokens_mod.TokenError(
-                    f"uid {peer[1]} is not an mvm operator: only root and members"
-                    f" of the {self.socket.get('group') or '(none)'!r} group may use"
-                    " this socket",
+                    self.operator_reason(int(peer[1]), _account_name(int(peer[1]))),
                     status=403, code="unauthenticated",
                 )
             # Default deny: the admin token passes, an agent token must carry the
@@ -555,6 +582,71 @@ class Api:
         lines = max(1, min(lines, 10000))
         return 200, provisioner.logs(reference, lines=lines)
 
+    def operators_list(self, **_kwargs: Any) -> tuple[int, dict[str, Any]]:
+        rows = []
+        for entry in read_operators(self.socket.get("operators") or ""):
+            row: dict[str, Any] = {"entry": entry, "uid": None, "user": None}
+            try:
+                account = pwd.getpwuid(int(entry)) if entry.isdigit() else \
+                    pwd.getpwnam(entry)
+            except (KeyError, ValueError):
+                row["note"] = "unknown user (kept as written)"
+            else:
+                row.update(uid=account.pw_uid, user=account.pw_name)
+            rows.append(row)
+        return 200, {
+            "file": self.socket.get("operators") or "",
+            "groups": self.socket.get("groups") or [],
+            "operators": rows,
+        }
+
+    def operator_add(
+        self, *, body: dict[str, Any], principal: Any = None, **_kwargs: Any
+    ) -> tuple[int, dict[str, Any]]:
+        if principal is None or not principal.admin:
+            raise ApiError(403, "only an operator can manage operators")
+        entry = str(self._require(body, "user")).strip()
+        try:
+            account = pwd.getpwuid(int(entry)) if entry.isdigit() else \
+                pwd.getpwnam(entry)
+        except (KeyError, ValueError) as exc:
+            raise ApiError(400, f"no such local user: {entry}") from exc
+        path = self.socket.get("operators") or ""
+        if not path:
+            raise ApiError(
+                400, "api.socket_operators_file is empty; set it (or use"
+                     " api.socket_groups) to manage operators")
+        entries = read_operators(path)
+        if account.pw_name not in entries and str(account.pw_uid) not in entries:
+            entries.append(account.pw_name)
+            write_operators(path, entries)
+            LOG.info("operator %s added by %s", account.pw_name,
+                     principal.actor() if principal else "?")
+        return 200, {"file": path, "user": account.pw_name,
+                     "uid": account.pw_uid, "operators": entries}
+
+    def operator_remove(
+        self, *, params: dict[str, str], principal: Any = None, **_kwargs: Any
+    ) -> tuple[int, dict[str, Any]]:
+        if principal is None or not principal.admin:
+            raise ApiError(403, "only an operator can manage operators")
+        entry = params["user"]
+        path = self.socket.get("operators") or ""
+        entries = read_operators(path)
+        names = {entry}
+        try:
+            names.add(pwd.getpwuid(int(entry)).pw_name if entry.isdigit()
+                      else pwd.getpwnam(entry).pw_name)
+        except (KeyError, ValueError):
+            pass
+        kept = [item for item in entries if item not in names]
+        if len(kept) == len(entries):
+            raise ApiError(404, f"{entry} is not in {path}")
+        write_operators(path, kept)
+        LOG.info("operator %s removed by %s", entry,
+                 principal.actor() if principal else "?")
+        return 200, {"file": path, "removed": entry, "operators": kept}
+
     def console_unavailable(self, **_kwargs: Any) -> tuple[int, dict[str, Any]]:
         raise ApiError(
             400,
@@ -568,15 +660,15 @@ class Api:
     ) -> dict[str, Any]:
         """Authorize and resolve an interactive console request.
 
-        Operator only (root or a member of ``api.socket_group`` on the unix
-        socket): agent tokens never get a console.  Returns what the handler
+        Operator only: agent tokens never get a console.  Returns what the handler
         needs to start ``pct enter`` on the caller's terminal.
         """
         principal = self.peer_principal(peer)
         if principal is None:
+            uid = int(peer[1]) if peer else -1
             raise tokens_mod.TokenError(
-                "the console is for mvm operators only (root or members of the"
-                f" {self.socket.get('group') or '(none)'!r} group)",
+                "the console is for mvm operators only: "
+                + self.operator_reason(uid, _account_name(uid)),
                 status=403, code="action_forbidden",
             )
         reference = str(self._require(body, "guest"))
@@ -1511,6 +1603,13 @@ class ConsoleSession:
                 control += chunk
 
 
+def _account_name(uid: int) -> str:
+    try:
+        return pwd.getpwuid(uid).pw_name
+    except KeyError:
+        return "?"
+
+
 def _write_all(fd: int, data: bytes) -> None:
     view = memoryview(data)
     while view:
@@ -1600,10 +1699,7 @@ def bind_unix_socket(
         try:
             gid = grp.getgrnam(group).gr_gid
         except KeyError:
-            LOG.warning("group %r does not exist, so the socket is root-only;"
-                        " create it with: groupadd --system %s", group, group)
-    if gid == -1:
-        mode = 0o600
+            LOG.warning("api.socket_groups: %r does not exist; ignoring it", group)
     try:
         os.chown(path, -1, gid)
         os.chmod(path, mode)
@@ -1648,14 +1744,16 @@ def serve(cfg: dict[str, Any], *, host: str | None = None, port: int | None = No
     if sock["path"]:
         try:
             unix = bind_unix_socket(sock["path"], make_unix_handler(api),
-                                    group=sock["group"], mode=sock["mode"])
+                                    group=(sock["groups"] or [""])[0],
+                                    mode=sock["mode"])
         except OSError as exc:
             LOG.error("cannot bind the operator socket %s: %s", sock["path"], exc)
         else:
             background(unix)
-            LOG.info("mvm-api also listening on unix:%s (group %s, mode %04o)",
-                     sock["path"], sock["group"] or "-",
-                     stat.S_IMODE(os.stat(sock["path"]).st_mode))
+            LOG.info("mvm-api also listening on unix:%s (mode %04o, operators=%s,"
+                     " groups=%s)", sock["path"],
+                     stat.S_IMODE(os.stat(sock["path"]).st_mode),
+                     sock["operators"] or "-", ",".join(sock["groups"]) or "-")
     # A second listener on the bridge address, so containers can reach the API.
     # Without it only the host (and the tailnet proxy) can talk to mvm.
     agent_host = str((cfg.get("api") or {}).get("agent_host") or "").strip()

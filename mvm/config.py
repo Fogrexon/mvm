@@ -68,14 +68,20 @@ DEFAULTS: dict[str, Any] = {
         "port": 8787,
         "max_body_bytes": 1048576,
         # Local operator access without a shared secret: the API also listens
-        # on this unix socket, owned root:<socket_group> with <socket_mode>.
-        # The kernel reports the caller's uid (SO_PEERCRED); root and members
-        # of socket_group are the operator.  Empty string disables the socket.
-        # Membership of socket_group is equivalent to the admin token - grant
-        # it like you would grant the docker/incus-admin group.
+        # on this unix socket.  The kernel reports the caller's uid
+        # (SO_PEERCRED); root is always the operator, and so is every user
+        # listed in socket_operators_file (one name or uid per line) or in one
+        # of socket_groups.  Empty string disables the socket.
         "socket": "/run/mvm/mvm.sock",
-        "socket_group": "mvm",
-        "socket_mode": "0660",
+        # The file `mvm operator add USER` writes (see `mvm operator ls`).
+        "socket_operators_file": "/etc/mvm/operators",
+        # Optional extra groups; empty by default, so no group has to exist.
+        "socket_groups": [],
+        # Connectable by any local user on purpose: authorisation happens per
+        # request against the operators file, so a newly added operator works
+        # immediately instead of after their next login.  Set 0660 to gate the
+        # connection itself (then only root and socket_groups get in).
+        "socket_mode": "0666",
         # Extra address the API also listens on, so containers can reach it
         # (the bridge IP on the host). The admin token still only works from
         # wherever the caller already had it; agent tokens are scoped.
@@ -561,10 +567,11 @@ def read_token_file(path: str) -> str | None:
 
 
 SOCKET_PATH_ENV = "MVM_SOCKET"
+OPERATORS_FILE_DEFAULT = "/etc/mvm/operators"
 
 
 def socket_settings(cfg: dict[str, Any]) -> dict[str, Any]:
-    """The operator unix socket: ``{"path", "group", "mode"}``.
+    """The operator socket: ``{"path", "groups", "mode", "operators"}``.
 
     ``path`` is ``""`` when the socket is disabled.  ``$MVM_SOCKET`` overrides
     the path for clients (handy for tests and non-standard installs).
@@ -574,20 +581,80 @@ def socket_settings(cfg: dict[str, Any]) -> dict[str, Any]:
     if path is None:
         path = api_cfg.get("socket", "/run/mvm/mvm.sock")
     path = str(path or "").strip()
-    group = str(api_cfg.get("socket_group", "mvm") or "").strip()
-    raw_mode = api_cfg.get("socket_mode", "0660")
+    groups = api_cfg.get("socket_groups")
+    if groups is None:
+        groups = []
+    elif isinstance(groups, str):
+        groups = [part for part in groups.replace(",", " ").split() if part]
+    # `socket_group` (singular) is the older key; still accepted.
+    legacy = str(api_cfg.get("socket_group") or "").strip()
+    if legacy and legacy not in groups:
+        groups = [*groups, legacy]
+    groups = [str(item).strip() for item in groups if str(item).strip()]
+    raw_mode = api_cfg.get("socket_mode", "0666")
     try:
         mode = int(str(raw_mode), 8) if not isinstance(raw_mode, int) else int(raw_mode)
     except ValueError as exc:
-        raise ConfigError(f"api.socket_mode must be an octal mode such as '0660',"
+        raise ConfigError(f"api.socket_mode must be an octal mode such as '0666',"
                           f" got {raw_mode!r}") from exc
-    # Never world-accessible: the socket grants operator rights.
-    if mode & 0o007:
-        raise ConfigError(f"api.socket_mode {raw_mode!r} grants access to every"
-                          " user; use 0660 (group) or 0600 (root only)")
+    if not 0o600 <= mode <= 0o777:
+        raise ConfigError(f"api.socket_mode {raw_mode!r} is not a useful socket mode")
     if path and not os.path.isabs(path):
         raise ConfigError(f"api.socket must be an absolute path, got {path!r}")
-    return {"path": path, "group": group, "mode": mode}
+    operators = str(api_cfg.get("socket_operators_file",
+                                OPERATORS_FILE_DEFAULT) or "").strip()
+    return {"path": path, "groups": groups, "mode": mode, "operators": operators}
+
+
+def operators_file(cfg: dict[str, Any]) -> str:
+    """Where the list of operators (one user name or uid per line) lives."""
+    return socket_settings(cfg)["operators"]
+
+
+def read_operators(path: str) -> list[str]:
+    """Names/uids from the operators file; ``#`` comments and blanks ignored."""
+    if not path:
+        return []
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            lines = handle.read().splitlines()
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        raise ConfigError(f"cannot read {path}: {exc}") from exc
+    out: list[str] = []
+    for line in lines:
+        entry = line.split("#", 1)[0].strip()
+        if entry and entry not in out:
+            out.append(entry)
+    return out
+
+
+def write_operators(path: str, entries: list[str]) -> None:
+    """Replace the operators file atomically (root, 0644)."""
+    directory = os.path.dirname(path) or "."
+    os.makedirs(directory, mode=0o755, exist_ok=True)
+    body = "".join(f"{entry}\n" for entry in entries)
+    tmp = f"{path}.tmp.{os.getpid()}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    try:
+        os.write(fd, body.encode("utf-8"))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.chmod(tmp, 0o644)
+    try:
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    try:
+        os.chown(path, 0, 0)
+    except OSError:
+        pass
 
 
 def _config_bool(value: Any, *, default: bool, what: str) -> bool:

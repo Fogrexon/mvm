@@ -77,7 +77,6 @@ remote = ThreadingHTTPServer(("127.0.0.1", 0), Remote)
 threading.Thread(target=remote.serve_forever, daemon=True).start()
 
 me = pwd.getpwuid(os.getuid())
-my_group = grp.getgrgid(os.getgid()).gr_name
 tmp = tempfile.mkdtemp(prefix="mvm-sock-")
 sock_path = os.path.join(tmp, "run", "mvm.sock")
 port = free_port()
@@ -90,8 +89,9 @@ with open(cfg_path, "w") as fh:
         "  host: 127.0.0.1\n"
         f"  port: {port}\n"
         f"  socket: {sock_path}\n"
-        f"  socket_group: {my_group}\n"
-        "  socket_mode: '0660'\n"
+        f"  socket_operators_file: {tmp}/operators\n"
+        "  socket_groups: []\n"
+        "  socket_mode: '0666'\n"
         "providers:\n"
         "  - name: far\n"
         f"    url: http://127.0.0.1:{remote.server_address[1]}\n"
@@ -104,13 +104,19 @@ os.environ.pop("MVM_SOCKET", None)
 cfg = load_config(cfg_path)
 
 # -- config validation -------------------------------------------------------
-check(socket_settings(cfg)["mode"] == 0o660, "socket_mode parses as octal")
-bad = dict(cfg, api=dict(cfg["api"], socket_mode="0666"))
+check(socket_settings(cfg)["mode"] == 0o666, "socket_mode parses as octal")
+check(socket_settings(cfg)["groups"] == [], "no group is required by default")
+legacy = dict(cfg, api=dict(cfg["api"], socket_group="staff", socket_groups=["a"]))
+check(socket_settings(legacy)["groups"] == ["a", "staff"],
+      "socket_group (singular) is still accepted")
 try:
-    socket_settings(bad)
-    check(False, "world-accessible socket_mode is rejected")
+    socket_settings(dict(cfg, api=dict(cfg["api"], socket_mode="nonsense")))
+    check(False, "a non-octal socket_mode is rejected")
 except ConfigError:
-    check(True, "world-accessible socket_mode is rejected")
+    check(True, "a non-octal socket_mode is rejected")
+with open(os.path.join(tmp, "operators"), "w") as fh:
+    fh.write(f"# operators\n{me.pw_name}\n")
+os.chmod(os.path.join(tmp, "operators"), 0o644)
 
 # -- start a real API; console runs a harmless command instead of pct ---------
 class TestApi(api_mod.Api):
@@ -139,8 +145,7 @@ for _ in range(100):
 check(os.path.exists(sock_path), "API created the unix socket")
 info = os.stat(sock_path)
 check(stat.S_ISSOCK(info.st_mode), "it is a socket")
-check(stat.S_IMODE(info.st_mode) == 0o660, "socket mode is 0660")
-check(info.st_gid == os.getgid(), f"socket group is {my_group}")
+check(stat.S_IMODE(info.st_mode) == 0o666, "socket mode is 0666 (authz per request)")
 
 # -- operator over the socket: no token at all -------------------------------
 token_path = os.path.join(tmp, "token")
@@ -153,11 +158,46 @@ check(who.get("via") == "socket" and who.get("uid") == os.getuid(),
 check(who.get("kind") == "admin", "group member is the operator")
 os.chmod(token_path, 0o600)
 
-# -- membership is re-checked against the account database --------------------
-outsider = TestApi(dict(cfg, api=dict(cfg["api"], socket_group="mvm-no-such-group")))
-check(outsider.peer_principal((1, os.getuid(), os.getgid())) is None or os.getuid() == 0,
-      "non-member peer is rejected")
-check(outsider.peer_principal((1, 0, 0)) is not None, "root peer is always the operator")
+# -- authorisation is the operators file, re-read per request ----------------
+ops = TestApi(cfg)
+check(ops.is_operator(os.getuid(), me.pw_name), "a listed user is an operator")
+check(ops.is_operator(0, "root"), "root is always an operator")
+check(not ops.is_operator(4242, "nobody"), "an unlisted user is not an operator")
+with open(os.path.join(tmp, "operators"), "w") as fh:
+    fh.write("# nobody\n")
+check(not ops.is_operator(os.getuid(), me.pw_name),
+      "removing the entry takes effect immediately (no re-login)")
+with open(os.path.join(tmp, "operators"), "w") as fh:
+    fh.write(f"{me.pw_name}\n")
+group_cfg = dict(cfg, api=dict(cfg["api"], socket_groups=[grp.getgrgid(os.getgid()).gr_name]))
+check(TestApi(group_cfg).is_operator(os.getuid(), me.pw_name),
+      "socket_groups still works for those who prefer groups")
+check(not TestApi(group_cfg).is_operator(4242, "nobody"),
+      "group membership is resolved from the account database")
+
+# -- operators can be managed over the socket (no sudo, no re-login) ---------
+client.operator_remove(me.pw_name)
+try:
+    client.check()
+    check(False, "a removed operator loses access")
+except CliError:
+    check(True, "a removed operator loses access")
+# Undo over TCP with the admin token, which stays valid.
+tcp_admin = ApiBackend(dict(cfg, api=dict(cfg["api"], socket="")))
+os.environ["MVM_SOCKET"] = ""
+tcp_admin.operator_add(me.pw_name)
+os.environ.pop("MVM_SOCKET")
+check(client.check().get("kind") == "admin", "re-adding restores access at once")
+listing = client.operators()
+check([row["user"] for row in listing["operators"]] == [me.pw_name],
+      "mvm operator ls reflects the file")
+rows = client.operator_remove(me.pw_name)["operators"]
+check(rows == [], "mvm operator rm empties the list")
+# (An operator who removes themselves needs root or the admin token to undo it,
+# exactly like deleting your own account elsewhere.)
+os.environ["MVM_SOCKET"] = ""
+tcp_admin.operator_add(me.pw_name)
+os.environ.pop("MVM_SOCKET")
 
 # -- TCP still needs a bearer token -------------------------------------------
 import http.client  # noqa: E402
