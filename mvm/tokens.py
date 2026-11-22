@@ -53,6 +53,8 @@ KNOWN_ACTIONS = (
     "spaces",
     # Mint/revoke tokens for instances this token owns (delegation).
     "tokens",
+    # Publish an internal port for an instance this token owns (mvm expose).
+    "expose",
 )
 
 # ``*`` grants every action, including actions added in a later release.  It is
@@ -435,6 +437,16 @@ def classify(method: str, path: str, params: dict[str, str]) -> tuple[str, str |
         return "exec", None
     if method == "POST" and path == "/v1/logs":
         return "logs", None
+    # ---- pod-to-pod names and internal ports -------------------------
+    if method == "GET" and path in {"/v1/names", "/v1/exposures"}:
+        return "read", None
+    if method == "POST" and path == "/v1/names/sync":
+        return "read", None      # it only rewrites mvm's own /etc/hosts block
+    if method == "POST" and path == "/v1/exposures":
+        return "expose", None
+    if method == "DELETE" and path.startswith("/v1/exposures/"):
+        return "expose", None
+
     # ---- read-only, cluster-wide introspection -----------------------
     # Nothing here mutates state, so any live token may look.
     if method == "GET" and path in {
@@ -570,6 +582,30 @@ def authorize(
         if row is not None and not principal.may_exec(row):
             raise TokenError(
                 f"token for {principal.instance} cannot {action} {guest}",
+                status=403, code="target_forbidden",
+            )
+        return
+
+    if action == "expose":
+        # A token may publish its own instance (or a child it created), never
+        # somebody else's pod.
+        target = ""
+        if method == "POST":
+            target = str(body.get("instance") or "")
+        else:
+            name = path.rstrip("/").split("/")[-1]
+            row = db.get_exposure(name)
+            target = str((row or {}).get("instance") or "")
+        if not target:
+            raise TokenError("expose needs an instance", status=400,
+                             code="invalid_argument")
+        owner = db.get_instance(target)
+        if owner is None:
+            raise TokenError(f"no such instance: {target}", status=404,
+                             code="not_found")
+        if not principal.owns(owner):
+            raise TokenError(
+                f"token for {principal.instance} cannot publish {target}",
                 status=403, code="target_forbidden",
             )
         return

@@ -65,6 +65,8 @@ _SUBMODULES = frozenset(
         "config",
         "cpu",
         "db",
+        "dns",
+        "expose",
         "gpu",
         "images",
         "panel",

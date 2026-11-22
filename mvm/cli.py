@@ -480,6 +480,29 @@ class ApiBackend:
             "POST", f"/v1/instances/{instance}/gpu-mode", {"mode": mode}, timeout=300
         )
 
+    # -- pod-to-pod names and internal ports ---------------------------
+    def names(self) -> dict[str, Any]:
+        return self._request("GET", "/v1/names")
+
+    def names_sync(self, name: str | None = None) -> dict[str, Any]:
+        return self._request(
+            "POST", "/v1/names/sync", {"name": name} if name else {}, timeout=600
+        )
+
+    def exposures(self) -> list[dict[str, Any]]:
+        return self._request("GET", "/v1/exposures")["exposures"]
+
+    def exposure_add(self, name: str, instance: str, guest_port: int,
+                     listen_port: int | None = None) -> dict[str, Any]:
+        body: dict[str, Any] = {"name": name, "instance": instance,
+                               "guest_port": int(guest_port)}
+        if listen_port:
+            body["listen_port"] = int(listen_port)
+        return self._request("POST", "/v1/exposures", body, timeout=120)
+
+    def exposure_remove(self, name: str) -> dict[str, Any]:
+        return self._request("DELETE", f"/v1/exposures/{name}")
+
     def provider_forward(self, provider: str, method: str, path: str,
                          body: Any = None, *, timeout: float | None = None) -> Any:
         wait = int((timeout or 10) + 30)
@@ -718,6 +741,31 @@ class DirectBackend:
 
     def gpu_set_mode(self, instance: str, mode: str) -> dict[str, Any]:
         return self.provisioner.set_gpu_mode(instance, mode)
+
+    def names(self) -> dict[str, Any]:
+        return {"entries": self.provisioner.guest_names()}
+
+    def names_sync(self, name: str | None = None) -> dict[str, Any]:
+        return self.provisioner.sync_names(name)
+
+    def _exposures(self) -> Any:
+        from .expose import Exposures
+
+        return Exposures(self.cfg, str(self.cfg["db_path"]), self.pve)
+
+    def exposures(self) -> list[dict[str, Any]]:
+        return self._exposures().list()
+
+    def exposure_add(self, name: str, instance: str, guest_port: int,
+                     listen_port: int | None = None) -> dict[str, Any]:
+        # The listener belongs to mvm-api; direct mode has none to talk to.
+        raise CliError(
+            "publishing an internal port needs the API (it owns the listener);"
+            " start mvm-api, or use `mvm api serve` for a standalone instance"
+        )
+
+    def exposure_remove(self, name: str) -> dict[str, Any]:
+        raise CliError("removing an exposure needs the API (see `mvm expose ls`)")
 
     # -- operators -----------------------------------------------------
     def operators(self) -> dict[str, Any]:
@@ -1895,6 +1943,83 @@ def cmd_operator(cfg: dict[str, Any], args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_dns(cfg: dict[str, Any], args: argparse.Namespace) -> int:
+    """Pod-to-pod names (`mvm dns ls|sync`)."""
+    backend = get_backend(cfg)
+    action = args.dns_action or "ls"
+    if action == "sync":
+        result = backend.names_sync(getattr(args, "instance", None))
+        if args.output == "json":
+            _emit_json(result)
+            return 0
+        print(f"names: {len(result.get('entries') or {})}")
+        for name in result.get("updated") or []:
+            print(f"  updated {name}")
+        for row in result.get("skipped") or []:
+            print(f"  skipped {row.get('name')}: {row.get('reason')}")
+        return 0
+    result = backend.names()
+    entries = result.get("entries") or {}
+    if args.output == "json":
+        _emit_json(result)
+        return 0
+    if not entries:
+        print("(no running instances with an address)")
+        return 0
+    _emit_table(
+        [{"name": name, "address": entries[name], "fqdn": f"{name}.mvm"}
+         for name in sorted(entries)],
+        [("name", "NAME"), ("address", "ADDRESS"), ("fqdn", "ALIAS")],
+    )
+    return 0
+
+
+def cmd_expose(cfg: dict[str, Any], args: argparse.Namespace) -> int:
+    """Publish a pod port on the bridge address (pod-to-pod only)."""
+    backend = get_backend(cfg)
+    action = args.expose_action or "ls"
+    if action == "add":
+        result = backend.exposure_add(
+            getattr(args, "name", None) or f"{args.instance}-{args.guest_port}",
+            args.instance, args.guest_port,
+            listen_port=getattr(args, "as_port", None),
+        )
+        if args.output == "json":
+            _emit_json(result)
+        else:
+            print(f"published {result['name']}: {result['url']} ->"
+                  f" {result['instance']}:{result['guest_port']}")
+            print("  reachable from other pods on the bridge (not from outside)")
+        return 0
+    if action in {"rm", "remove"}:
+        result = backend.exposure_remove(args.name)
+        print(f"unpublished {result['name']}"
+              f" ({result['listen_address']}:{result['listen_port']})")
+        return 0
+    rows = backend.exposures()
+    if args.output == "json":
+        _emit_json(rows)
+        return 0
+    if not rows:
+        print("(no published internal ports)")
+        return 0
+    _emit_table(
+        [
+            {
+                "name": row["name"],
+                "url": f"{row['listen_address']}:{row['listen_port']}",
+                "target": f"{row['instance']}:{row['guest_port']}",
+                "guest": row.get("guest_address") or row.get("error") or "-",
+                "listening": "yes" if row.get("listening") else "no",
+            }
+            for row in rows
+        ],
+        [("name", "NAME"), ("url", "PUBLISHED-AT"), ("target", "ROUTES-TO"),
+         ("guest", "GUEST-IP"), ("listening", "LISTENING")],
+    )
+    return 0
+
+
 def cmd_operations(cfg: dict[str, Any], args: argparse.Namespace) -> int:
     backend = get_backend(cfg)
     rows = backend.operations(args.limit)
@@ -2595,6 +2720,37 @@ def build_parser() -> argparse.ArgumentParser:
                                           help="take the permission away again")
     operator_rm.add_argument("user")
     operator_rm.set_defaults(func=cmd_operator)
+
+    dns = sub.add_parser("dns", help="pod-to-pod names (/etc/hosts block)")
+    dns_sub = dns.add_subparsers(dest="dns_action", metavar="ACTION")
+    dns_ls = dns_sub.add_parser("ls", parents=[common], aliases=["list"],
+                                help="name -> address for every running pod")
+    dns_ls.set_defaults(func=cmd_dns)
+    dns_sync = dns_sub.add_parser(
+        "sync", parents=[common],
+        help="rewrite the managed /etc/hosts block in every running pod")
+    dns_sync.add_argument("instance", nargs="?", default=None)
+    dns_sync.set_defaults(func=cmd_dns)
+
+    expose = sub.add_parser(
+        "expose", help="publish a pod port on the bridge (pod-to-pod only)")
+    expose_sub = expose.add_subparsers(dest="expose_action", metavar="ACTION")
+    expose_ls = expose_sub.add_parser("ls", parents=[common], aliases=["list"],
+                                      help="published internal ports")
+    expose_ls.set_defaults(func=cmd_expose)
+    expose_add = expose_sub.add_parser("add", parents=[common],
+                                       help="publish INSTANCE:PORT on the bridge")
+    expose_add.add_argument("instance")
+    expose_add.add_argument("guest_port", type=int)
+    expose_add.add_argument("--as", dest="as_port", type=int, default=None,
+                            metavar="PORT", help="port to listen on (default: auto)")
+    expose_add.add_argument("--name", default=None,
+                            help="label (default: INSTANCE-PORT)")
+    expose_add.set_defaults(func=cmd_expose)
+    expose_rm = expose_sub.add_parser("rm", parents=[common], aliases=["remove"],
+                                      help="stop publishing")
+    expose_rm.add_argument("name")
+    expose_rm.set_defaults(func=cmd_expose)
 
     prune = sub.add_parser(
         "prune", parents=[common],

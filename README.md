@@ -294,6 +294,7 @@ important ones:
 | `network.bridge` | `vmbr0` | container bridge |
 | `network.default_ip` | `dhcp` | `--ip` fallback: `dhcp`, `manual`, or CIDR |
 | `gpu.mode` | `exclusive` | default lease mode: `exclusive` or `shared` |
+| `api.expose.range` | `17000-17999` | port range for `mvm expose` |
 | `gpu.allow_shared` | `true` | allow `--gpu-mode shared` even when `gpu.mode` is exclusive |
 | `gpu.device_mode` | `0666` | device node mode inside the container |
 | `gpu.vendors.*.candidates` / `globs` | — | local inventory sources (stat'ed) |
@@ -411,6 +412,11 @@ Responses are JSON; errors use a non-200 status and `{"error": "..."}`.
 | DELETE | `/v1/volumes/{name}` | remove (`?force=true`, `?keep_directory=true`) |
 | POST | `/v1/volumes/{name}/attach` | attach (`instance`, optional `mount_path`, `no_restart`) |
 | POST | `/v1/volumes/{name}/detach` | detach (`instance` optional, `no_restart`) |
+| GET | `/v1/names` | pod name -> address (the `/etc/hosts` block) |
+| POST | `/v1/names/sync` | rewrite the block (`{"name": "..."}` for one guest) |
+| GET | `/v1/exposures` | published internal ports |
+| POST | `/v1/exposures` | publish (`{"name","instance","guest_port","listen_port"?}`) |
+| DELETE | `/v1/exposures/{name}` | stop publishing |
 | POST | `/v1/reconcile` | drift report (`{"fix": true}` for fixes) |
 | GET | `/v1/operations?limit=N` | operations log |
 | GET | `/v1/spaces` | Cua Spaces (one Space = one LXC) |
@@ -506,6 +512,13 @@ mvm volume ls
 mvm volume inspect data
 mvm volume rm data --force
 
+mvm dns ls                               # pod name -> address
+mvm dns sync                             # rewrite the managed /etc/hosts block
+mvm expose add dsh-cast 7861             # publish on the bridge (pod-to-pod only)
+mvm expose add dsh-llm 8080 --as 18080
+mvm expose ls                            # PUBLISHED-AT -> ROUTES-TO, guest ip
+mvm expose rm dsh-cast-7861
+
 mvm reconcile                            # drift report (read-only)
 mvm reconcile --fix                      # repair DB drift, stale leases, state
 mvm prune                                # dry-run: mvm-named guests with no DB row
@@ -596,6 +609,9 @@ Options below are the long form; `--help` on any action shows the same list.
 | `token whoami` / `ls` / `revoke ID` / `install-cli NAME` | — |
 | `token issue NAME` | `--actions`, `--all`, `--target`, `--ttl`, `--spawn-profile`, `--spawn-gpu`, `--spawn-volume`, `--max-children`, `--note`, `--install` |
 | `operator ls` / `add USER` / `rm USER` | — |
+| `dns ls` / `dns sync [INSTANCE]` | — |
+| `expose add INSTANCE PORT` | `--as PORT`, `--name LABEL` |
+| `expose ls` / `expose rm NAME` | — |
 | `operations` | `--limit N` |
 | `api serve` | `--host`, `--port` (systemd runs this) |
 | `panel` | `--host`, `--port`, `--prefix`, `--api-url` |
@@ -710,6 +726,7 @@ mvm-remote DELETE /v1/instances/agent-t1
 | `volumes`: create/adopt/attach/detach/remove host volumes | attaching to a volume's target it does not own |
 | `spaces`: create/start/stop/exec/resize/publish Cua Spaces | `reconcile --fix` (operator only) |
 | `tokens`: mint/revoke tokens **for instances it owns**, clamped to its own rights | minting for an instance it does not own, or granting more than it holds |
+| `expose`: publish a port for **its own** instance (pod-to-pod) | publishing another pod's port |
 | read-only `nodes` / `gpus` / `cpu` / `profiles` / `guests` / `operations` / read-only `reconcile` | |
 | `--spawn-gpu` when `api.spawn.allow_gpu` is on | a GPU without the grant, or with the config gate off |
 | `--spawn-volume NAME` for names in `api.spawn.allowed_volumes` | any other volume, and any volume not granted to the token |
@@ -1078,41 +1095,61 @@ answering on the LAN, and it persists the address on the instance so
 
 ## Networking and exposure
 
-mvm gives every instance a plain bridged interface on `network.bridge`
-(`vmbr0` by default) and an address (DHCP, `--ip`, or the static pool). That is
-the whole network story: **containers talk to each other over the bridge**, by
-IP or by `mvm exec`, and mvm does not publish, proxy or terminate anything.
+Every instance gets a bridged interface on `network.bridge` (`vmbr0`) and an
+address (DHCP, `--ip`, or the static pool). Pods talk to each other over that
+bridge; mvm adds two conveniences on top of it, both **inside** the cluster:
 
-Deliberate consequences:
+### Names (`/etc/hosts`)
 
-- **No tailscale integration.** mvm never touches `tailscale serve`, MagicDNS
-  names, certificates or funnel settings. Publishing is not its job.
-- **Pod to pod is fine.** Two instances reach each other directly
-  (`http://192.0.2.37:8080`), which is all a pipeline, a database or an internal
-  API needs. Nothing has to be opened on the host for that.
-- **Exposing a service outward goes through a gateway instance.** Run a
-  container that terminates TLS and routes by hostname/path to guest addresses
-  (Caddy, nginx, Traefik), give it the tailnet/public address, and point it at
-  the pods. The gateway is the only thing that is reachable from outside, so
-  certificates, auth and rate limits live in one place instead of per pod.
+`mvm dns sync` writes one managed block into every running managed guest:
+
+```
+# >>> mvm names (managed by mvm, edits are overwritten) >>>
+10.0.0.31	dsh-llm dsh-llm.mvm
+10.0.0.32	dsh-cast dsh-cast.mvm
+# <<< mvm names <<<
+```
+
+- `mvm dns ls` prints the name -> address map (static `--ip` first, otherwise
+  what the guest reports via `hostname -I`).
+- `mvm dns sync [INSTANCE]` rewrites the block; `create` and `start` refresh it
+  automatically, and `reconcile --fix` (the 5-minute timer) keeps it current.
+- The block is delimited, so everything else in `/etc/hosts` survives. A guest
+  never names itself, and stopped guests are skipped.
+- Both `<name>` and `<name>.mvm` resolve, so `curl http://dsh-cast:7861` works
+  from any other pod.
+
+No DNS server, resolver change or daemon is involved.
+
+### Internal ports (`mvm expose`)
+
+A pod that serves something gets a stable address on the host's bridge
+interface; the listener re-resolves the guest address for every connection, so a
+recreated pod keeps its published port:
+
+```bash
+mvm expose add dsh-cast 7861              # -> 10.0.0.9:17861 (auto from the range)
+mvm expose add dsh-llm  8080 --as 18080   # pick the port yourself
+mvm expose ls                             # PUBLISHED-AT -> ROUTES-TO, guest ip
+mvm expose rm dsh-cast-7861
+```
+
+- The listener binds `api.agent_host` (the bridge IP) only - never `0.0.0.0` -
+  so it is reachable from pods, not from outside. For traffic leaving the
+  cluster use a gateway pod.
+- Ports are allocated from `api.expose.range` (default `17000-17999`).
+- Exposures are stored in the database and restored when `mvm-api` starts;
+  `mvm destroy` removes an instance's exposures.
+- An agent token needs the `expose` action and may only publish its own
+  instances.
 
 Typical layout:
 
 ```
-client ──► gateway pod (Caddy, one address, TLS) ──► 10.0.0.11:8080  app-01
-                                                 └──► 10.0.0.12:3000  api-01
+pod-a ──► dsh-cast:7861          (names, direct)
+pod-b ──► 10.0.0.9:17861         (mvm expose, stable across pod recreation)
+outside ──► gateway pod (Caddy) ──► pod addresses   (the only public thing)
 ```
-
-`mvm` only needs to keep the gateway pod running (`mvm start gateway`), and the
-gateway's config lists the guest addresses. When a pod is recreated, tell the
-gateway the new address (`mvm inspect <pod> -o json | jq -r .guest_ip`) and it is
-back in service - no host-level port mapping involved.
-
-> **Upgrading from a release that had `mvm port ...`:** the command and the
-> `ports:` config section are gone. `tailscale serve` entries that mvm created
-> stay in place until you remove them yourself (`tailscale serve --https=<port>
-> off`), and the old `port_mappings` rows in the database are simply unused.
-> Re-point that traffic at your gateway pod instead.
 
 ## Reconciliation semantics
 

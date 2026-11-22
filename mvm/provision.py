@@ -993,6 +993,8 @@ class Provisioner:
                 f"failed to destroy {name} (vmid {vmid} on {node}): {exc}"
             ) from exc
         released = self.db.release_leases_for_instance(name)
+        # Internal listeners point at a guest that is about to disappear.
+        self.db.delete_exposures_for_instance(name)
         self.db.delete_attachments_for_instance(name)
         # Tokens belong to the guest that held them; a destroyed instance must
         # not leave a usable credential behind (its name may be reused later).
@@ -1018,6 +1020,24 @@ class Provisioner:
         if not inst.get("node"):
             inst["node"] = self.default_node()
         return inst
+
+    def guest_names(self) -> dict[str, str]:
+        """name -> address for every running instance (pod-to-pod DNS)."""
+        from .dns import Hosts
+
+        return Hosts(self.cfg, self.db, self.pve).entries()
+
+    def sync_names(self, name: str | None = None) -> dict[str, Any]:
+        """Refresh the managed /etc/hosts block (one guest, or all of them)."""
+        from .dns import Hosts
+
+        sync = Hosts(self.cfg, self.db, self.pve)
+        try:
+            return sync.sync(names=[name] if name else None)
+        except Exception as exc:  # noqa: BLE001 - names are a convenience
+            self.db.record_op("dns.sync", name or "cluster", "failed", str(exc))
+            return {"entries": {}, "updated": [], "skipped": [
+                {"name": name or "cluster", "reason": str(exc)}]}
 
     def set_gpu_mode(self, name: str, mode: str) -> dict[str, Any]:
         """Change an instance's GPU lease mode (shared <-> exclusive).
@@ -1150,6 +1170,7 @@ class Provisioner:
         self.db.update_instance_state(name, "running")
         self.db.record_op("instance.start", name, "ok", f"vmid={vmid} node={node}")
         agent = self._provision_agent(name)
+        self.sync_names()
         return {"name": name, "vmid": vmid, "node": node, "state": "running",
                 "gpu_id": gpu_id, "agent": agent}
 

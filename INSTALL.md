@@ -253,6 +253,19 @@ api.example.com {
 }
 ```
 
+Inside the cluster, mvm can do the bookkeeping for you:
+
+```bash
+mvm dns sync                        # write name -> address into every pod's /etc/hosts
+mvm dns ls                          # dsh-cast -> 10.0.0.32
+mvm expose add dsh-cast 7861        # stable bridge address for one pod port
+mvm expose ls
+```
+
+`mvm dns sync` runs automatically on create/start and from `reconcile --fix`.
+`mvm expose` binds the bridge interface only (pod-to-pod); pubishing to another
+machine is the gateway's job.
+
 Find the current address of a pod with `mvm inspect <name> -o json` (field
 `guest_ip`), or `mvm exec <name> -- hostname -I`. When a pod is recreated with a
 new address, update the gateway config and reload it - nothing on the host has

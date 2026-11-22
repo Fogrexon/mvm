@@ -105,6 +105,9 @@ jobs:
       - name: Create path (vmid reservation -> instance row -> state)
         run: sh tests/create_smoke.sh
 
+      - name: Pod-to-pod names and internal ports
+        run: sh tests/net_smoke.sh
+
       - name: Shared GPU leases (mode resolution, migration, inventory)
         run: sh tests/gpu_shared_smoke.sh
 

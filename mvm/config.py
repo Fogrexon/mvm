@@ -85,7 +85,10 @@ DEFAULTS: dict[str, Any] = {
         # Extra address the API also listens on, so containers can reach it
         # (the bridge IP on the host). The admin token still only works from
         # wherever the caller already had it; agent tokens are scoped.
+        # `mvm expose` binds its listeners here too (pod-to-pod only).
         "agent_host": "",
+        # Published (internal) ports are allocated from this range.
+        "expose": {"range": [17000, 17999]},
         # Default actions handed to a token issued without --actions.
         "agent_actions": ["inspect", "exec", "start", "stop", "restart", "logs"],
         # Bootstrap agent access on create/start: a scoped self token plus the

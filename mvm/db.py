@@ -144,6 +144,18 @@ CREATE TABLE IF NOT EXISTS port_mappings (
 
 CREATE INDEX IF NOT EXISTS idx_port_mappings_instance ON port_mappings(instance);
 
+-- Internal port exposure (see mvm/expose.py): a listener on the bridge address
+-- that forwards into one guest.  Not public exposure - the bridge only.
+CREATE TABLE IF NOT EXISTS exposures (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    name           TEXT NOT NULL UNIQUE,
+    instance       TEXT NOT NULL,
+    guest_port     INTEGER NOT NULL,
+    listen_address TEXT NOT NULL,
+    listen_port    INTEGER NOT NULL UNIQUE,
+    created_at     TEXT NOT NULL
+);
+
 -- Host directories mounted into a Space (one row per mount point).
 CREATE TABLE IF NOT EXISTS space_volumes (
     space      TEXT NOT NULL,
@@ -432,6 +444,41 @@ class Database:
         )
         self.conn.commit()
         return cur.rowcount
+
+    # -- internal port exposure -----------------------------------------
+    def list_exposures(self) -> list[dict[str, Any]]:
+        cur = self.conn.execute("SELECT * FROM exposures ORDER BY listen_port")
+        return [dict(row) for row in cur.fetchall()]
+
+    def get_exposure(self, name: str) -> dict[str, Any] | None:
+        row = self.conn.execute(
+            "SELECT * FROM exposures WHERE name = ?", (str(name),)
+        ).fetchone()
+        return dict(row) if row else None
+
+    def insert_exposure(self, *, name: str, instance: str, guest_port: int,
+                        listen_address: str, listen_port: int) -> dict[str, Any]:
+        with self.transaction() as conn:
+            conn.execute(
+                "INSERT INTO exposures(name, instance, guest_port, listen_address,"
+                " listen_port, created_at) VALUES (?,?,?,?,?,?)",
+                (str(name), str(instance), int(guest_port), str(listen_address),
+                 int(listen_port), utcnow()),
+            )
+        row = self.get_exposure(name)
+        assert row is not None
+        return row
+
+    def delete_exposure(self, name: str) -> None:
+        with self.transaction() as conn:
+            conn.execute("DELETE FROM exposures WHERE name = ?", (str(name),))
+
+    def delete_exposures_for_instance(self, instance: str) -> int:
+        with self.transaction() as conn:
+            cur = conn.execute(
+                "DELETE FROM exposures WHERE instance = ?", (str(instance),)
+            )
+            return cur.rowcount
 
     # -- volumes -------------------------------------------------------
     def allocated_ips(self) -> dict[str, str]:

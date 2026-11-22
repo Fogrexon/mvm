@@ -69,6 +69,7 @@ from .config import (
     write_operators,
 )
 from .db import Database, DbError
+from .expose import ExposeError, Exposures
 from .images import ImageError, Images
 from .provision import ProvisionError, Provisioner
 from .providers import (
@@ -130,6 +131,8 @@ class Api:
         self.token_path = str(cfg["token_file"])
         self.token = ensure_token_file(self.token_path)
         self.socket = socket_settings(cfg)
+        # Internal port listeners live in this process (see mvm/expose.py).
+        self._exposures: Exposures | None = None
         self.router = Router()
         self._register_routes()
 
@@ -233,6 +236,11 @@ class Api:
         routes.add(
             "GET", rf"/v1/spaces/(?P<name>{_REF})/endpoints", self.space_endpoints
         )
+        routes.add("GET", r"/v1/names", self.names_list)
+        routes.add("POST", r"/v1/names/sync", self.names_sync)
+        routes.add("GET", r"/v1/exposures", self.exposures_list)
+        routes.add("POST", r"/v1/exposures", self.exposure_create)
+        routes.add("DELETE", rf"/v1/exposures/(?P<name>{_REF})", self.exposure_delete)
         routes.add("POST", r"/v1/reconcile", self.reconcile)
         routes.add("POST", r"/v1/prune", self.prune)
         routes.add("GET", r"/v1/operations", self.operations)
@@ -1196,11 +1204,72 @@ class Api:
             reference, force=self._bool(body.get("force"), False)
         )
 
+    # -- pod-to-pod names and internal ports ---------------------------
+    def names_list(
+        self, *, provisioner: Provisioner, **_kwargs: Any
+    ) -> tuple[int, dict[str, Any]]:
+        entries = provisioner.guest_names()
+        return 200, {
+            "entries": entries,
+            "suffix": "mvm",
+            "fqdn": {name: f"{name}.mvm" for name in entries},
+        }
+
+    def names_sync(
+        self, *, provisioner: Provisioner, body: dict[str, Any], **_kwargs: Any
+    ) -> tuple[int, dict[str, Any]]:
+        name = str(body.get("name") or "").strip() or None
+        return 200, provisioner.sync_names(name)
+
+    def exposures(self, *, pve: Pve) -> Exposures:
+        if self._exposures is None:
+            # No shared sqlite handle: the registry opens its own connection per
+            # operation, because request handlers run on different threads.
+            self._exposures = Exposures(self.cfg, str(self.cfg["db_path"]), pve)
+        return self._exposures
+
+    def exposures_list(self, *, pve: Pve, **_kwargs: Any) -> tuple[int, dict[str, Any]]:
+        return 200, {"exposures": self.exposures(pve=pve).list()}
+
+    def exposure_create(
+        self, *, pve: Pve, body: dict[str, Any], **_kwargs: Any
+    ) -> tuple[int, dict[str, Any]]:
+        registry = self.exposures(pve=pve)
+        name = str(self._require(body, "name"))
+        instance = str(self._require(body, "instance"))
+        try:
+            guest_port = int(self._require(body, "guest_port"))
+        except (TypeError, ValueError) as exc:
+            raise ApiError(400, "guest_port must be an integer") from exc
+        listen = body.get("listen_port")
+        try:
+            listen_port = int(listen) if listen not in (None, "") else None
+        except (TypeError, ValueError) as exc:
+            raise ApiError(400, "listen_port must be an integer") from exc
+        if not (1 <= guest_port <= 65535):
+            raise ApiError(400, "guest_port must be 1-65535")
+        if listen_port is not None and not (1 <= listen_port <= 65535):
+            raise ApiError(400, "listen_port must be 1-65535")
+        return 200, registry.add(name, instance, guest_port,
+                                 listen_port=listen_port)
+
+    def exposure_delete(
+        self, *, pve: Pve, params: dict[str, str], **_kwargs: Any
+    ) -> tuple[int, dict[str, Any]]:
+        return 200, self.exposures(pve=pve).remove(params["name"])
+
     def reconcile(
         self, *, db: Database, pve: Pve, body: dict[str, Any], **_kwargs: Any
     ) -> tuple[int, dict[str, Any]]:
         reconciler = Reconciler(self.cfg, db, pve)
-        report = reconciler.run(fix=self._bool(body.get("fix"), False))
+        fix = self._bool(body.get("fix"), False)
+        report = reconciler.run(fix=fix)
+        if fix:
+            # Names are a convenience layer that must follow instance changes.
+            try:
+                report["names"] = Provisioner(self.cfg, db, pve).sync_names()
+            except Exception as exc:  # noqa: BLE001 - never break reconcile
+                report["names"] = {"error": str(exc)}
         # Remote providers are ignored unless explicitly opted in, so the local
         # reconcile keeps reporting exactly its own node by default.
         if self._bool(body.get("include_remote"), False):
@@ -1238,6 +1307,7 @@ ERROR_STATUS = {
     SpaceNotFound: 404,
     SpaceError: 400,
     ImageError: 400,
+    ExposeError: 400,
     ProvisionError: 400,
     VolumeError: 400,
     gpu_mod.GpuError: 400,
@@ -1685,6 +1755,18 @@ def serve(cfg: dict[str, Any], *, host: str | None = None, port: int | None = No
     )
     extra_servers: list[Any] = []
 
+    # Internal port listeners belong to this process: restore them now.
+    try:
+        registry = Exposures(cfg, str(cfg["db_path"]), Pve(timeout=60))
+        restored = registry.start_all()
+        api._exposures = registry
+        if restored["started"]:
+            LOG.info("exposures listening: %s", ", ".join(restored["started"]))
+        for item in restored["failed"]:
+            LOG.error("exposure %s failed: %s", item["name"], item["error"])
+    except Exception as exc:  # noqa: BLE001 - the API must still serve
+        LOG.error("cannot restore exposures: %s", exc)
+
     def background(srv: Any) -> None:
         threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.5},
                          daemon=True).start()
@@ -1733,5 +1815,7 @@ def serve(cfg: dict[str, Any], *, host: str | None = None, port: int | None = No
                     os.unlink(sock["path"])
             except OSError:
                 pass
+        if api._exposures is not None:
+            api._exposures.stop_all()
         server.server_close()
         LOG.info("mvm-api stopped")

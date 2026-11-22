@@ -17,6 +17,10 @@ api:
   # Extra address the API listens on so guests can reach it (the host's bridge
   # IP). Leave empty to serve loopback only.
   agent_host: ''
+  # `mvm expose` publishes a pod port on agent_host (pod-to-pod only) and picks
+  # the listening port from this range.
+  expose:
+    range: [17000, 17999]
   # Agent access inside guests: scoped token + the mvm CLI, written in on
   # create/start. False disables the bootstrap entirely.
   auto_agent: true
