@@ -47,7 +47,7 @@ cfg = load_config(os.path.join(REPO, "config.example.yaml"))
 cfg["db_path"] = os.path.join(tmp, "mvm.db")
 GPU = "node1:amd-igpu0"
 
-# -- migrate an old single-holder database -----------------------------------
+# -- a gpu_leases table with one key per GPU is rebuilt -----------------------
 db_path = os.path.join(tmp, "old.db")
 raw = sqlite3.connect(db_path)
 raw.executescript("""
@@ -57,19 +57,19 @@ CREATE TABLE gpu_leases (
     mode        TEXT NOT NULL,
     acquired_at TEXT NOT NULL
 );
-INSERT INTO gpu_leases VALUES ('node1:amd-igpu0', 'legacy-pod', 'exclusive', 'x');
+INSERT INTO gpu_leases VALUES ('node1:amd-igpu0', 'existing-pod', 'exclusive', 'x');
 """)
 raw.commit()
 raw.close()
 old = Database.open(db_path)
-check([row["instance"] for row in old.list_leases()] == ["legacy-pod"],
+check([row["instance"] for row in old.list_leases()] == ["existing-pod"],
       "an old database keeps its lease rows")
 try:
     old.acquire_lease(GPU, "second-pod", "shared")
     check(False, "exclusive holder still blocks a shared request")
 except DbError:
     check(True, "exclusive holder still blocks a shared request")
-old.release_lease(GPU, "legacy-pod")
+old.release_lease(GPU, "existing-pod")
 old.acquire_lease(GPU, "a", "shared")
 old.acquire_lease(GPU, "b", "shared")
 check(sorted(row["instance"] for row in old.list_leases(GPU)) == ["a", "b"],

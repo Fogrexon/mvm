@@ -208,7 +208,7 @@ export async function copyText(text) {
       return true;
     }
   } catch (_error) {
-    /* fall through to the legacy path */
+    /* the clipboard API is unavailable: use execCommand below */
   }
   const area = el("textarea", { class: "visually-hidden" });
   area.value = text;

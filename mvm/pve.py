@@ -709,7 +709,7 @@ class Pve:
                 )
         return found
 
-    # -- local storage (legacy helper / template check) ----------------
+    # -- local storage (status helper and template check) --------------
     def storage_status(self) -> list[dict[str, Any]]:
         out = self.run([PVESM, "status"]).stdout
         rows: list[dict[str, Any]] = []
