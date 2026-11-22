@@ -276,6 +276,10 @@ class ApiBackend:
             raise ApiClientError(int(status), str(message or reason))
         return payload
 
+    def health(self) -> dict[str, Any]:
+        """The daemon's own report (version, node, DB counts)."""
+        return self._request("GET", "/v1/health", timeout=10)
+
     def check(self) -> dict[str, Any]:
         """Authenticate once; raises CliError with the precise reason."""
         try:
@@ -2119,8 +2123,8 @@ def _wait_for_version(cfg: dict[str, Any], expected: str,
     while time.time() < deadline:
         time.sleep(1.5)
         try:
-            seen = str(ApiBackend(cfg).check().get("version") or "")
-        except CliError:
+            seen = str(ApiBackend(cfg).health().get("version") or "")
+        except (CliError, ApiClientError):
             continue          # still restarting
         if seen == expected:
             print(f"  mvm-api is running {seen}")
