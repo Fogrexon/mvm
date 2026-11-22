@@ -11,6 +11,10 @@ Group=root
 Environment=PYTHONPATH=/opt/mvm
 Environment=MVM_CONFIG=/etc/mvm/config.yaml
 ExecStart=/usr/local/bin/mvm api serve
+# /run/mvm holds the operator socket (mvm.sock, root:mvm 0660).  The directory
+# itself must stay traversable so group members can reach the socket.
+RuntimeDirectory=mvm
+RuntimeDirectoryMode=0755
 Restart=on-failure
 RestartSec=2
 # NOT 0077: Proxmox extracts an unprivileged rootfs as the mapped uid, so with

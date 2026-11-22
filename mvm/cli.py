@@ -2,28 +2,33 @@
 
 Two backends:
 
-  * ``api``  - talk to the local REST API (default when ``mode: api``)
-  * ``direct`` - operate on Proxmox and SQLite directly (requires root)
+  * ``api``    - talk to mvm-api (default when ``mode: api``).  On the host the
+                 CLI uses the operator unix socket (``api.socket``): root and
+                 members of ``api.socket_group`` are authenticated by uid, so
+                 no sudo and no shared secret are needed.  Elsewhere (inside a
+                 guest, or with the socket disabled) it uses TCP plus the token
+                 in ``token_file``.
+  * ``direct`` - operate on Proxmox and SQLite in-process (requires root).
+                 Used when ``mode: direct``, and as a break-glass fallback for
+                 root only when the API is down.
 
-When the configured mode is ``api`` but the API is unreachable, the CLI falls
-back to direct operation and says so on stderr.  ``--dry-run`` never mutates
+Every command, including the interactive console (``enter``/``shell``, whose
+terminal is handed to the daemon over the socket) and ``logs``, works through
+the API; nothing requires ``direct`` mode.  ``--dry-run`` never mutates
 anything in either mode.
-
-Interactive ``enter``/``shell`` and ``logs`` always run directly: they need
-``pct``/``journalctl`` on the local node and cannot be tunneled through the
-HTTP API.
 """
 
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import shlex
+import signal
+import socket
 import subprocess
 import sys
-import urllib.error
-import urllib.request
 from typing import Any, Sequence
 
 from . import __version__, agent as agent_mod, gpu as gpu_mod, tokens as tokens_mod
@@ -34,6 +39,7 @@ from .config import (
     load_config,
     read_token_file,
     require_config_file,
+    socket_settings,
 )
 from .db import Database, DbError
 from .images import ImageError, Images
@@ -46,7 +52,7 @@ from .providers import (
     local_status,
     probe_all,
 )
-from .pve import PCT, Pve, PveError, shell_join
+from .pve import Pve, PveError, shell_join
 from .reconcile import Reconciler
 from .spaces import SpaceError, Spaces
 from .volumes import VolumeError, Volumes
@@ -112,18 +118,124 @@ class ApiClientError(RuntimeError):
         self.status = status
 
 
+class _UnixHTTPConnection(http.client.HTTPConnection):
+    """``http.client`` over an AF_UNIX stream socket."""
+
+    def __init__(self, path: str, timeout: float):
+        super().__init__("localhost", timeout=timeout)
+        self._unix_path = path
+
+    def connect(self) -> None:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        try:
+            sock.connect(self._unix_path)
+        except OSError:
+            sock.close()
+            raise
+        self.sock = sock
+
+
+def _read_http_response(sock: socket.socket) -> tuple[int, Any, bytes]:
+    """Minimal HTTP/1.1 response reader for the console handshake.
+
+    Returns ``(status, json_payload, leftover_bytes)``.  ``http.client`` is not
+    used here because the same connection carries the console protocol after
+    the response, and its buffered reader could swallow those bytes.
+    """
+    buffer = b""
+    while b"\r\n\r\n" not in buffer:
+        chunk = sock.recv(4096)
+        if not chunk:
+            raise CliError("mvm-api closed the connection during the console handshake")
+        buffer += chunk
+        if len(buffer) > 65536:
+            raise CliError("malformed response from mvm-api")
+    head, rest = buffer.split(b"\r\n\r\n", 1)
+    lines = head.decode("iso-8859-1").split("\r\n")
+    try:
+        status = int(lines[0].split()[1])
+    except (IndexError, ValueError) as exc:
+        raise CliError(f"malformed status line from mvm-api: {lines[0]!r}") from exc
+    length = 0
+    for line in lines[1:]:
+        key, _, value = line.partition(":")
+        if key.strip().lower() == "content-length":
+            length = int(value.strip() or 0)
+    while len(rest) < length:
+        chunk = sock.recv(4096)
+        if not chunk:
+            break
+        rest += chunk
+    raw, leftover = rest[:length], rest[length:]
+    try:
+        payload = json.loads(raw.decode("utf-8")) if raw else {}
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        payload = {"error": raw.decode("utf-8", "replace")}
+    return status, payload, leftover
+
+
 class ApiBackend:
+    """Client for mvm-api.
+
+    Transport is chosen once per process: the operator unix socket when this
+    user may connect to it, otherwise TCP with the bearer token from
+    ``token_file`` (the in-guest agent token, or root's admin token).
+    """
+
     def __init__(self, cfg: dict[str, Any]):
         api_cfg = cfg.get("api") or {}
-        self.base = f"http://{api_cfg.get('host', '127.0.0.1')}:{api_cfg.get('port', 8787)}"
+        self.host = str(api_cfg.get("host", "127.0.0.1"))
+        self.port = int(api_cfg.get("port", 8787))
+        self.base = f"http://{self.host}:{self.port}"
         self.token_path = str(cfg["token_file"])
+        sock = socket_settings(cfg)
+        self.socket_path = sock["path"]
+        self.socket_group = sock["group"]
         self.cfg = cfg
+        self._transport: str | None = None
+        self._token_value: str | None = None
 
-    def _token(self) -> str:
+    # -- transport -----------------------------------------------------
+    def where(self) -> str:
+        if self._transport == "unix":
+            return f"unix:{self.socket_path}"
+        return self.base
+
+    def _choose_transport(self) -> str:
+        if self._transport:
+            return self._transport
+        reasons: list[str] = []
+        if self.socket_path:
+            probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            probe.settimeout(3)
+            try:
+                probe.connect(self.socket_path)
+            except PermissionError:
+                group = self.socket_group or "mvm"
+                reasons.append(
+                    f"permission denied on {self.socket_path}: this user is not in"
+                    f" the {group!r} group (grant it with: sudo usermod -aG {group}"
+                    f" $USER, then log in again or run `newgrp {group}`)"
+                )
+            except FileNotFoundError:
+                reasons.append(f"{self.socket_path} does not exist"
+                               " (is mvm-api running? systemctl status mvm-api)")
+            except OSError as exc:
+                reasons.append(f"{self.socket_path}: {exc.strerror or exc}"
+                               " (is mvm-api running? systemctl status mvm-api)")
+            else:
+                self._transport = "unix"
+                return self._transport
+            finally:
+                probe.close()
         token = read_token_file(self.token_path)
-        if not token:
-            raise CliError(f"cannot read API token from {self.token_path}; run with sudo")
-        return token
+        if token:
+            self._token_value = token
+            self._transport = "tcp"
+            return self._transport
+        reasons.append(f"the token file {self.token_path} is not readable")
+        raise CliError("cannot authenticate to mvm-api: " + "; ".join(reasons))
 
     def _request(
         self,
@@ -132,31 +244,47 @@ class ApiBackend:
         body: dict[str, Any] | None = None,
         *,
         timeout: int = 60,
-    ) -> dict[str, Any]:
-        url = self.base + path
+    ) -> Any:
+        transport = self._choose_transport()
+        headers = {"Accept": "application/json"}
+        if transport == "tcp":
+            headers["Authorization"] = f"Bearer {self._token_value}"
         data = None
-        headers = {"Authorization": f"Bearer {self._token()}", "Accept": "application/json"}
         if body is not None:
             data = json.dumps(body).encode("utf-8")
             headers["Content-Type"] = "application/json"
-        request = urllib.request.Request(url, data=data, headers=headers, method=method)
+        if transport == "unix":
+            conn: http.client.HTTPConnection = _UnixHTTPConnection(self.socket_path, timeout)
+        else:
+            conn = http.client.HTTPConnection(self.host, self.port, timeout=timeout)
         try:
-            with urllib.request.urlopen(request, timeout=timeout) as response:
-                raw = response.read()
-                return json.loads(raw.decode("utf-8")) if raw else {}
-        except urllib.error.HTTPError as exc:
-            try:
-                payload = json.loads(exc.read().decode("utf-8"))
-                message = payload.get("error") or exc.reason
-            except Exception:  # noqa: BLE001
-                message = str(exc.reason)
-            raise ApiClientError(int(exc.code), str(message)) from exc
-        except urllib.error.URLError as exc:
-            raise CliError(f"cannot reach mvm API at {self.base}: {exc.reason}") from exc
+            conn.request(method, path, body=data, headers=headers)
+            response = conn.getresponse()
+            raw = response.read()
+            status, reason = response.status, response.reason
+        except (OSError, http.client.HTTPException) as exc:
+            raise CliError(f"cannot reach mvm API at {self.where()}: {exc}") from exc
+        finally:
+            conn.close()
+        try:
+            payload = json.loads(raw.decode("utf-8")) if raw else {}
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            payload = {"error": raw.decode("utf-8", "replace")[:500]}
+        if status >= 400:
+            message = payload.get("error") if isinstance(payload, dict) else None
+            raise ApiClientError(int(status), str(message or reason))
+        return payload
+
+    def check(self) -> dict[str, Any]:
+        """Authenticate once; raises CliError with the precise reason."""
+        try:
+            return self._request("GET", "/v1/auth/whoami", timeout=5)
+        except ApiClientError as exc:
+            raise CliError(f"mvm-api at {self.where()} refused us: {exc}") from exc
 
     def ping(self) -> bool:
         try:
-            self._request("GET", "/v1/health", timeout=3)
+            self.check()
             return True
         except Exception:  # noqa: BLE001 - any failure means "not usable"
             return False
@@ -211,6 +339,52 @@ class ApiBackend:
             {"guest": reference, "command": command, "timeout": timeout},
             timeout=timeout + 30,
         )
+
+    def logs(self, reference: str, lines: int = 100) -> dict[str, Any]:
+        return self._request("POST", "/v1/logs", {"guest": reference, "lines": lines})
+
+    def console(self, reference: str, *, dry_run: bool = False) -> int:
+        """Interactive console: hand this terminal to the daemon's ``pct enter``.
+
+        Only possible over the unix socket (file descriptors cannot cross TCP).
+        """
+        if self._choose_transport() != "unix":
+            raise CliError(
+                "the interactive console needs the local operator socket"
+                f" ({self.socket_path or 'api.socket is disabled'}); over TCP use"
+                " `mvm exec NAME -- CMD` instead"
+            )
+        body = json.dumps({
+            "guest": reference,
+            "term": os.environ.get("TERM", ""),
+            "dry_run": bool(dry_run),
+        }).encode("utf-8")
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.settimeout(60)
+            sock.connect(self.socket_path)
+            sock.sendall(
+                b"POST /v1/console HTTP/1.1\r\nHost: localhost\r\n"
+                b"Content-Type: application/json\r\nConnection: close\r\n"
+                + f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body
+            )
+            status, payload, leftover = _read_http_response(sock)
+            if status != 200:
+                message = payload.get("error") if isinstance(payload, dict) else payload
+                raise ApiClientError(status, str(message))
+            if dry_run:
+                print(
+                    f"resolved {reference!r}: kind={payload.get('kind')}"
+                    f" vmid={payload.get('vmid')} node={payload.get('node')}"
+                    f" name={payload.get('name') or '-'}"
+                )
+                print(f"would run (in mvm-api): pct enter {payload.get('vmid')}")
+                return 0
+            return _run_console(sock, leftover)
+        except OSError as exc:
+            raise CliError(f"console: {exc}") from exc
+        finally:
+            sock.close()
 
     # -- volumes -------------------------------------------------------
     def volume_create(self, name: str, size_hint: str) -> dict[str, Any]:
@@ -306,11 +480,25 @@ class ApiBackend:
     def token_issue(self, instance: str, **kwargs: Any) -> dict[str, Any]:
         body: dict[str, Any] = {"instance": instance}
         for key in ("actions", "targets", "ttl", "spawn_profiles", "spawn_gpu",
-                    "spawn_volumes", "max_children", "note"):
+                    "spawn_volumes", "max_children", "note", "install"):
             value = kwargs.get(key)
-            if value not in (None, "", []):
+            if value not in (None, "", [], False):
                 body[key] = value
-        return self._request("POST", "/v1/tokens", body)
+        return self._request("POST", "/v1/tokens", body, timeout=300)
+
+    def token_install_cli(self, instance: str) -> dict[str, Any]:
+        return self._request("POST", f"/v1/instances/{instance}/agent", {}, timeout=300)
+
+    def provider_forward(self, provider: str, method: str, path: str,
+                         body: Any = None, *, timeout: float | None = None) -> Any:
+        wait = int((timeout or 10) + 30)
+        result = self._request(
+            "POST",
+            f"/v1/providers/{provider}/forward",
+            {"method": method, "path": path, "body": body, "timeout": timeout},
+            timeout=wait,
+        )
+        return result.get("payload") if isinstance(result, dict) else result
 
     def token_list(self) -> list[dict[str, Any]]:
         return self._request("GET", "/v1/tokens")["tokens"]
@@ -450,6 +638,20 @@ class DirectBackend:
     def exec(self, reference: str, command: list[str], timeout: int = 120) -> dict[str, Any]:
         return self.provisioner.exec(reference, command, timeout=timeout)
 
+    def logs(self, reference: str, lines: int = 100) -> dict[str, Any]:
+        return self.provisioner.logs(reference, lines=lines)
+
+    def console(self, reference: str, *, dry_run: bool = False) -> int:
+        if dry_run:
+            guest = self.provisioner.resolve_guest(reference)
+            print(
+                f"resolved {reference!r}: kind={guest['kind']} vmid={guest['vmid']}"
+                f" node={guest['node']} name={guest['name'] or '-'}"
+            )
+            print(f"would run: pct enter {guest['vmid']}")
+            return 0
+        return self.provisioner.enter(reference)
+
     def volume_create(self, name: str, size_hint: str) -> dict[str, Any]:
         return self.volumes.create(name, size_hint)
 
@@ -528,7 +730,17 @@ class DirectBackend:
         view = dict(row)
         view.pop("token_hash", None)
         view["token"] = plaintext
+        if kwargs.get("install"):
+            try:
+                view["installed"] = agent_mod.install_token(
+                    self.cfg, instance, plaintext, db=self.db, pve=self.pve)
+            except Exception:
+                self.db.revoke_token(int(row["id"]))
+                raise
         return view
+
+    def token_install_cli(self, instance: str) -> dict[str, Any]:
+        return agent_mod.install_cli(self.cfg, instance, db=self.db, pve=self.pve)
 
     def token_list(self) -> list[dict[str, Any]]:
         rows = self.db.list_tokens(include_revoked=True)
@@ -615,34 +827,35 @@ class DirectBackend:
 
 
 
-def require_root() -> None:
+def require_root(what: str = "this command") -> None:
     if os.geteuid() != 0:
         raise CliError(
-            "this command needs root (pct/pvesm and the state database are root-only)"
+            f"{what} needs root (pct/pvesm and the state database are root-only)"
             " - run with sudo"
         )
 
 
 def get_backend(cfg: dict[str, Any], *, force_direct: bool = False) -> Any:
+    """The local backend: mvm-api when usable, else (root only) direct.
+
+    A non-root user never falls back: direct operation could not work for them
+    anyway, and the precise API error (not running / not in the group) is far
+    more useful than "run with sudo".
+    """
     mode = str(cfg.get("mode", "api")).lower()
     if mode not in {"api", "direct"}:
         raise CliError(f"invalid mode {mode!r} in config (expected 'api' or 'direct')")
     if not force_direct and mode == "api":
         client = ApiBackend(cfg)
-        if client.ping():
+        try:
+            client.check()
             return client
-        print(
-            "mvm: warning: API unreachable, falling back to direct mode"
-            " (config mode: api)",
-            file=sys.stderr,
-        )
-    require_root()
+        except CliError as exc:
+            if os.geteuid() != 0:
+                raise
+            print(f"mvm: warning: {exc}; falling back to direct mode", file=sys.stderr)
+    require_root("direct mode")
     require_config_file(str(cfg.get("_path")))
-    return DirectBackend(cfg)
-
-
-def _direct(cfg: dict[str, Any]) -> DirectBackend:
-    require_root()
     return DirectBackend(cfg)
 
 
@@ -651,12 +864,48 @@ def provider_registry(cfg: dict[str, Any]) -> ProviderRegistry:
     return ProviderRegistry.from_config(cfg)
 
 
+class ForwardedRemoteClient(RemoteClient):
+    """A remote provider reached through the local mvm-api.
+
+    Provider token files stay root-only; a local operator who cannot read them
+    asks the daemon (over the operator socket) to make the call on their
+    behalf.  The method surface is :class:`RemoteClient`'s - only the transport
+    differs.
+    """
+
+    def __init__(self, provider: Any, local: ApiBackend):
+        super().__init__(provider)
+        self.local = local
+
+    def request(self, method: str, path: str, body: Any = None, *,
+                timeout: float | None = None) -> Any:
+        try:
+            return self.local.provider_forward(
+                self.provider.name, method.upper(), path, body,
+                timeout=float(timeout or self.provider.timeout or 10),
+            )
+        except ApiClientError as exc:
+            # The daemon's message already names the provider.
+            raise ProviderError(str(exc)) from exc
+        except CliError as exc:
+            raise ProviderError(f"{self.provider.label()}: {exc}") from exc
+
+
+def remote_client(cfg: dict[str, Any], provider: Any) -> RemoteClient:
+    """Direct HTTP when we can read the provider token, else via mvm-api."""
+    path = str(provider.token_file or "")
+    if os.geteuid() == 0 or (path and os.access(path, os.R_OK)):
+        return RemoteClient(provider)
+    return ForwardedRemoteClient(provider, ApiBackend(cfg))
+
+
 def backend_for(cfg: dict[str, Any], provider_name: str | None = None) -> Any:
     """Backend for one provider.
 
-    The local provider keeps the existing path (``get_backend``: local REST API,
-    falling back to direct operation).  A remote provider is always reached over
-    HTTP; it never executes anything on the local node.
+    The local provider keeps the existing path (``get_backend``).  A remote
+    provider is always reached over HTTP (directly, or relayed by the local
+    API when its token is root-only); it never executes anything on the local
+    node.
 
     Unknown provider names raise :class:`ProviderConfigError` - there is no
     silent fallback to ``local``.
@@ -664,7 +913,57 @@ def backend_for(cfg: dict[str, Any], provider_name: str | None = None) -> Any:
     provider = provider_registry(cfg).get(provider_name)
     if provider.is_local:
         return get_backend(cfg)
-    return RemoteClient(provider)
+    return remote_client(cfg, provider)
+
+
+def _run_console(sock: socket.socket, leftover: bytes) -> int:
+    """Second half of ``mvm enter``: pass our stdio, relay resizes, wait."""
+    saved = None
+    try:
+        import termios
+
+        if os.isatty(0):
+            saved = termios.tcgetattr(0)
+    except (ImportError, OSError):
+        termios = None  # type: ignore[assignment]
+
+    def on_winch(_signum: int, _frame: Any) -> None:
+        try:
+            sock.send(b"winch\n")
+        except OSError:
+            pass
+
+    previous = signal.signal(signal.SIGWINCH, on_winch)
+    try:
+        if saved is not None:
+            # Raw mode: every key (Ctrl-C, Ctrl-Z, arrows) goes to the guest.
+            # The daemon relays our terminal to the console; we restore below.
+            import tty
+
+            tty.setraw(0, termios.TCSANOW)
+        socket.send_fds(sock, [b"F"], [0, 1, 2])
+        sock.settimeout(None)
+        buffer = leftover
+        while b"\n" not in buffer:
+            chunk = sock.recv(64)
+            if not chunk:
+                break
+            buffer += chunk
+        line = buffer.split(b"\n", 1)[0].decode("ascii", "replace").strip()
+        if line.startswith("exit "):
+            try:
+                return int(line.split()[1])
+            except (IndexError, ValueError):
+                return 1
+        print("mvm: console connection lost", file=sys.stderr)
+        return 1
+    finally:
+        signal.signal(signal.SIGWINCH, previous)
+        if saved is not None and termios is not None:
+            try:
+                termios.tcsetattr(0, termios.TCSADRAIN, saved)
+            except OSError:
+                pass
 
 
 # ---------------------------------------------------------------------------
@@ -832,7 +1131,8 @@ def cmd_list(cfg: dict[str, Any], args: argparse.Namespace) -> int:
     for name in names:
         provider = registry.get(name)
         try:
-            backend = get_backend(cfg) if provider.is_local else RemoteClient(provider)
+            backend = (get_backend(cfg) if provider.is_local
+                       else remote_client(cfg, provider))
             instances = backend.list_instances()
         except (ProviderError, CliError, ApiClientError, PveError) as exc:
             failures.append((name, str(exc)))
@@ -920,18 +1220,10 @@ def cmd_enter(cfg: dict[str, Any], args: argparse.Namespace) -> int:
         raise CliError(
             f"interactive enter is local-only: {provider.label()} cannot hand you"
             f" a console over HTTP. Try: mvm exec --provider {provider.name}"
-            f" {args.guest} -- <command>, or run `pct enter` on the remote host."
+            f" {args.guest} -- <command>, or run `mvm enter` on the remote host."
         )
-    backend = _direct(cfg)
-    if args.dry_run:
-        guest = backend.provisioner.resolve_guest(args.guest)
-        print(
-            f"resolved {args.guest!r}: kind={guest['kind']} vmid={guest['vmid']}"
-            f" node={guest['node']} name={guest['name'] or '-'}"
-        )
-        print(f"would run: sudo pct enter {guest['vmid']}")
-        return 0
-    return backend.provisioner.enter(args.guest)
+    backend = get_backend(cfg)
+    return backend.console(args.guest, dry_run=args.dry_run)
 
 
 def cmd_exec(cfg: dict[str, Any], args: argparse.Namespace) -> int:
@@ -949,12 +1241,12 @@ def cmd_exec(cfg: dict[str, Any], args: argparse.Namespace) -> int:
 
 
 def cmd_logs(cfg: dict[str, Any], args: argparse.Namespace) -> int:
-    backend = _direct(cfg)
-    result = backend.provisioner.logs(args.guest, lines=args.lines)
+    backend = get_backend(cfg)
+    result = backend.logs(args.guest, lines=args.lines)
     if args.output == "json":
         _emit_json(result)
     else:
-        print(result["log"].rstrip())
+        print(str(result.get("log") or "").rstrip())
     return 0
 
 
@@ -1436,65 +1728,6 @@ def cmd_reconcile(cfg: dict[str, Any], args: argparse.Namespace) -> int:
 
 
 
-def _install_agent_cli(cfg: dict[str, Any], instance: str) -> dict[str, Any]:
-    """Copy the mvm CLI (and its config) into a running instance."""
-    require_root()
-    try:
-        return agent_mod.install_cli(cfg, instance)
-    except agent_mod.AgentError as exc:
-        raise CliError(str(exc)) from exc
-
-
-def _install_agent_token(cfg: dict[str, Any], instance: str, token: str) -> dict[str, Any]:
-    """Write the token + API URL into a running instance (local node only)."""
-    require_root()
-    api_cfg = cfg.get("api") or {}
-    host = str(api_cfg.get("agent_host") or "").strip()
-    if not host:
-        raise CliError(
-            "api.agent_host is not configured, so containers cannot reach the mvm"
-            " API; set it to this node's bridge address (the host's vmbr0 IP)"
-        )
-    port = int(api_cfg.get("port", 8787))
-    token_path = str(api_cfg.get("agent_token_path") or "/etc/mvm/agent-token")
-    env_path = str(api_cfg.get("agent_env_path") or "/etc/mvm/agent.env")
-    with Database.open(str(cfg["db_path"])) as db:
-        pve = Pve()
-        row = db.get_instance(instance)
-        if not row:
-            raise CliError(f"no such instance: {instance}")
-        node = str(row.get("node") or pve.local_node)
-        vmid = int(row["vmid"])
-        pve._require_local(node, "installing an agent token")
-        if pve.status(node, vmid) != "running":
-            raise CliError(f"instance {instance} is not running; start it first")
-        pve.run([PCT, "exec", str(vmid), "--", "mkdir", "-p", "/etc/mvm"], timeout=60)
-        pve.run([PCT, "exec", str(vmid), "--", "sh", "-c",
-                 f"umask 077; cat > {token_path}"], timeout=60,
-                input_text=token + "\n")
-        owner = agent_mod.guest_user(cfg, vmid)
-        pve.run([PCT, "exec", str(vmid), "--", "sh", "-c",
-                 f"id {owner} >/dev/null 2>&1 && chown {owner}:{owner} {token_path}"
-                 " || true"], timeout=60)
-        env = (
-            f"MVM_API_URL=http://{host}:{port}\n"
-            f"MVM_INSTANCE={instance}\n"
-            f"MVM_AGENT_TOKEN_FILE={token_path}\n"
-        )
-        pve.run([PCT, "exec", str(vmid), "--", "sh", "-c",
-                 f"cat > {env_path}"], timeout=60, input_text=env)
-        db.record_op("token.install", instance, "ok",
-                     f"url=http://{host}:{port} path={token_path}")
-    cli = _install_agent_cli(cfg, instance)
-    return {
-        "instance": instance,
-        "api_url": f"http://{host}:{port}",
-        "token_path": token_path,
-        "env_path": env_path,
-        "cli": cli["cli"],
-    }
-
-
 def _spawn_hardware(row: dict[str, Any]) -> str:
     """Compact view of a token's hardware grants for `mvm token ls`."""
     parts = []
@@ -1519,7 +1752,7 @@ def cmd_token(cfg: dict[str, Any], args: argparse.Namespace) -> int:
         return 0
 
     if action == "install-cli":
-        installed = _install_agent_cli(cfg, args.instance)
+        installed = backend.token_install_cli(args.instance)
         if args.output == "json":
             _emit_json(installed)
         else:
@@ -1545,15 +1778,11 @@ def cmd_token(cfg: dict[str, Any], args: argparse.Namespace) -> int:
             spawn_volumes=list(args.spawn_volume or []) or None,
             max_children=args.max_children,
             note=args.note,
+            install=bool(args.install),
         )
-        installed = None
-        if args.install:
-            installed = _install_agent_token(cfg, args.instance, result["token"])
+        installed = result.get("installed")
         if args.output == "json":
-            payload = dict(result)
-            if installed:
-                payload["installed"] = installed
-            _emit_json(payload)
+            _emit_json(result)
         else:
             print(f"issued token #{result['id']} for {result['instance']}")
             print(f"  actions:  {result['actions']}")
@@ -1738,7 +1967,7 @@ def cmd_providers(cfg: dict[str, Any], args: argparse.Namespace) -> int:
 def cmd_api_serve(cfg: dict[str, Any], args: argparse.Namespace) -> int:
     from .api import serve
 
-    require_root()
+    require_root("the API daemon")
     serve(cfg, host=args.host, port=args.port)
     return 0
 

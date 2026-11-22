@@ -59,13 +59,23 @@ DEFAULTS: dict[str, Any] = {
     # Federated providers: other mvm instances this control plane may talk to.
     # The local provider is implicit and always present; see providers_settings.
     "providers": [],
-    # api: CLI prefers the REST API, falling back to direct operation.
+    # api: CLI talks to mvm-api (unix socket first, then TCP + token).  Only
+    #      root falls back to direct operation when the API is down.
     # direct: CLI always operates locally (requires root).
     "mode": "api",
     "api": {
         "host": "127.0.0.1",
         "port": 8787,
         "max_body_bytes": 1048576,
+        # Local operator access without a shared secret: the API also listens
+        # on this unix socket, owned root:<socket_group> with <socket_mode>.
+        # The kernel reports the caller's uid (SO_PEERCRED); root and members
+        # of socket_group are the operator.  Empty string disables the socket.
+        # Membership of socket_group is equivalent to the admin token - grant
+        # it like you would grant the docker/incus-admin group.
+        "socket": "/run/mvm/mvm.sock",
+        "socket_group": "mvm",
+        "socket_mode": "0660",
         # Extra address the API also listens on, so containers can reach it
         # (the bridge IP on the host). The admin token still only works from
         # wherever the caller already had it; agent tokens are scoped.
@@ -548,6 +558,36 @@ def read_token_file(path: str) -> str | None:
     except OSError:
         return None
     return token or None
+
+
+SOCKET_PATH_ENV = "MVM_SOCKET"
+
+
+def socket_settings(cfg: dict[str, Any]) -> dict[str, Any]:
+    """The operator unix socket: ``{"path", "group", "mode"}``.
+
+    ``path`` is ``""`` when the socket is disabled.  ``$MVM_SOCKET`` overrides
+    the path for clients (handy for tests and non-standard installs).
+    """
+    api_cfg = cfg.get("api") or {}
+    path = os.environ.get(SOCKET_PATH_ENV)
+    if path is None:
+        path = api_cfg.get("socket", "/run/mvm/mvm.sock")
+    path = str(path or "").strip()
+    group = str(api_cfg.get("socket_group", "mvm") or "").strip()
+    raw_mode = api_cfg.get("socket_mode", "0660")
+    try:
+        mode = int(str(raw_mode), 8) if not isinstance(raw_mode, int) else int(raw_mode)
+    except ValueError as exc:
+        raise ConfigError(f"api.socket_mode must be an octal mode such as '0660',"
+                          f" got {raw_mode!r}") from exc
+    # Never world-accessible: the socket grants operator rights.
+    if mode & 0o007:
+        raise ConfigError(f"api.socket_mode {raw_mode!r} grants access to every"
+                          " user; use 0660 (group) or 0600 (root only)")
+    if path and not os.path.isabs(path):
+        raise ConfigError(f"api.socket must be an absolute path, got {path!r}")
+    return {"path": path, "group": group, "mode": mode}
 
 
 def _config_bool(value: Any, *, default: bool, what: str) -> bool:

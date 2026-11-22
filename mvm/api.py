@@ -1,9 +1,20 @@
 """REST API for mvm.
 
-Standard library only: ``http.server.ThreadingHTTPServer``.  Every endpoint
-requires ``Authorization: Bearer <token>`` where the token is read from
-``token_file`` (default /etc/mvm/token, mode 0600).  Responses are JSON; errors
-are JSON objects with an ``error`` key and a non-200 status.
+Standard library only: ``http.server``.  The same handlers are served on two
+transports:
+
+* **TCP** (``api.host:api.port``, plus ``api.agent_host`` for guests): every
+  request needs ``Authorization: Bearer <token>`` - the admin token from
+  ``token_file`` (default /etc/mvm/token, mode 0600) or a scoped agent token.
+* **Unix socket** (``api.socket``, default /run/mvm/mvm.sock, root:mvm 0660):
+  no secret at all.  The kernel reports the caller's uid (``SO_PEERCRED``);
+  root and members of ``api.socket_group`` are the operator.  This is how a
+  local admin runs ``mvm`` without sudo, and it is also the only transport for
+  the interactive console (``mvm enter``), whose terminal file descriptors are
+  handed to the daemon with ``SCM_RIGHTS``.
+
+Responses are JSON; errors are JSON objects with an ``error`` key and a
+non-200 status.
 
 The API is cluster-aware: ``/v1/nodes`` reports every node, instances carry the
 node they were placed on, and ``/v1/exec`` accepts any guest reference (mvm
@@ -20,21 +31,41 @@ local node act, so mutations always run on this host only.
 from __future__ import annotations
 
 import base64
+import fcntl
+import grp
 import hmac
 import json
+import os
+import pwd
+import signal
+import socket
+import socketserver
+import stat
+import struct
+import subprocess
 import threading
 import logging
 import re
+import select
 import shlex
+import shutil
 import sys
+import termios
 import time
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse
 
-from . import __version__, cpu as cpu_mod, gpu as gpu_mod, tokens as tokens_mod
-from .config import ConfigError, LOCAL_PROVIDER_NAME, ensure_token_file, read_token_file
+from . import __version__, agent as agent_mod, cpu as cpu_mod, gpu as gpu_mod
+from . import tokens as tokens_mod
+from .config import (
+    ConfigError,
+    LOCAL_PROVIDER_NAME,
+    ensure_token_file,
+    read_token_file,
+    socket_settings,
+)
 from .db import Database, DbError
 from .images import ImageError, Images
 from .provision import ProvisionError, Provisioner
@@ -47,7 +78,7 @@ from .providers import (
     probe_all,
     reconcile_remotes,
 )
-from .pve import Pve, PveError
+from .pve import PCT, Pve, PveError
 from .reconcile import Reconciler
 from .spaces import SpaceError, SpaceNotFound, Spaces
 from .volumes import VolumeError, Volumes
@@ -97,6 +128,7 @@ class Api:
         self.cfg = cfg
         self.token_path = str(cfg["token_file"])
         self.token = ensure_token_file(self.token_path)
+        self.socket = socket_settings(cfg)
         self.router = Router()
         self._register_routes()
 
@@ -124,6 +156,15 @@ class Api:
         routes.add("DELETE", r"/v1/ports", self.port_unmap_by_instance)
         routes.add("GET", r"/v1/guests", self.guests)
         routes.add("POST", r"/v1/exec", self.exec_guest)
+        routes.add("POST", r"/v1/logs", self.guest_logs)
+        # Served by the unix-socket handler (it needs the caller's terminal);
+        # over TCP it only explains why it is unavailable.
+        routes.add("POST", r"/v1/console", self.console_unavailable)
+        routes.add(
+            "POST",
+            r"/v1/providers/(?P<provider>[a-z0-9][a-z0-9_-]{0,31})/forward",
+            self.provider_forward,
+        )
         routes.add("POST", r"/v1/instances", self.instance_create)
         routes.add("GET", r"/v1/instances", self.instances_list)
         routes.add("GET", rf"/v1/instances/(?P<name>{_REF})", self.instance_get)
@@ -137,6 +178,11 @@ class Api:
             "POST",
             rf"/v1/instances/(?P<name>{_REF})/exec",
             self.instance_exec,
+        )
+        routes.add(
+            "POST",
+            rf"/v1/instances/(?P<name>{_REF})/agent",
+            self.instance_agent,
         )
         routes.add("POST", r"/v1/volumes", self.volume_create)
         routes.add("POST", r"/v1/volumes/adopt", self.volume_adopt)
@@ -190,9 +236,43 @@ class Api:
         routes.add("POST", r"/v1/reconcile", self.reconcile)
         routes.add("GET", r"/v1/operations", self.operations)
 
+    # -- authentication ------------------------------------------------
+    def peer_principal(self, peer: tuple[int, int, int] | None) -> Any:
+        """Operator principal for a unix-socket peer, or None.
+
+        ``peer`` is ``(pid, uid, gid)`` from ``SO_PEERCRED`` - filled in by the
+        kernel, so it cannot be forged by the client.  The socket's file mode
+        already keeps other users out; this re-checks group membership from
+        the account database on every request, so removing a user from the
+        group takes effect immediately (not at their next login).
+        """
+        if not peer:
+            return None
+        uid = int(peer[1])
+        try:
+            account = pwd.getpwuid(uid)
+        except KeyError:
+            return None
+        if uid == 0:
+            return tokens_mod.Principal(admin=True, via="socket", uid=0,
+                                        user=account.pw_name)
+        group = str(self.socket.get("group") or "")
+        if not group:
+            return None
+        try:
+            gid = grp.getgrnam(group).gr_gid
+        except KeyError:
+            return None
+        groups = set(os.getgrouplist(account.pw_name, account.pw_gid))
+        if gid not in groups:
+            return None
+        return tokens_mod.Principal(admin=True, via="socket", uid=uid,
+                                    user=account.pw_name)
+
     def handle(
         self, method: str, path: str, query: dict[str, list[str]],
         body: dict[str, Any], bearer: str = "",
+        peer: tuple[int, int, int] | None = None,
     ) -> tuple[int, Any]:
         matched = self.router.match(method, path)
         if not matched:
@@ -200,8 +280,17 @@ class Api:
         func, params = matched
         self._guard_provider_scope(method, path, query)
         with Database.open(str(self.cfg["db_path"])) as db:
-            admin_token = read_token_file(self.token_path) or self.token
-            principal = tokens_mod.resolve(db, self.cfg, bearer, admin_token)
+            principal = self.peer_principal(peer)
+            if principal is None:
+                admin_token = read_token_file(self.token_path) or self.token
+                principal = tokens_mod.resolve(db, self.cfg, bearer, admin_token)
+            if principal is None and peer is not None and not bearer:
+                raise tokens_mod.TokenError(
+                    f"uid {peer[1]} is not an mvm operator: only root and members"
+                    f" of the {self.socket.get('group') or '(none)'!r} group may use"
+                    " this socket",
+                    status=403, code="unauthenticated",
+                )
             # Default deny: the admin token passes, an agent token must carry the
             # action for this route and own the instance it names.
             tokens_mod.authorize(
@@ -229,6 +318,9 @@ class Api:
                 body=body,
                 principal=principal,
             )
+            if method != "GET" and principal is not None:
+                # Audit trail: who changed what (the journal of mvm-api).
+                LOG.info("%s %s by %s", method, path, principal.actor())
             if (
                 method == "POST"
                 and path == "/v1/instances"
@@ -308,6 +400,7 @@ class Api:
         db: Database,
         body: dict[str, Any],
         principal: Any = None,
+        pve: Pve | None = None,
         **_kwargs: Any,
     ) -> tuple[int, Any]:
         instance = str(self._require(body, "instance"))
@@ -327,6 +420,14 @@ class Api:
         view = dict(row)
         view.pop("token_hash", None)
         view["token"] = plaintext
+        if self._bool(body.get("install"), False):
+            try:
+                view["installed"] = self._install_token(
+                    db, pve or Pve(timeout=180), instance, plaintext)
+            except Exception:
+                # Never leave a live credential behind that nobody received.
+                db.revoke_token(int(row["id"]))
+                raise
         return 200, view
 
     def token_revoke(
@@ -441,6 +542,128 @@ class Api:
         return 200, provisioner.exec(
             reference, argv, timeout=int(body.get("timeout", 120))
         )
+
+    def guest_logs(
+        self, *, provisioner: Provisioner, body: dict[str, Any], **_kwargs: Any
+    ) -> tuple[int, dict[str, Any]]:
+        """``pve-container@<vmid>`` journal of any guest (``mvm logs``)."""
+        reference = str(self._require(body, "guest"))
+        try:
+            lines = int(body.get("lines", 100))
+        except (TypeError, ValueError) as exc:
+            raise ApiError(400, "lines must be an integer") from exc
+        lines = max(1, min(lines, 10000))
+        return 200, provisioner.logs(reference, lines=lines)
+
+    def console_unavailable(self, **_kwargs: Any) -> tuple[int, dict[str, Any]]:
+        raise ApiError(
+            400,
+            "the interactive console is only served on the local unix socket"
+            f" ({self.socket.get('path') or 'disabled'}): it needs the caller's"
+            " terminal. Use POST /v1/exec for non-interactive commands.",
+        )
+
+    def console_open(
+        self, peer: tuple[int, int, int] | None, body: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Authorize and resolve an interactive console request.
+
+        Operator only (root or a member of ``api.socket_group`` on the unix
+        socket): agent tokens never get a console.  Returns what the handler
+        needs to start ``pct enter`` on the caller's terminal.
+        """
+        principal = self.peer_principal(peer)
+        if principal is None:
+            raise tokens_mod.TokenError(
+                "the console is for mvm operators only (root or members of the"
+                f" {self.socket.get('group') or '(none)'!r} group)",
+                status=403, code="action_forbidden",
+            )
+        reference = str(self._require(body, "guest"))
+        term = str(body.get("term") or "")
+        if not re.fullmatch(r"[A-Za-z0-9._+-]{1,64}", term):
+            term = "xterm"
+        with Database.open(str(self.cfg["db_path"])) as db:
+            pve = Pve(timeout=60)
+            guest = Provisioner(self.cfg, db, pve).resolve_guest(reference)
+            node = str(guest["node"])
+            if not pve.is_local(node):
+                raise ApiError(
+                    400,
+                    f"guest {reference!r} is on node {node!r}; the console only"
+                    f" reaches guests on this node ({pve.local_node}). Run mvm on"
+                    f" {node}, or use `mvm exec` for single commands.",
+                )
+            info = {
+                "guest": reference,
+                "kind": guest["kind"],
+                "name": guest["name"],
+                "vmid": int(guest["vmid"]),
+                "node": node,
+                "term": term,
+                "argv": [PCT, "enter", str(int(guest["vmid"]))],
+                "dry_run": self._bool(body.get("dry_run"), False),
+            }
+            if not info["dry_run"]:
+                label = f"{guest['name'] or guest['vmid']}@{node}"
+                db.record_op("guest.enter", label, "ok",
+                             f"kind={guest['kind']} vmid={guest['vmid']}"
+                             f" by {principal.actor()}")
+                LOG.info("console %s by %s", label, principal.actor())
+        return info
+
+    def provider_forward(
+        self,
+        *,
+        params: dict[str, str],
+        body: dict[str, Any],
+        principal: Any = None,
+        **_kwargs: Any,
+    ) -> tuple[int, dict[str, Any]]:
+        """Relay one request to a remote provider with that provider's token.
+
+        Lets a local operator drive remote providers without being able to
+        read their token files (they stay root-only).  Operator only: agent
+        tokens cannot reach this route (``tokens.classify`` does not list it).
+        Nothing here acts on the local node.
+        """
+        if principal is None or not principal.admin:
+            raise ApiError(403, "forwarding to a provider is operator-only")
+        provider = ProviderRegistry.from_config(self.cfg).get(params["provider"])
+        if provider.is_local:
+            raise ApiError(400, "the local provider is not forwarded; call it directly")
+        method = str(body.get("method") or "GET").upper()
+        if method not in {"GET", "POST", "DELETE"}:
+            raise ApiError(400, f"unsupported method {method!r}")
+        path = str(self._require(body, "path"))
+        if not re.fullmatch(r"/v1/[A-Za-z0-9_./?=&%,:-]*", path) or ".." in path:
+            raise ApiError(400, f"invalid provider path {path!r}")
+        timeout = body.get("timeout")
+        payload = RemoteClient(provider).request(
+            method, path, body.get("body"),
+            timeout=float(timeout) if timeout not in (None, "") else None,
+        )
+        return 200, {"provider": provider.name, "payload": payload}
+
+    def instance_agent(
+        self, *, db: Database, pve: Pve, params: dict[str, str], **_kwargs: Any
+    ) -> tuple[int, dict[str, Any]]:
+        """(Re)install the mvm CLI and its config inside a running instance."""
+        try:
+            return 200, agent_mod.install_cli(self.cfg, params["name"], db=db, pve=pve)
+        except agent_mod.AgentError as exc:
+            raise ApiError(400, str(exc)) from exc
+
+    def _install_token(
+        self, db: Database, pve: Pve, instance: str, token: str
+    ) -> dict[str, Any]:
+        """Write a freshly issued token + the CLI into a running local guest."""
+        if not db.get_instance(instance):
+            raise ApiError(404, f"no such instance: {instance}")
+        try:
+            return agent_mod.install_token(self.cfg, instance, token, db=db, pve=pve)
+        except agent_mod.AgentError as exc:
+            raise ApiError(400, str(exc)) from exc
 
     def instance_create(
         self,
@@ -992,6 +1215,10 @@ def make_handler(api: Api) -> type[BaseHTTPRequestHandler]:
         def log_message(self, fmt: str, *args: Any) -> None:  # noqa: A003
             LOG.info("%s - %s", self.address_string(), fmt % args)
 
+        def _peer(self) -> tuple[int, int, int] | None:
+            """Kernel-reported (pid, uid, gid) of the caller; None over TCP."""
+            return None
+
         def _send(self, status: int, payload: dict[str, Any]) -> None:
             data = json.dumps(payload, default=str).encode("utf-8")
             self.send_response(status)
@@ -1042,8 +1269,12 @@ def make_handler(api: Api) -> type[BaseHTTPRequestHandler]:
                 path = parsed.path.rstrip("/") or "/"
                 query = parse_qs(parsed.query)
                 body = self._read_body() if method in {"POST", "PUT", "PATCH"} else {}
+                peer = self._peer()
+                if method == "POST" and path == "/v1/console" and peer is not None:
+                    self._console(peer, body)
+                    return
                 status, payload = api.handle(method, path, query, body,
-                                             bearer=self._bearer())
+                                             bearer=self._bearer(), peer=peer)
                 self._send(status, payload)
             except tokens_mod.TokenError as exc:
                 self._send(exc.status, {"error": str(exc), "code": exc.code})
@@ -1070,6 +1301,71 @@ def make_handler(api: Api) -> type[BaseHTTPRequestHandler]:
                     (time.time() - started) * 1000,
                 )
 
+        # -- interactive console (unix socket only) ----------------------
+        def _console(self, peer: tuple[int, int, int], body: dict[str, Any]) -> None:
+            """``mvm enter``: run ``pct enter`` on the caller's own terminal.
+
+            Protocol (after the normal JSON request/response):
+
+            1. the client sends one byte with its stdin/stdout/stderr attached
+               as ``SCM_RIGHTS`` ancillary data;
+            2. the daemon starts ``pct enter <vmid>`` on those descriptors in a
+               new session, and closes its copies;
+            3. the client may send ``winch\n`` lines (terminal resized); the
+               daemon forwards SIGWINCH to the console's process group;
+            4. when the console exits the daemon sends ``exit <code>\n``.  If the
+               client disconnects first, the console is hung up and killed.
+
+            Nothing is proxied: bytes flow between the terminal and the
+            container directly, so there is no extra latency and no buffering.
+            """
+            info = api.console_open(peer, body)
+            self.close_connection = True
+            self._send(200, {k: v for k, v in info.items() if k != "argv"})
+            if info.get("dry_run"):
+                return
+            conn = self.connection
+            conn.settimeout(30)
+            try:
+                data, fds, _flags, _addr = socket.recv_fds(conn, 64, 3)
+            except (OSError, socket.timeout) as exc:
+                LOG.warning("console: no terminal received from the client: %s", exc)
+                return
+            if len(fds) != 3 or not data:
+                for fd in fds:
+                    os.close(fd)
+                LOG.warning("console: client sent %d descriptors, expected 3", len(fds))
+                return
+            pending = data[1:]
+            env = {
+                "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                "TERM": str(info.get("term") or "xterm"),
+                "LANG": "C.UTF-8",
+            }
+            try:
+                session = ConsoleSession.start(info["argv"], env, fds)
+            except OSError as exc:
+                try:
+                    os.write(fds[2], f"mvm: cannot start the console: {exc}\n".encode())
+                except OSError:
+                    pass
+                for fd in fds:
+                    os.close(fd)
+                self._console_exit(conn, 127)
+                return
+            try:
+                code = session.run(conn, pending)
+            finally:
+                session.close()
+            self._console_exit(conn, code)
+
+        @staticmethod
+        def _console_exit(conn: socket.socket, code: int) -> None:
+            try:
+                conn.sendall(f"exit {int(code)}\n".encode())
+            except OSError:
+                pass
+
         def do_GET(self) -> None:  # noqa: N802
             self._dispatch("GET")
 
@@ -1080,6 +1376,242 @@ def make_handler(api: Api) -> type[BaseHTTPRequestHandler]:
             self._dispatch("DELETE")
 
     return Handler
+
+
+class ConsoleSession:
+    """One ``pct enter`` running for a client whose stdio we received.
+
+    ``lxc-attach`` (what ``pct enter`` runs) relays the guest's terminal to its
+    *controlling terminal* (``/dev/tty``), not to stdin/stdout.  The daemon has
+    none, and it must not steal the caller's (that would detach the caller's
+    own shell from it).  So when the caller has a terminal, the console gets a
+    fresh pty as its controlling terminal, and the daemon relays bytes between
+    that pty and the caller's terminal (which the client has put in raw mode),
+    copying the window size on start and on every ``winch``.  Without a
+    terminal (piped input) the descriptors are handed over as they are.
+    """
+
+    def __init__(self, proc: subprocess.Popen, fds: list[int], master: int | None):
+        self.proc = proc
+        self.fds = fds
+        self.master = master
+
+    @classmethod
+    def start(cls, argv: list[str], env: dict[str, str], fds: list[int]) -> "ConsoleSession":
+        if not os.isatty(fds[0]):
+            proc = subprocess.Popen(argv, stdin=fds[0], stdout=fds[1], stderr=fds[2],
+                                    env=env, start_new_session=True, close_fds=True)
+            return cls(proc, fds, None)
+        master, slave = os.openpty()
+        try:
+            _copy_winsize(fds[0], slave)
+            # setsid(1) --ctty: new session with the pty as controlling terminal
+            # (no preexec_fn: this daemon is multi-threaded).
+            setsid = shutil.which("setsid") or "/usr/bin/setsid"
+            proc = subprocess.Popen([setsid, "--ctty", *argv], stdin=slave, stdout=slave,
+                                    stderr=slave, env=env, close_fds=True)
+        except OSError:
+            os.close(master)
+            raise
+        finally:
+            os.close(slave)
+        return cls(proc, fds, master)
+
+    def close(self) -> None:
+        for fd in self.fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        self.fds = []
+        if self.master is not None:
+            try:
+                os.close(self.master)
+            except OSError:
+                pass
+            self.master = None
+
+    def _exit_code(self) -> int:
+        code = self.proc.wait()
+        return 128 - code if code < 0 else code
+
+    def _hangup(self) -> int:
+        """The client is gone: hang the console up, then make sure it is gone."""
+        for sig, grace in ((signal.SIGHUP, 3.0), (signal.SIGKILL, 5.0)):
+            try:
+                os.killpg(self.proc.pid, sig)
+            except OSError:
+                pass
+            try:
+                self.proc.wait(timeout=grace)
+                return self._exit_code()
+            except subprocess.TimeoutExpired:
+                continue
+        return 137
+
+    def _winch(self) -> None:
+        if self.master is not None:
+            _copy_winsize(self.fds[0], self.master)  # the kernel signals the console
+            return
+        try:
+            os.killpg(self.proc.pid, signal.SIGWINCH)
+        except OSError:
+            pass
+
+    def run(self, conn: socket.socket, pending: bytes) -> int:
+        """Relay until the console exits; returns its exit code."""
+        control = pending
+        tty_in = self.fds[0] if self.master is not None else None
+        out = self.fds[1]
+        master = self.master
+        while True:
+            while b"\n" in control:
+                line, control = control.split(b"\n", 1)
+                if line.strip() == b"winch":
+                    self._winch()
+            if master is None and self.proc.poll() is not None:
+                return self._exit_code()
+            watch = [conn] + [fd for fd in (master, tty_in) if fd is not None]
+            try:
+                ready, _, _ = select.select(watch, [], [], 0.25)
+            except InterruptedError:
+                continue
+            if master is not None and master in ready:
+                try:
+                    data = os.read(master, 65536)
+                except OSError:  # EIO: every holder of the pty slave is gone
+                    data = b""
+                if not data:
+                    master = None
+                    tty_in = None
+                    continue
+                try:
+                    _write_all(out, data)
+                except OSError:
+                    return self._hangup()
+            if tty_in is not None and tty_in in ready:
+                try:
+                    data = os.read(tty_in, 65536)
+                except OSError:
+                    data = b""
+                if not data:
+                    tty_in = None  # caller's terminal closed; conn EOF follows
+                elif master is not None:
+                    try:
+                        _write_all(master, data)
+                    except OSError:
+                        pass
+            if conn in ready:
+                try:
+                    chunk = conn.recv(256)
+                except OSError:
+                    chunk = b""
+                if not chunk:
+                    return self._hangup()
+                control += chunk
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view)
+        view = view[written:]
+
+
+def _copy_winsize(src: int, dst: int) -> None:
+    try:
+        size = fcntl.ioctl(src, termios.TIOCGWINSZ, b"\0" * 8)
+        fcntl.ioctl(dst, termios.TIOCSWINSZ, size)
+    except OSError:
+        pass
+
+
+def make_unix_handler(api: Api) -> type[BaseHTTPRequestHandler]:
+    base = make_handler(api)
+
+    class UnixHandler(base):  # type: ignore[valid-type,misc]
+        _peer_cred: tuple[int, int, int] | None = None
+
+        def _peer(self) -> tuple[int, int, int] | None:
+            if self._peer_cred is None:
+                try:
+                    raw = self.connection.getsockopt(
+                        socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+                    self._peer_cred = struct.unpack("3i", raw)
+                except OSError:
+                    return None
+            return self._peer_cred
+
+        def address_string(self) -> str:
+            peer = self._peer()
+            return f"unix:uid={peer[1]}" if peer else "unix"
+
+    return UnixHandler
+
+
+class UnixHTTPServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+    allow_reuse_address = False
+
+
+def bind_unix_socket(
+    path: str, handler: type[BaseHTTPRequestHandler], *, group: str, mode: int
+) -> UnixHTTPServer:
+    """Create the operator socket: ``root:<group>`` with ``mode`` (0660).
+
+    The socket is created under a restrictive umask and only then opened up to
+    the group, so there is no window in which other users can connect.  A
+    stale socket from a crashed daemon is replaced; a live one is not.
+    """
+    parent = os.path.dirname(path) or "/"
+    os.makedirs(parent, mode=0o755, exist_ok=True)
+    parent_info = os.stat(parent)
+    if parent_info.st_mode & 0o022 and not parent_info.st_mode & stat.S_ISVTX:
+        # Someone else could swap the socket for something of theirs between
+        # bind() and chmod().  /run/mvm (systemd RuntimeDirectory) is 0755.
+        raise OSError(f"{parent} is writable by other users; put api.socket in a"
+                      " directory only root can write (default /run/mvm)")
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        info = None
+    if info is not None:
+        if not stat.S_ISSOCK(info.st_mode):
+            raise OSError(f"{path} exists and is not a socket; refusing to replace it")
+        probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        probe.settimeout(1)
+        try:
+            probe.connect(path)
+            in_use = True
+        except OSError:
+            in_use = False
+        finally:
+            probe.close()
+        if in_use:
+            raise OSError(f"{path} is in use (another mvm-api is running)")
+        os.unlink(path)
+    old_umask = os.umask(0o177)
+    try:
+        server = UnixHTTPServer(path, handler)
+    finally:
+        os.umask(old_umask)
+    gid = -1
+    if group:
+        try:
+            gid = grp.getgrnam(group).gr_gid
+        except KeyError:
+            LOG.warning("group %r does not exist, so the socket is root-only;"
+                        " create it with: groupadd --system %s", group, group)
+    if gid == -1:
+        mode = 0o600
+    try:
+        os.chown(path, -1, gid)
+        os.chmod(path, mode)
+    except OSError:
+        server.server_close()
+        os.unlink(path)
+        raise
+    return server
 
 
 def serve(cfg: dict[str, Any], *, host: str | None = None, port: int | None = None) -> None:
@@ -1104,10 +1636,29 @@ def serve(cfg: dict[str, Any], *, host: str | None = None, port: int | None = No
         Pve().local_node,
         api.token_path,
     )
+    extra_servers: list[Any] = []
+
+    def background(srv: Any) -> None:
+        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.5},
+                         daemon=True).start()
+        extra_servers.append(srv)
+
+    # The operator socket: local admins authenticate by uid, no token needed.
+    sock = api.socket
+    if sock["path"]:
+        try:
+            unix = bind_unix_socket(sock["path"], make_unix_handler(api),
+                                    group=sock["group"], mode=sock["mode"])
+        except OSError as exc:
+            LOG.error("cannot bind the operator socket %s: %s", sock["path"], exc)
+        else:
+            background(unix)
+            LOG.info("mvm-api also listening on unix:%s (group %s, mode %04o)",
+                     sock["path"], sock["group"] or "-",
+                     stat.S_IMODE(os.stat(sock["path"]).st_mode))
     # A second listener on the bridge address, so containers can reach the API.
     # Without it only the host (and the tailnet proxy) can talk to mvm.
     agent_host = str((cfg.get("api") or {}).get("agent_host") or "").strip()
-    extra_servers = []
     if agent_host and agent_host != host:
         try:
             extra = ThreadingHTTPServer((agent_host, port), handler)
@@ -1116,9 +1667,7 @@ def serve(cfg: dict[str, Any], *, host: str | None = None, port: int | None = No
                       agent_host, port, exc)
         else:
             extra.daemon_threads = True
-            threading.Thread(target=extra.serve_forever, kwargs={"poll_interval": 0.5},
-                             daemon=True).start()
-            extra_servers.append(extra)
+            background(extra)
             LOG.info("mvm-api also listening on http://%s:%d for agent tokens",
                      agent_host, port)
     try:
@@ -1129,5 +1678,11 @@ def serve(cfg: dict[str, Any], *, host: str | None = None, port: int | None = No
         for extra in extra_servers:
             extra.shutdown()
             extra.server_close()
+        if sock["path"]:
+            try:
+                if stat.S_ISSOCK(os.lstat(sock["path"]).st_mode):
+                    os.unlink(sock["path"])
+            except OSError:
+                pass
         server.server_close()
         LOG.info("mvm-api stopped")

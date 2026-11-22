@@ -54,8 +54,9 @@ Installed paths:
 | --- | --- |
 | `/opt/mvm` | package (root-owned) |
 | `/usr/local/bin/mvm` | thin wrapper: `PYTHONPATH=/opt/mvm python3 -m mvm` |
-| `/etc/mvm/config.yaml` | configuration |
-| `/etc/mvm/token` | API bearer token, mode `0600`, generated on first use |
+| `/etc/mvm/config.yaml` | configuration (`root:mvm 0640`; holds no secrets) |
+| `/etc/mvm/token` | admin bearer token, `root 0600`, generated on first use |
+| `/run/mvm/mvm.sock` | operator socket, `root:mvm 0660` (created by `mvm-api`) |
 | `/etc/systemd/system/mvm-api.service` | API service (root, `Type=simple`, restart on failure) |
 | `/var/lib/mvm/mvm.db` | SQLite state (mode `0600`) |
 | `/var/lib/mvm/volumes/` | default volumes root |
@@ -81,14 +82,19 @@ units, and creates `/etc/mvm/config.yaml` from `config.example.yaml` on first
 run. `./deploy.sh --dry-run` shows what would change; re-running it is the
 upgrade path (`git pull && sudo ./deploy.sh --restart`).
 
+`deploy.sh` also creates the `mvm` group and adds the user who ran it through
+`sudo` (`--grant USER` adds more, `--no-grant` skips it). Members of that group
+use `mvm` **without sudo** - see [Access model](#access-model). Log in again (or
+`newgrp mvm`) once so the new group applies to your shell.
+
 Then build one base template (see [INSTALL.md §4](INSTALL.md#4-build-the-base-lxc-template-required))
-and `sudo mvm create demo --profile lightweight`.
+and `mvm create demo --profile lightweight`.
 
 Services installed by `deploy.sh`:
 
 | Unit | What | Listens on |
 | --- | --- | --- |
-| `mvm-api.service` | REST API (bearer token) | `127.0.0.1:8787` |
+| `mvm-api.service` | REST API: operator socket (uid auth) + TCP (bearer token) | `/run/mvm/mvm.sock`, `127.0.0.1:8787` |
 | `mvm-panel.service` | web panel (token-injecting proxy) | `127.0.0.1:8790` |
 | `mvm-reconcile.timer` | `mvm reconcile --fix` every 5 min | — |
 | `mvm-space-autogrow.timer` | Space disk autogrow every 15 min | — |
@@ -217,7 +223,12 @@ prefixed automatically.
 5. **No shell.** All Proxmox invocations receive argv lists.
 6. **No sshd requirement for access.** `enter`/`exec` use `pct enter`/`pct exec`
    through the privileged local socket; no guest ssh, keys or password needed.
-7. **GPU leases** default to `exclusive` (one holder at a time, per node id)
+7. **No shared secret for local operators.** On the host the CLI talks to
+   `mvm-api` over `/run/mvm/mvm.sock`; the kernel tells the daemon the caller's
+   uid (`SO_PEERCRED`), and only root and members of `api.socket_group` are
+   accepted (re-checked against the account database on every request). The
+   admin token never has to leave `root 0600`. See [Access model](#access-model).
+8. **GPU leases** default to `exclusive` (one holder at a time, per node id)
    and follow the **running** state: `stop` releases the lease so a parked pod
    cannot block every other GPU pod, and `start` re-acquires it (refusing with
    a clear error when another instance got there first). `create --no-start`
@@ -275,12 +286,56 @@ Profiles (`profiles:`): `lightweight` 2c/2G, `standard` 4c/8G, `heavy` 8c/24G,
 
 On API startup (and on `mvm api serve`) `/etc/mvm/token` is generated with
 `secrets.token_hex(32)` if missing and forced to mode `0600`. Rotate by deleting
-the file and restarting `mvm-api`.
+the file and restarting `mvm-api`. Local operators do not need it (they use the
+socket); it is for the web panel, scripts over TCP and remote callers.
+
+## Access model
+
+Who may do what, and how they prove it:
+
+| Caller | Transport | Credential | Rights |
+| --- | --- | --- | --- |
+| root, or a member of `api.socket_group` (default `mvm`) on the host | `/run/mvm/mvm.sock` | none - the kernel reports the uid (`SO_PEERCRED`) | operator (everything) |
+| a script / the web panel / a remote mvm | TCP `api.host:api.port` | admin token (`/etc/mvm/token`, root 0600) | operator |
+| an agent inside a guest | TCP `api.agent_host:api.port` | scoped agent token | what the token allows ([Agent tokens](#agent-tokens-letting-a-container-drive-other-containers)) |
+
+```bash
+sudo usermod -aG mvm alice      # or: sudo ./deploy.sh --grant alice
+# alice, after logging in again:
+mvm token whoami                # kind=admin via=socket uid=... user=alice
+mvm ls && mvm enter dev1        # no sudo
+sudo gpasswd -d alice mvm        # revoke: effective immediately
+```
+
+Design notes:
+
+* **Membership of the group is equivalent to the admin token.** An operator can
+  exec as root inside any guest, attach host directories under the volume roots
+  and pass GPUs through - grant it like the `docker` or `incus-admin` group.
+  `api.socket_mode` refuses any mode that opens the socket to other users, and
+  `api.socket: ''` disables the socket entirely (root then uses the token).
+* **Nothing needs `direct` mode any more.** Every command goes through the API:
+  `logs` is `POST /v1/logs`, `token issue --install` / `token install-cli` are
+  done by the daemon, remote providers whose token files are root-only are
+  reached through `POST /v1/providers/NAME/forward`, and the interactive
+  console (`mvm enter`/`shell`) hands the caller's terminal to the daemon with
+  `SCM_RIGHTS`, which runs `pct enter` on it (resizes are relayed, exit codes
+  come back). `--mode direct` remains as a break-glass path **for root only**
+  when the API is down; a non-root user gets the precise reason instead
+  (API not running, or not a member of the group).
+* **Audit.** Every mutating request is logged in the `mvm-api` journal with its
+  caller (`by uid=1000(alice) via socket`, `by token #12 (worker)`), and console
+  sessions are recorded in the operations log.
+* **Agents never get the socket.** A guest has no path to `/run/mvm`, its
+  installed CLI config pins `socket: ''`, and agent tokens cannot reach the
+  console or provider-forward routes at all.
 
 ## REST API
 
-`mvm-api.service` runs `mvm api serve` as root on `127.0.0.1:8787`.
-All endpoints require `Authorization: Bearer $(sudo cat /etc/mvm/token)`.
+`mvm-api.service` runs `mvm api serve` as root on `127.0.0.1:8787` and on the
+operator socket `/run/mvm/mvm.sock`. Over TCP every endpoint requires
+`Authorization: Bearer <token>`; over the socket the caller's uid is the
+credential (see [Access model](#access-model)).
 Responses are JSON; errors use a non-200 status and `{"error": "..."}`.
 
 | Method | Path | Purpose |
@@ -291,6 +346,11 @@ Responses are JSON; errors use a non-200 status and `{"error": "..."}`.
 | GET | `/v1/profiles` | resource profiles |
 | GET | `/v1/guests` | all cluster guests with mvm ownership flag |
 | POST | `/v1/exec` | exec in any guest (`{"guest":"301","command":["hostname"]}`) |
+| POST | `/v1/logs` | guest journal (`{"guest":"301","lines":200}`) |
+| POST | `/v1/console` | interactive console - **unix socket only** (terminal fds via `SCM_RIGHTS`) |
+| POST | `/v1/instances/{name}/agent` | (re)install the in-guest CLI |
+| POST | `/v1/tokens` | issue a token (`"install": true` writes it into the running guest) |
+| POST | `/v1/providers/{name}/forward` | relay one request to a remote provider (operator only) |
 | POST | `/v1/instances` | create (`dry_run` supported; response includes node) |
 | GET | `/v1/instances` | list owned instances (includes node) |
 | GET | `/v1/instances/{name}` | inspect (DB + live config + node) |
@@ -317,7 +377,14 @@ Responses are JSON; errors use a non-200 status and `{"error": "..."}`.
 | GET | `/v1/spaces/images` | image cache (template containers) |
 | POST | `/v1/spaces/images` | build an OCI image into a template (`{"reference":"..."}`) |
 
-Examples:
+Examples (as a member of the `mvm` group, no token):
+
+```sh
+curl -s --unix-socket /run/mvm/mvm.sock http://mvm/v1/auth/whoami
+curl -s --unix-socket /run/mvm/mvm.sock http://mvm/v1/instances
+```
+
+With the admin token over TCP:
 
 ```sh
 TOKEN=$(sudo cat /etc/mvm/token)
@@ -337,10 +404,11 @@ curl -s -X POST -H "$H" -H 'Content-Type: application/json' \
 
 ## CLI
 
-`mvm` is a thin wrapper (`/usr/local/bin/mvm`). It talks to the API when
-`mode: api` and the API is reachable, otherwise it operates directly and says so
-on stderr. Direct operation needs `sudo`; `mvm --help`, `--version` and
-`profile list` do not.
+`mvm` is a thin wrapper (`/usr/local/bin/mvm`) and an API client. On the host it
+uses the operator socket, so root and members of the `mvm` group run every
+command - including `enter`, `logs` and `token issue --install` - without
+`sudo`. If the API is down, root (only) falls back to operating directly and says
+so on stderr; anyone else gets the reason (API not running / not in the group).
 
 ```sh
 mvm --version
@@ -381,7 +449,7 @@ mvm port sync [--fix]
 # access: no ssh, works for mvm instances and infra containers
 mvm enter 301                 # pct enter, any guest by vmid
 mvm enter my-container        # ... or by PVE hostname
-mvm enter dev1 --dry-run      # resolve only, print the pct argv
+mvm enter dev1 --dry-run      # resolve only (console runs in mvm-api, on your terminal)
 mvm shell dev1                # alias of enter
 mvm exec my-container -- hostname
 mvm exec 301 -- uname -a
@@ -442,12 +510,12 @@ the same idea as boat.dev's scoped in-sandbox key: an action set plus a
 sandbox set, default deny, and `delete` limited to the children the token
 created itself.
 
-For a single operator-trusted sandbox (in this cluster: **agent**) the action and
+For a single operator-trusted sandbox (here called **agent**) the action and
 target sets can be widened to the wildcard `*`, which grants every action -
 including ones added by a later release - on every instance:
 
 ```bash
-sudo mvm token issue agent --all --target '*' \
+mvm token issue agent --all --target '*' \
     --spawn-profile lightweight --spawn-profile standard --spawn-profile gpu \
     --spawn-profile heavy --spawn-profile xl --spawn-gpu \
     --spawn-volume apps --spawn-volume models \
@@ -455,18 +523,18 @@ sudo mvm token issue agent --all --target '*' \
 ```
 
 ```bash
-sudo mvm token issue agent --actions inspect,exec,start,stop,restart,logs \
+mvm token issue agent --actions inspect,exec,start,stop,restart,logs \
     --ttl 30d --install                 # self only
-sudo mvm token issue agent --target worker ...          # may also operate worker
-sudo mvm token issue agent --target '*' ...             # every instance, now and later
-sudo mvm token issue agent --actions '*' ...            # same as --all
-sudo mvm token issue agent --spawn-profile lightweight --max-children 2 ... --install
-sudo mvm token issue agent --spawn-profile gpu --spawn-gpu \
+mvm token issue agent --target web ...             # may also operate web
+mvm token issue agent --target '*' ...             # every instance, now and later
+mvm token issue agent --actions '*' ...            # same as --all
+mvm token issue agent --spawn-profile lightweight --max-children 2 ... --install
+mvm token issue agent --spawn-profile gpu --spawn-gpu \
     --spawn-volume models --max-children 2 ... --install   # GPU + data disk
-sudo mvm token issue agent --spawn-profile standard --max-children -1 ... --install
+mvm token issue agent --spawn-profile standard --max-children -1 ... --install
                                     # -1 = unlimited children (stored as 0)
-sudo mvm token ls
-sudo mvm token revoke 6
+mvm token ls
+mvm token revoke 6
 ```
 
 `--install` writes the credential into the running instance (local node):
@@ -480,7 +548,7 @@ sudo mvm token revoke 6
 ```bash
 # inside the container
 mvm-remote GET  /v1/auth/whoami
-mvm-remote POST /v1/instances/worker/exec '{"command":["hostname"]}'
+mvm-remote POST /v1/instances/web/exec '{"command":["hostname"]}'
 mvm-remote POST /v1/instances '{"name":"agent-t1","profile":"lightweight"}'
 mvm-remote DELETE /v1/instances/agent-t1
 ```
@@ -517,7 +585,7 @@ writes the credential plus the CLI **into** the guest:
 | Step | What happens |
 | --- | --- |
 | token | issued for that instance only: no `targets`, never expires |
-| `/etc/mvm/agent-token` | the token, mode 0600, owned by `USER` |
+| `/etc/mvm/agent-token` | the token, mode 0600, owned by the guest's first regular user (`api.agent_user`) |
 | `/etc/mvm/agent.env` | `MVM_API_URL`, `MVM_INSTANCE`, `MVM_AGENT_TOKEN_FILE` |
 | `/etc/mvm/config.yaml` | API-mode config pointing at that token file |
 | `/usr/local/bin/mvm` + `/usr/local/lib/mvm` | the CLI itself (plus PyYAML vendored from the host) |
@@ -608,14 +676,18 @@ api:
     max_memory_mb: 24576                           # gpu profile default memory
 ```
 
-### This cluster: the agent token is operator-grade (2026-11-14)
+### Example: an operator-grade agent sandbox
 
-`agent` is the agent sandbox, so its token carries `actions=*`, `targets=*`,
-every profile, every volume, `--spawn-gpu`, and unlimited children:
+When one sandbox (here `agent`) is trusted like an operator, its token can carry
+`actions=*`, `targets=*`, every profile, chosen volumes, `--spawn-gpu`, and
+unlimited children:
 
 ```bash
-sudo mvm token ls | awk '$2=="agent" && $NF=="no"'   # find the live row
-sudo mvm token whoami                                 # from inside agent
+mvm token issue agent --all --target '*' \
+    --spawn-profile lightweight --spawn-profile standard --spawn-profile gpu \
+    --spawn-gpu --spawn-volume models --max-children -1 --install
+mvm token ls | awk '$2=="agent" && $NF=="no"'   # find the live row
+mvm token whoami                                 # from inside agent
 ```
 
 Config side (`/etc/mvm/config.yaml`):
@@ -628,8 +700,7 @@ api:
     max_cores: 0            # 0 = no cap
     max_memory_mb: 0        # 0 = no cap
     allow_gpu: true
-    allowed_volumes: [apps, dev, audio, images, llm,
-                      data, obs, pipeline, models]
+    allowed_volumes: [models, data]
     name_prefix: true
 ```
 
@@ -637,9 +708,8 @@ api:
 security one.
 
 > A `targets='*'` / `volumes` token can move a host volume: `mvm volume attach`
-> on a volume that is already mounted elsewhere **detaches it there first**. In
-> this cluster `models` is mounted in `agent-models` and `agent-tts` and
-> `data` in `news` - attach those with `--shared` (or not at all) from agent.
+> on a volume that is already mounted elsewhere **detaches it there first**.
+> Attach volumes that other guests use with `--shared` (or not at all).
 
 Registered volumes must live under `volumes_root` or one of
 `volumes_extra_roots`. Directories outside `volumes_root` (for example a data
@@ -737,11 +807,11 @@ directory mounted at `/workspace` by default (`spaces.volume_per_space: true`,
 under `<volumes_root>/spaces/<name>`, chowned to the unprivileged mapping):
 
 ```bash
-sudo mvm space create dev-a --volume data:/workspace   # explicit volume
-sudo mvm space create dev-b                             # -> spaces/dev-b:/workspace
-sudo mvm space volume-attach dev-b models --path /models --read-only
-sudo mvm space volume-detach dev-b models
-sudo mvm space inspect dev-b        # shows the mounted volumes
+mvm space create dev-a --volume data:/workspace   # explicit volume
+mvm space create dev-b                             # -> spaces/dev-b:/workspace
+mvm space volume-attach dev-b models --path /models --read-only
+mvm space volume-detach dev-b models
+mvm space inspect dev-b        # shows the mounted volumes
 ```
 
 The directory is a plain host directory (same mechanism as `mvm volume`), so it
@@ -756,12 +826,12 @@ A Space lives on this network. To open it from another computer, phone or the
 Cua Spaces app, publish it to the Cua relay:
 
 ```bash
-sudo mvm space publish relay-test
+mvm space publish relay-test
 # published space relay-test -> relay:space-<id>
 #   URL: https://space-<id>.m.cua.sh   (open it from another device signed in
 #         to the same Cua account)
 #   direct address: <guest-ip>:3211
-sudo mvm space unpublish relay-test    # takes it off the relay, keeps it running
+mvm space unpublish relay-test    # takes it off the relay, keeps it running
 ```
 
 Requirements: the `cua` CLI of the user who owns `~/.cua` is signed in

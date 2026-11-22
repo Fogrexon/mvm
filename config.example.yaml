@@ -6,6 +6,12 @@ api:
   host: 127.0.0.1
   port: 8787
   max_body_bytes: 1048576
+  # Operator socket: root and members of socket_group use the CLI without sudo;
+  # the API authenticates them by uid (SO_PEERCRED), no token involved.
+  # Membership is equivalent to the admin token. '' disables the socket.
+  socket: /run/mvm/mvm.sock
+  socket_group: mvm
+  socket_mode: '0660'     # never world-accessible (0xx7 is refused)
   # Extra address the API listens on so guests can reach it (the host's bridge
   # IP). Leave empty to serve loopback only.
   agent_host: ''

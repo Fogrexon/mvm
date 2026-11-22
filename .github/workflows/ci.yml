@@ -79,6 +79,8 @@ jobs:
           set -eu
           # UMask=0022 is required: 0077 breaks `pct create` (see README).
           grep -q '^UMask=0022' packaging/mvm-api.service
+          # The operator socket lives in /run/mvm, owned by systemd.
+          grep -q '^RuntimeDirectory=mvm' packaging/mvm-api.service
           for unit in packaging/*.service; do
             grep -q '^\[Service\]' "$unit"
             grep -q '^ExecStart=' "$unit"
@@ -90,6 +92,12 @@ jobs:
             exit 1
           fi
           echo "units ok"
+
+      - name: Operator socket (uid auth, console fd passing, provider relay)
+        run: sh tests/socket_smoke.sh
+
+      - name: Federation smoke test
+        run: sh tests/providers_smoke.sh
 
       - name: deploy.sh is valid shell
         run: |

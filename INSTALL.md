@@ -38,6 +38,21 @@ That installs the package to `/opt/mvm`, the CLI to `/usr/local/bin/mvm`, both
 systemd units, and generates `/etc/mvm/token` on first API start. You still need
 a **base template** (step 4) before you can create instances.
 
+It also creates the **`mvm` group** and adds you (the user who ran `sudo`) to it.
+Members run `mvm` without `sudo`: the CLI talks to `mvm-api` over
+`/run/mvm/mvm.sock`, which authenticates them by uid - no token is copied or
+shared. Log in again (or run `newgrp mvm`) once so your shell has the group,
+then check:
+
+```bash
+mvm token whoami      # kind admin, via socket, user <you>
+```
+
+More operators: `sudo ./deploy.sh --grant alice` (or `sudo usermod -aG mvm alice`).
+Revoke with `sudo gpasswd -d alice mvm` (effective immediately). Group membership
+is equivalent to the admin token - grant it like the `docker` group.
+`--no-grant` skips adding yourself.
+
 ---
 
 ## 3. Configure
@@ -83,13 +98,15 @@ network:
 > your LAN router).
 
 The API token is generated automatically at `/etc/mvm/token` (mode `0600`) the
-first time the service starts.
+first time the service starts. Operators on the host do not need it (they use
+the socket); it is for the web panel and for TCP/remote callers. The config file
+itself holds no secrets and is readable by the `mvm` group (`root:mvm 0640`).
 
 Restart after editing:
 
 ```bash
 sudo systemctl restart mvm-api
-sudo mvm nodes          # should list your node(s) with capacity
+mvm nodes               # should list your node(s) with capacity
 ```
 
 ---
@@ -168,12 +185,12 @@ If your template storage is not `local`, adjust the output path and set
 ## 5. First instance
 
 ```bash
-sudo mvm profile list          # lightweight / standard / heavy / gpu / xl
-sudo mvm create demo --profile lightweight
-sudo mvm list
-sudo mvm enter demo            # interactive shell — no ssh, no guest keys
-sudo mvm exec demo -- hostname
-sudo mvm destroy demo
+mvm profile list          # lightweight / standard / heavy / gpu / xl
+mvm create demo --profile lightweight
+mvm list
+mvm enter demo            # interactive shell — no ssh, no guest keys
+mvm exec demo -- hostname
+mvm destroy demo
 ```
 
 `mvm enter` / `mvm exec` work on **any** container on the node, including ones
@@ -187,15 +204,15 @@ or the VMID.
 Volumes are plain directories that outlive the containers attached to them.
 
 ```bash
-sudo mvm volume create data
-sudo mvm volume attach data demo               # mounts at /workspace by default
-sudo mvm volume attach data demo --path /srv   # or somewhere else
-sudo mvm volume detach data
-sudo mvm volume attach data other-instance     # MOVES it (auto-detach first)
-sudo mvm volume attach data third --shared     # or share it with several at once
-sudo mvm volume adopt /srv/existing-dir        # register an existing directory
-sudo mvm volume ls
-sudo mvm volume inspect data                   # path, node, disk usage, free space
+mvm volume create data
+mvm volume attach data demo               # mounts at /workspace by default
+mvm volume attach data demo --path /srv   # or somewhere else
+mvm volume detach data
+mvm volume attach data other-instance     # MOVES it (auto-detach first)
+mvm volume attach data third --shared     # or share it with several at once
+mvm volume adopt /srv/existing-dir        # register an existing directory
+mvm volume ls
+mvm volume inspect data                   # path, node, disk usage, free space
 ```
 
 Attaching to a *running* container stops it, edits the mountpoint and starts it
@@ -212,18 +229,18 @@ again (PVE cannot hot-remove a mountpoint). `--no-restart` refuses instead.
 Expose a container port on a port of this node's Tailscale address:
 
 ```bash
-sudo mvm port map demo 8080                # https://<node>.<tailnet>:10000/
-sudo mvm port map demo 8080 --as 8443      # choose the tailnet port
-sudo mvm port map demo 22 --transport tcp --as 12222
-sudo mvm port ls --verify
-sudo mvm port rm --instance demo --guest-port 8080
-sudo mvm port sync [--fix]
+mvm port map demo 8080                # https://<node>.<tailnet>:10000/
+mvm port map demo 8080 --as 8443      # choose the tailnet port
+mvm port map demo 22 --transport tcp --as 12222
+mvm port ls --verify
+mvm port rm --instance demo --guest-port 8080
+mvm port sync [--fix]
 ```
 
 Requires the `tailscale` binary on the host and this node joined to a tailnet.
 `https` mode gets a real certificate from Tailscale, so no local TLS setup is
 needed. Mappings are removed automatically by `mvm destroy`, and
-`sudo mvm reconcile` reports any drift between the database and
+`mvm reconcile` reports any drift between the database and
 `tailscale serve status`.
 
 If `mvm` runs as a user that is not a Tailscale operator, set
@@ -270,12 +287,13 @@ providers:
 
 ```bash
 sudo install -d -m 0755 /etc/mvm/providers
-# copy that host's /etc/mvm/token to /etc/mvm/providers/other.token (chmod 600)
+# copy that host's /etc/mvm/token to /etc/mvm/providers/other.token (root, chmod 600)
+# provider tokens stay root-only: operators reach the provider through mvm-api
 sudo systemctl restart mvm-api
-sudo mvm providers --probe
-sudo mvm list --all
-sudo mvm create work-01 --provider other --profile standard
-sudo mvm exec work-01 --provider other -- hostname
+mvm providers --probe
+mvm list --all
+mvm create work-01 --provider other --profile standard
+mvm exec work-01 --provider other -- hostname
 ```
 
 The remote host only needs its own normal install plus a reachable API (bind it
@@ -324,14 +342,17 @@ before deleting the database, otherwise they become unowned Proxmox guests.
 | `pct stop: Unknown option: force` | PVE 9 removed it; already handled by `mvm` |
 | Panel shows "offline" | `mvm-api` is down or the token file is unreadable: `systemctl status mvm-api`, `ls -l /etc/mvm/token` |
 | Provider probe fails with `token file … is mode 06xx` | provider tokens must be `0600` |
+| `permission denied on /run/mvm/mvm.sock: this user is not in the 'mvm' group` | `sudo usermod -aG mvm $USER`, then log in again (or `newgrp mvm`) |
+| `/run/mvm/mvm.sock does not exist` | `mvm-api` is not running (or older than this release): `sudo systemctl restart mvm-api` |
+| `mvm enter` says the console needs the operator socket | you are talking to the API over TCP (inside a guest, or `api.socket: ''`); use `mvm exec` there |
 
 Diagnostics:
 
 ```bash
-sudo mvm reconcile            # DB vs. live Proxmox drift, ownership, stale leases
-sudo mvm nodes
-sudo mvm guests
-sudo mvm operations           # audit log of every write
+mvm reconcile            # DB vs. live Proxmox drift, ownership, stale leases
+mvm nodes
+mvm guests
+mvm operations           # audit log of every write
 journalctl -u mvm-api -n 100
 journalctl -u mvm-panel -n 100
 ```

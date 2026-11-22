@@ -28,6 +28,7 @@ mode: api
 api:
   host: {host}
   port: {port}
+  socket: ''
 token_file: {token_path}
 """
 
@@ -184,6 +185,26 @@ def write_credentials(cfg: dict[str, Any], instance: str, token: str, *,
                  f"url=http://{host}:{port} path={token_path}")
     return {"token_path": token_path, "env_path": env_path,
             "api_url": f"http://{host}:{port}"}
+
+
+def install_token(cfg: dict[str, Any], instance: str, token: str, *,
+                  db: Database, pve: Pve) -> dict[str, Any]:
+    """Write an issued token + API URL + the CLI into a running local guest.
+
+    Used by ``mvm token issue --install`` (through the API, or directly as
+    root when the API is down).
+    """
+    row = db.get_instance(instance)
+    if not row:
+        raise AgentError(f"no such instance: {instance}")
+    node = str(row.get("node") or pve.local_node)
+    vmid = int(row["vmid"])
+    pve._require_local(node, "installing an agent token")
+    if pve.status(node, vmid) != "running":
+        raise AgentError(f"instance {instance} is not running; start it first")
+    written = write_credentials(cfg, instance, token, db=db, pve=pve, vmid=vmid)
+    cli = install_cli(cfg, instance, db=db, pve=pve)
+    return {"instance": instance, **written, "cli": cli.get("cli")}
 
 
 def provision(cfg: dict[str, Any], db: Database, instance: str, *,

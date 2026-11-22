@@ -57,7 +57,7 @@ KNOWN_ACTIONS = (
 )
 
 # ``*`` grants every action, including actions added in a later release.  It is
-# meant for a single operator-trusted sandbox (agent), not for every guest.
+# meant for a single operator-trusted sandbox, not for every guest.
 WILDCARD = "*"
 
 DEFAULT_ACTIONS = ("inspect", "exec", "start", "stop", "restart", "logs")
@@ -133,11 +133,20 @@ def normalise_actions(actions: Any) -> list[str]:
 
 
 class Principal:
-    """Who is calling. ``admin`` is the host token; otherwise an agent token."""
+    """Who is calling.
+
+    ``admin`` is the operator: the admin token, or a local user authenticated
+    by the kernel on the unix socket (``via="socket"``, with ``uid``/``user``).
+    Otherwise it is an agent token.
+    """
 
     def __init__(self, *, admin: bool, token: dict[str, Any] | None = None,
-                 family: Any = None):
+                 family: Any = None, via: str = "token", uid: int | None = None,
+                 user: str = ""):
         self.admin = admin
+        self.via = via
+        self.uid = uid
+        self.user = user
         self.token = token or {}
         #: Every token id that ever belonged to this sandbox (``instance``),
         #: revoked ones included.  A sandbox keeps ownership of the children it
@@ -177,7 +186,18 @@ class Principal:
     def can(self, action: str) -> bool:
         return self.admin or self.wildcard or action in self.actions
 
+    def actor(self) -> str:
+        """Short audit label: who made the request."""
+        if self.via == "socket":
+            return f"uid={self.uid}({self.user or '?'}) via socket"
+        if self.admin:
+            return "admin token"
+        return f"token #{self.token_id} ({self.instance})"
+
     def as_dict(self) -> dict[str, Any]:
+        if self.via == "socket":
+            return {"kind": "admin", "via": "socket", "uid": self.uid,
+                    "user": self.user, "actions": ["*"]}
         return {
             "kind": "admin" if self.admin else "agent",
             "instance": self.instance,
@@ -401,12 +421,18 @@ def classify(method: str, path: str, params: dict[str, str]) -> tuple[str, str |
         return "delete", params.get("name")
     if method == "POST" and path.startswith("/v1/instances/") and path.endswith("/exec"):
         return "exec", params.get("name")
+    if method == "POST" and path.startswith("/v1/instances/") and path.endswith("/agent"):
+        # (Re)install the in-guest CLI: a credential operation on an instance
+        # the token must own.
+        return "tokens", params.get("name")
     if method == "POST" and path.startswith("/v1/instances/"):
         action = params.get("action") or ""
         if action in {"start", "stop", "restart"}:
             return action, params.get("name")
     if method == "POST" and path == "/v1/exec":
         return "exec", None
+    if method == "POST" and path == "/v1/logs":
+        return "logs", None
     if method == "POST" and path == "/v1/ports":
         return "ports", None
     if method == "GET" and path == "/v1/ports":
@@ -536,10 +562,10 @@ def authorize(
             )
         return
 
-    if action == "exec":
+    if action in ("exec", "logs"):
         guest = body.get("guest")
-        if guest is None and path == "/v1/exec":
-            raise TokenError("exec needs a guest", status=400,
+        if guest is None and path in ("/v1/exec", "/v1/logs"):
+            raise TokenError(f"{action} needs a guest", status=400,
                              code="invalid_argument")
         row = _instance_for_guest(db, cfg, str(guest)) if guest else None
         if guest and row is None:
@@ -547,7 +573,7 @@ def authorize(
                              code="not_found")
         if row is not None and not principal.may_exec(row):
             raise TokenError(
-                f"token for {principal.instance} cannot exec in {guest}",
+                f"token for {principal.instance} cannot {action} {guest}",
                 status=403, code="target_forbidden",
             )
         return

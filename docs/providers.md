@@ -74,11 +74,14 @@ you need it.
 3. **Strict name resolution.** `--provider NAME` must match a configured
    provider exactly. An unknown name fails; it never means "local". A remote
    provider therefore cannot make the local Proxmox node act.
-4. **Reads are federated, mutations are not proxied.** `GET /v1/instances`
+4. **A remote can never make the local node act.** `GET /v1/instances`
    accepts `?provider=`, but this API refuses any mutation that names another
    provider (`provider=` on a `POST`/`DELETE` is HTTP 400). Mutations on a
-   remote are performed by the CLI talking to *that* provider's API directly
-   with *its* token.
+   remote are sent to *that* provider's API with *its* token - by the CLI
+   directly when it can read the token file (root), otherwise relayed by the
+   local `mvm-api` through `POST /v1/providers/NAME/forward`. The relay is
+   operator-only (root / `mvm` group on the socket, or the admin token); agent
+   tokens cannot reach it.
 5. **TLS verification is on by default.** `verify_tls: false` disables
    certificate *and* hostname verification for that one provider – use it only
    for a self-signed certificate on a network you trust (e.g. a tailnet).
@@ -90,9 +93,10 @@ you need it.
    `--include-remote` (API: `"include_remote": true`), so the normal reconcile
    output stays exactly as before.
 
-The API token file must be readable only by root. The CLI reads it (and remote
-token files) in API mode, so run `mvm` with `sudo` for anything that talks to a
-provider.
+Token files stay readable only by root. Operators (members of the `mvm` group)
+do not read them: their CLI talks to the local `mvm-api` over the operator
+socket, and the daemon - which can read the provider tokens - relays the call.
+So `mvm list --all` and `mvm exec --provider NAME ...` work without sudo.
 
 ---
 
@@ -213,14 +217,14 @@ On the machine you want to manage remotely:
 
    ```bash
    sudo systemctl restart mvm-api
-   sudo mvm providers --probe
+   mvm providers --probe
    ```
 
 5. Smoke test reads before writes:
 
    ```bash
-   sudo mvm list --provider vps1
-   sudo mvm exec <inst> --provider vps1 -- hostname
+   mvm list --provider vps1
+   mvm exec <inst> --provider vps1 -- hostname
    ```
 
 ### Testing federation without a second host
@@ -238,9 +242,9 @@ providers:
 
 ```bash
 sudo install -m 0600 /etc/mvm/token /etc/mvm/providers/self.token
-sudo mvm providers --probe
-sudo mvm list --all
-sudo mvm exec --provider self <inst> -- hostname
+mvm providers --probe
+mvm list --all
+mvm exec --provider self <inst> -- hostname
 ```
 
 Remove the block (or comment it out) when finished; it adds a duplicate view of
