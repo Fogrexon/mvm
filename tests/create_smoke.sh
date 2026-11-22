@@ -184,17 +184,20 @@ class CliPve(StubPve):
     def status(self, node, vmid):
         return "running"
 
+    linked = True
+
     def run(self, argv, timeout=30, check=True, input_text=None, env=None):
         class R:
             returncode = 0
             stdout = ""
             stderr = ""
         out = R()
-        if "cat" in argv and argv[-1] == agent_mod.VERSION_PATH:
-            if not self.version:
-                out.returncode = 1
-                return out
-            out.stdout = self.version + "\n"
+        script = argv[-1] if argv and isinstance(argv[-1], str) else ""
+        if "VERSION" in script:
+            if self.version:
+                out.stdout = self.version + "\n"
+            if self.linked:
+                out.stdout += "LINKED\n"
             return out
         return out
 
@@ -230,6 +233,17 @@ check(result.get("version") == PKG_VERSION, "the result names the new version")
 missing = CliPve("")
 check(agent_mod.guest_cli_version(cfg, "pod1", db=db, pve=missing) == "",
       "a guest without a marker reads as unknown")
+
+unlinked = CliPve(PKG_VERSION)
+unlinked.linked = False
+installs.clear()
+agent_mod.install_cli = fake_install
+try:
+    result = agent_mod.ensure_cli(cfg, "pod1", db=db, pve=unlinked)
+finally:
+    agent_mod.install_cli = real_install
+check(result is not None and installs == ["pod1"],
+      "a guest whose CLI is not on PATH is refreshed even on the right version")
 
 # -- the CLI/API layer reaches the same code ---------------------------------
 from mvm import api as api_mod  # noqa: E402

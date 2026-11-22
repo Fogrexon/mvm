@@ -387,12 +387,16 @@ else
                         -X POST -H 'Content-Type: application/json' -d '{"fix":true}' \
                         http://mvm/v1/reconcile 2>/dev/null); then
                     summary=$(printf '%s' "$refreshed" | python3 -c '
-import json, sys
+import json
+import sys
+
 data = json.load(sys.stdin)
 cli = data.get("guest_cli") or {}
 rows = cli.get("updated") or []
-print(", ".join(f"{r["name"]}: {r["was"]} -> {r["now"]}" for r in rows)
-      + (f" (skipped {len(cli.get("skipped") or [])})" if cli.get("skipped") else ""))
+print(", ".join(
+    "{0}: {1} -> {2}".format(r.get("name"), r.get("was"), r.get("now"))
+    for r in rows
+))
 ' 2>/dev/null) || summary=""
                     if [ -n "$summary" ]; then
                         info "guest CLI refreshed: $summary"

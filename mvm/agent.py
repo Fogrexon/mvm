@@ -155,6 +155,10 @@ def install_cli(cfg: dict[str, Any], instance: str, *, db: Database | None = Non
                  "cat > /usr/local/bin/mvm"], timeout=60, input_text=CLI_WRAPPER)
         pve.run([PCT, "exec", str(vmid), "--", "chmod", "755",
                  "/usr/local/bin/mvm"], timeout=60)
+        # `pct exec ... -- sh -c` runs with a minimal PATH that does not include
+        # /usr/local/bin; /usr/bin is in every PATH, so link it there too.
+        pve.run([PCT, "exec", str(vmid), "--", "ln", "-sf",
+                 "/usr/local/bin/mvm", "/usr/bin/mvm"], timeout=60)
         pve.run([PCT, "exec", str(vmid), "--", "sh", "-c",
                  f"cat > {VERSION_PATH}"], timeout=60,
                 input_text=__version__ + "\n")
@@ -225,24 +229,43 @@ def install_token(cfg: dict[str, Any], instance: str, token: str, *,
     return {"instance": instance, **written, "cli": cli.get("cli")}
 
 
-def guest_cli_version(cfg: dict[str, Any], instance: str, *,
-                      db: Database, pve: Pve) -> str:
-    """The CLI version installed in a guest ('' when it cannot be read)."""
+def guest_cli_state(cfg: dict[str, Any], instance: str, *,
+                    db: Database, pve: Pve) -> tuple[str, bool]:
+    """``(version, linked)`` for the CLI inside a guest, in one exec.
+
+    ``linked`` says whether the wrapper is reachable from the minimal PATH that
+    ``pct exec ... -- sh -c`` uses (``/usr/bin/mvm``), not just from a login
+    shell.  One cheap call per guest keeps the reconcile timer affordable.
+    """
     row = db.get_instance(instance)
     if not row:
-        return ""
+        return "", False
     node = str(row.get("node") or pve.local_node)
     vmid = int(row["vmid"])
     if not pve.is_local(node) or pve.status(node, vmid) != "running":
-        return ""
+        return "", False
+    script = (f"cat {VERSION_PATH} 2>/dev/null; "
+              "[ -x /usr/bin/mvm ] && echo LINKED")
     try:
-        result = pve.run([PCT, "exec", str(vmid), "--", "cat", VERSION_PATH],
+        result = pve.run([PCT, "exec", str(vmid), "--", "sh", "-c", script],
                          timeout=30)
     except Exception:  # noqa: BLE001 - an unreadable guest is "unknown"
-        return ""
-    if result.returncode != 0:
-        return ""
-    return (result.stdout or "").strip()
+        return "", False
+    lines = (result.stdout or "").split()
+    version = ""
+    linked = False
+    for line in lines:
+        if line == "LINKED":
+            linked = True
+        elif not version and line[:1].isdigit():
+            version = line
+    return version, linked
+
+
+def guest_cli_version(cfg: dict[str, Any], instance: str, *,
+                      db: Database, pve: Pve) -> str:
+    """The CLI version installed in a guest ('' when it cannot be read)."""
+    return guest_cli_state(cfg, instance, db=db, pve=pve)[0]
 
 
 def ensure_cli(cfg: dict[str, Any], instance: str, *, db: Database,
@@ -252,8 +275,8 @@ def ensure_cli(cfg: dict[str, Any], instance: str, *, db: Database,
     Called from ``reconcile --fix`` (the 5-minute timer) and by ``deploy.sh``,
     so a host upgrade reaches every running guest without anyone entering it.
     """
-    current = guest_cli_version(cfg, instance, db=db, pve=pve)
-    if current == __version__:
+    current, linked = guest_cli_state(cfg, instance, db=db, pve=pve)
+    if current == __version__ and linked:
         return None
     try:
         installed = install_cli(cfg, instance, db=db, pve=pve)
