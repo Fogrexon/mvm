@@ -1,6 +1,6 @@
 # mvm — managed virtual environment control plane
 
-`mvm` (v0.7.0) manages unprivileged LXC containers across a Proxmox VE cluster,
+`mvm` (v0.7.1) manages unprivileged LXC containers across a Proxmox VE cluster,
 and **Cua Spaces**: a Space is one LXC, created and driven by the Cua Spaces
 runtime through a JSON provider (see [Cua Spaces](#cua-spaces)).
 It owns the full lifecycle (`create / start / stop / restart / destroy`), node
@@ -134,7 +134,7 @@ with mvm.Database.open(cfg["db_path"]) as db:   # ~/.local/share/mvm/mvm.db
 Pin a revision if you want reproducibility:
 
 ```bash
-pip install "git+https://github.com/Fogrexon/mvm.git@v0.7.0"
+pip install "git+https://github.com/Fogrexon/mvm.git@v0.7.1"
 ```
 
 Anything that actually mutates the cluster still has to run on a node (it shells
