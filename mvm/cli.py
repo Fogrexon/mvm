@@ -1872,7 +1872,7 @@ def cmd_token(cfg: dict[str, Any], args: argparse.Namespace) -> int:
                       f", {installed['env_path']}, {installed['cli']}")
                 print("  inside the instance:")
                 print("    mvm ls")
-                print("    mvm exec news -- hostname")
+                print("    mvm exec web -- hostname")
         return 0
 
     if action in {"ls", "list"}:

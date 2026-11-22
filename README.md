@@ -714,7 +714,7 @@ api:
   spawn:
     allowed_profiles: [lightweight, standard, gpu]  # `gpu` profile for GPU pods
     allow_gpu: true                                # config gate
-    allowed_volumes: [models]                  # volume names a token may attach
+    allowed_volumes: [models]                      # volume names a token may attach
     max_memory_mb: 24576                           # gpu profile default memory
 ```
 
@@ -759,7 +759,7 @@ disk such as `/mnt/data`) are never chowned by mvm and are never deleted by
 `mvm volume remove`; they only lose their registration.
 
 ```bash
-mvm volume adopt /mnt/data/models --name models   # needs volumes_extra_roots: [/mnt/data]
+mvm volume adopt /mnt/data/models --name models  # needs volumes_extra_roots: [/mnt/data]
 mvm create demo-gpu --profile gpu --volume models:/models   # operator path
 ```
 
@@ -771,7 +771,7 @@ listener on the bridge address with the same token checks:
 ```yaml
 api:
   host: 127.0.0.1          # host + tailnet proxy
-  agent_host: 192.0.2.9 # containers reach this one
+  agent_host: 192.0.2.9    # containers reach this one
 ```
 
 Both listeners share the same handler; the admin token still only lives on the
