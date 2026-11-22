@@ -86,7 +86,7 @@ network:
   nameserver: ''            # leave empty to let Proxmox fill it in
   cidr: 24
   ip_pool:                  # used by `--ip pool` / default_ip: pool
-    start: 192.0.2.200   # keep OUTSIDE the router's DHCP range
+    start: 192.0.2.200      # keep OUTSIDE the router's DHCP range
     end: 192.0.2.249
     exclude: []
 ```
@@ -106,7 +106,9 @@ network:
 The API token is generated automatically at `/etc/mvm/token` (mode `0600`) the
 first time the service starts. Operators on the host do not need it (they use
 the socket); it is for the web panel and for TCP/remote callers. The config file
-itself holds no secrets and is readable by the `mvm` group (`root:mvm 0640`).
+itself holds no secrets, so it is world-readable (`0644`) and any local user can
+find the socket from it: authorisation is `/etc/mvm/operators`, not the file
+mode.
 
 Restart after editing:
 
@@ -324,14 +326,15 @@ sudo ./deploy.sh --restart
 sudo systemctl disable --now mvm-panel mvm-api
 sudo rm -f /etc/systemd/system/mvm-{api,panel}.service
 sudo systemctl daemon-reload
-sudo rm -rf /opt/mvm /usr/local/bin/mvm
+sudo rm -rf /opt/mvm /usr/local/bin/mvm /run/mvm
 # decide for yourself:
-#   /etc/mvm/           config + token
+#   /etc/mvm/           config.yaml + token + operators
 #   /var/lib/mvm/       database + volumes  (contains your data!)
 ```
 
-Destroy any containers `mvm` created (`mvm list`, then `mvm destroy <name>`)
-before deleting the database, otherwise they become unowned Proxmox guests.
+Destroy the containers `mvm` owns (`mvm ls`, then `mvm destroy <name>`) before
+deleting the database. Anything left over after that is reported by
+`mvm prune` (and would otherwise keep looking like an mvm guest).
 
 ---
 
@@ -346,6 +349,8 @@ before deleting the database, otherwise they become unowned Proxmox guests.
 | `no node can host this instance: … insufficient memory` | placement correctly refused; free memory, or widen `vmid_pool` / add a node |
 | `store-bulk`-style storage reports the root filesystem's size after a disk disappears | add `is_mountpoint <path>` to that storage's `/etc/pve/storage.cfg` stanza; `mvm` does the equivalent guard for `volumes_root` |
 | `pct stop: Unknown option: force` | PVE 9 removed it; already handled by `mvm` |
+| `mvm gpu list` says a GPU is free, but a container is clearly using it | the lease was lost (guest started outside mvm, or a failed `start`): `mvm reconcile --fix` re-acquires it without a restart |
+| `mvm prune` lists a container you want to keep | it is mvm-named, inside `vmid_pool` and absent from the database: either `mvm prune --force` if it is junk, or rename it out of the `mvm-` prefix |
 | Panel shows "offline" | `mvm-api` is down or the token file is unreadable: `systemctl status mvm-api`, `ls -l /etc/mvm/token` |
 | Provider probe fails with `token file … is mode 06xx` | provider tokens must be `0600` |
 | `uid 1000(you) is not an mvm operator on this host` | an operator runs `mvm operator add you` (or `sudo mvm operator add you`); no re-login needed |
@@ -385,7 +390,7 @@ journalctl -u mvm-panel -n 100
 
 ## 14. Using mvm as a library (other machines)
 
-The package is `pip`-installable and importable on any Python 3.10+ machine,
+The package is `pip`-installable and importable on any Python 3.11+ machine,
 not just a Proxmox node:
 
 ```bash

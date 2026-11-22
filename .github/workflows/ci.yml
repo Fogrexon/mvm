@@ -105,6 +105,9 @@ jobs:
       - name: Orphan prune (mvm-named guests missing from the database)
         run: sh tests/prune_smoke.sh
 
+      - name: Docs match the CLI (commands, flags, links, version)
+        run: sh tests/docs_cli_smoke.sh
+
       - name: deploy.sh is valid shell
         run: |
           set -eu

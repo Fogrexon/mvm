@@ -36,7 +36,7 @@ If you would rather not install anything, `PYTHONPATH` works too — this is wha
 PYTHONPATH=/opt/mvm python3 -c 'import mvm; print(mvm.__version__)'
 ```
 
-Requirements: Python 3.10+, `PyYAML>=6`. Proxmox is **not** required to import
+Requirements: Python 3.11+, `PyYAML>=6`. Proxmox is **not** required to import
 the package; only operations that actually talk to a node need `pct`/`pvesh`.
 
 ---

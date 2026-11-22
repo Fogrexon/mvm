@@ -114,8 +114,8 @@ mvm pods --all                # alias of `mvm list --all`
 mvm list --provider vps1      # one provider only
 
 mvm create dev1 --profile standard --provider vps1
-mvm start|stop|restart dev1 --provider vps1
-mvm destroy dev1 --provider vps1 [--force] [--dry-run]
+mvm start dev1 --provider vps1     # also stop / restart
+mvm destroy dev1 --provider vps1          # add --force to purge
 mvm inspect dev1 --provider vps1
 mvm exec dev1 --provider vps1 -- hostname
 mvm exec dev1 --provider vps1 --timeout 300 -- apt-get update

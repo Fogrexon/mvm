@@ -1,16 +1,27 @@
 # mvm — managed virtual environment control plane
 
-`mvm` (v0.4.0) manages unprivileged LXC containers across a Proxmox VE cluster,
+`mvm` (v0.6.0) manages unprivileged LXC containers across a Proxmox VE cluster,
 and **Cua Spaces**: a Space is one LXC, created and driven by the Cua Spaces
-runtime through a JSON provider (see “Cua Spaces” below).
+runtime through a JSON provider (see [Cua Spaces](#cua-spaces)).
 It owns the full lifecycle (`create / start / stop / restart / destroy`), node
 placement, resource profiles, persistent volumes, GPU leases, reconciliation with
-live Proxmox state, a SQLite state database and a small bearer-token REST API.
+live Proxmox state, a SQLite state database and a small REST API.
 It also gives you a keyless way into **any** container on the node — mvm-managed
 or hand-managed infra — with `mvm enter` / `mvm exec` (no sshd, no guest keys).
-Two extras round it out: a **graphical web panel** (`mvm panel`, boat.dev-style
-mission control) and **federation** — one `mvm` can drive other `mvm` instances
-over HTTP to manage their containers ("pods") from a single place.
+On a node, operators use the CLI over a unix socket: **no `sudo`, no group and no
+shared secret** ([Access model](#access-model)). Two extras round it out: a
+**graphical web panel** (`mvm panel`, boat.dev-style mission control) and
+**federation** — one `mvm` can drive other `mvm` instances over HTTP to manage
+their containers ("pods") from a single place.
+
+**Contents:** [Install](#install) · [Architecture](#architecture) ·
+[Security invariants](#security-invariants) · [Configuration](#configuration) ·
+[Access model](#access-model) · [REST API](#rest-api) · [Usage](#usage) ·
+[Agent tokens](#agent-tokens-letting-a-container-drive-other-containers) ·
+[Cua Spaces](#cua-spaces) · [Address allocation](#address-allocation-dhcp-vs-static-pool) ·
+[Publishing ports](#publishing-ports-tailscale-serve) ·
+[Reconciliation](#reconciliation-semantics) · [Service management](#service-management) ·
+[Web panel](#web-panel) · [Federation](#federation-manage-other-mvm-instances)
 
 The implementation is Python 3 standard library only; PyYAML is the single
 third-party dependency. It talks to Proxmox exclusively through `pct`, `pvesm`
@@ -41,7 +52,7 @@ config files.
     ├── images.py             OCI image -> LXC template containers (Cua Spaces)
     ├── spaces.py             Cua Spaces: one Space == one Proxmox LXC
     ├── reconcile.py          cluster-wide DB ↔ Proxmox drift report and --fix
-    ├── api.py                ThreadingHTTPServer REST API
+    ├── api.py                REST API (TCP + operator unix socket)
     ├── providers.py          federation: remote mvm instances over HTTP
     ├── ports.py              publish a guest port on the tailnet (tailscale serve)
     ├── panel.py              web panel server (static + token-injecting proxy)
@@ -356,18 +367,6 @@ Design notes:
   installed CLI config pins `socket: ''`, and agent tokens cannot reach the
   console, provider-forward or operator routes at all.
 
-### PVE 9 device passthrough note
-
-On PVE 9, `pct create`/`pct set` validate options against the PVE API schema and
-reject raw `lxc.mount.entry` / `lxc.cgroup2.*` options, and `/etc/pve` is outside
-this component's write scope. mvm therefore applies GPU devices with PVE 9's
-native `--devN path=/dev/...,mode=...` passthrough, which internally writes
-exactly the per-device allowlist and binds the device node into the container at
-startup. `gpu.plan_attach()` still produces the canonical `lxc.mount.entry` /
-allowlist lines and every dry run prints them, so the intended configuration is
-auditable. Volume attachment uses `mp[n]` with a host directory, which PVE renders
-as an `lxc.mount.entry` bind mount at start; volume directories are chowned to
-`volume_uid:volume_gid` (default `100000:100000`) for unprivileged containers.
 
 ## REST API
 
@@ -444,89 +443,168 @@ curl -s -X POST -H "$H" -H 'Content-Type: application/json' \
   http://127.0.0.1:8787/v1/instances
 ```
 
-## CLI
+## Usage
 
-`mvm` is a thin wrapper (`/usr/local/bin/mvm`) and an API client. On the host it
-uses the operator socket, so root and the users listed in `/etc/mvm/operators`
-run every command - including `enter`, `logs` and `token issue --install` -
-without `sudo`. If the API is down, root (only) falls back to operating directly and says
-so on stderr; anyone else gets the reason (API not running / not in the group).
+`mvm` is a thin wrapper (`/usr/local/bin/mvm`) around the API. On a node it talks
+to `mvm-api` over the operator socket, so root and the users listed in
+`/etc/mvm/operators` run every command - `enter`, `logs` and
+`token issue --install` included - without `sudo` (see
+[Access model](#access-model)). Inside a guest the same binary uses the scoped
+agent token, and `--provider NAME` reaches another mvm installation.
+
+Every command documents itself: `mvm <command> [<action>] --help`.
+
+Global options:
+
+| Option | Meaning |
+| --- | --- |
+| `-o, --output {table,json}` | output format (default `table`) |
+| `--config PATH` | config file (default `/etc/mvm/config.yaml`, else `~/.config/mvm/config.yaml`) |
+| `--mode {api,direct}` | transport override for one call (`direct` = in-process, root only) |
+| `--provider NAME` | act on a federated provider instead of this node ([Federation](#federation-manage-other-mvm-instances)) |
+| `--version`, `--help` | version / help |
+
+### Everyday use
 
 ```sh
-mvm --version
-mvm nodes                     # capacity / guests / GPUs / placement per node
+mvm ls                        # owned instances (aliases: list, pods)
+mvm ls --all                  # + every federated provider (PROVIDER column)
+mvm nodes                     # per-node capacity, guests, GPUs, placement flag
 mvm guests                    # every cluster guest, with mvm ownership flag
-mvm profile list
-mvm gpu list                  # per-node GPU inventory and leases
-mvm gpu list -o json
+mvm gpu list                  # GPU inventory and leases (LEASED_TO / AVAILABLE)
+mvm profile list              # lightweight / standard / heavy / gpu / xl
+mvm ip pool                   # static address pool usage
 
-# keys / volumes (positional instance, /workspace default)
+mvm create dev1 --profile standard
+mvm create gpu1 --profile gpu --gpu nvidia-gpu0
+mvm create dev2 --profile lightweight --dry-run   # placement + argv, no changes
+mvm inspect dev1
+mvm start dev1
+mvm stop dev1
+mvm restart dev1
+mvm destroy dev1 --dry-run
+mvm destroy dev1
+
+mvm enter dev1                # interactive console (also: mvm enter 301 / <pve name>)
+mvm exec dev1 -- hostname     # one command, no ssh
+mvm logs dev1 --lines 200     # journal of the container
+
 mvm volume create data
-mvm volume attach data myinst              # running CT is stopped, mounted, started
-mvm volume attach data myinst --path /data
-mvm volume attach data otherinst           # moves it: detaches from myinst first
-mvm volume detach data                     # instance inferred
-mvm volume detach data myinst --no-restart # refuse instead of cycling
-mvm volume ls                              # NAME SIZE NODE ATTACHED-TO MOUNT CREATED
+mvm create dev3 --profile standard --volume data:/workspace
+mvm volume attach data dev1              # -> /workspace (stops/mounts/starts if running)
+mvm volume attach data dev1 --path /data
+mvm volume attach data dev2              # moves it (auto-detach from dev1)
+mvm volume detach data
+mvm volume ls
 mvm volume inspect data
 mvm volume rm data --force
 
-# lifecycle / placement
-mvm create dev1 --profile standard --volume data:/workspace
-mvm create gpu1 --profile gpu --gpu nvidia-gpu0
-mvm create dev2 --profile lightweight --dry-run   # prints placement + pct argv
-mvm list                      # includes NODE column
-mvm inspect dev1
-mvm start dev1 && mvm stop dev1 && mvm restart dev1
-mvm destroy dev1 --dry-run && mvm destroy dev1
-
-# publish a container port on the tailnet (tailscale serve)
-mvm port map web-01 8080              # -> https://<node>.<tailnet>:10000/
-mvm port map web-01 8080 --as 8443    # pick the tailnet port yourself
-mvm port map db-01  5432 --transport tcp --as 15432
-mvm port ls [--verify]
+mvm port map web-01 8080                 # -> https://<node>.<tailnet>:10000/
+mvm port map web-01 8080 --as 8443       # choose the tailnet port
+mvm port map db-01 5432 --transport tcp --as 15432
+mvm port ls --verify
 mvm port rm --instance web-01 --guest-port 8080
-mvm port sync [--fix]
+mvm port sync --fix
 
-# access: no ssh, works for mvm instances and infra containers
-mvm enter 301                 # pct enter, any guest by vmid
-mvm enter my-container        # ... or by PVE hostname
-mvm enter dev1 --dry-run      # resolve only (console runs in mvm-api, on your terminal)
-mvm shell dev1                # alias of enter
-mvm exec my-container -- hostname
-mvm exec 301 -- uname -a
-mvm logs 301 --lines 200
-
-# Cua Spaces (one Space = one LXC; cua-spacesd runs inside the guest)
-mvm space ls                                  # NAME VMID NODE STATUS CPUS MEM ENDPOINT IMAGE
-mvm space create dev-a --cpus 4 --memory 8192 --env CUA_ENV_TOKEN=...
-mvm space create dev-b --dry-run              # clone/set/mount/start plan, no changes
-mvm space inspect dev-a
-mvm space exec dev-a -- hostname
-mvm space stop dev-a && mvm space start dev-a
-mvm space rm dev-a
-mvm space volume-attach demo data --path /data  # host volume into a Space
-mvm space volume-detach demo data
-mvm space resize demo --grow 8                 # grow 16G -> 24G (online, ~1s)
-mvm space resize demo --disk 32                # target size (grow only)
-mvm space autogrow [--dry-run]                 # grow spaces with <15% free
-mvm space publish relay-test                  # publish to the Cua relay (URL for other devices)
-mvm space unpublish relay-test
-mvm space images                              # OCI digest -> template container
-mvm space image-build ghcr.io/trycua/linux:24.04
-
-mvm reconcile                 # cluster-wide drift report
-mvm reconcile --fix
-mvm prune                     # dry-run: mvm-named guests with no DB row (orphans)
-mvm prune --force             # destroy them (stopped ones; --include-running too)
-mvm operations -n 20
-mvm api serve                 # normally run by systemd
+mvm reconcile                            # drift report (read-only)
+mvm reconcile --fix                      # repair DB drift, stale leases, state
+mvm prune                                # dry-run: mvm-named guests with no DB row
+mvm prune --force                        # destroy them (add --include-running)
+mvm operations -n 20                     # audit log of every write
 ```
 
-Global options: `-o table|json`, `--config PATH`, `--mode api|direct`.
-`--dry-run` on `create`/`destroy` prints the exact argv it would run, including
-the selected node, placement score, skipped nodes with reasons, and the GPU
-allowlist when applicable.
+### Cua Spaces
+
+```sh
+mvm space ls                              # NAME VMID NODE STATUS CPUS MEM ENDPOINT IMAGE
+mvm space create dev-a --cpus 4 --memory 8192 --env CUA_ENV_TOKEN=...
+mvm space create dev-b --dry-run          # clone/set/mount/start plan, no changes
+mvm space inspect dev-a
+mvm space exec dev-a -- hostname
+mvm space stop dev-a
+mvm space start dev-a
+mvm space rm dev-a
+mvm space volume-attach demo data --path /data
+mvm space volume-attach demo models --read-only
+mvm space volume-detach demo data
+mvm space resize demo --grow 8            # grow 16G -> 24G (online, ~1s)
+mvm space resize demo --disk 32           # target size (grow only)
+mvm space autogrow --dry-run              # grow spaces below 15% free
+mvm space publish relay-test              # publish to the Cua relay
+mvm space unpublish relay-test
+mvm space images                          # OCI digest -> template container
+mvm space image-build ghcr.io/trycua/linux:24.04
+```
+
+### Scoped agent tokens
+
+```sh
+mvm token whoami                          # what this credential may do
+mvm token issue worker --actions inspect,exec,logs --ttl 7d
+mvm token issue worker --spawn-profile lightweight --max-children 2 --install
+mvm token issue worker --all --target '*' # wildcard (operator-trusted sandbox)
+mvm token ls                              # ids, owner, actions, expiry, revoked
+mvm token revoke 12
+mvm token install-cli dev1                # refresh the mvm CLI inside a guest
+```
+
+`--install` writes the new token plus the CLI into the running guest
+(local node only). See [Agent tokens](#agent-tokens-letting-a-container-drive-other-containers)
+for the full model.
+
+### Operators
+
+```sh
+mvm operator ls                           # who may use the socket right now
+mvm operator add alice                    # no group, no re-login
+mvm operator rm alice
+```
+
+### Command reference
+
+Options below are the long form; `--help` on any action shows the same list.
+
+| Command | Options |
+| --- | --- |
+| `create NAME` | `--profile`, `--volume NAME:PATH` (repeatable), `--gpu ID`, `--cores`, `--memory MB`, `--ip CIDR`, `--tags`, `--template`, `--onboot`, `--no-start`, `--dry-run` |
+| `ls` / `list` / `pods` | `--all` (federated) |
+| `inspect NAME` | — |
+| `start` / `stop` / `restart NAME` | — |
+| `destroy NAME` | `--dry-run`, `--force` (purge disks and options) |
+| `enter [GUEST]` / `shell` | `--dry-run` |
+| `exec GUEST -- CMD...` | `--timeout SECONDS` |
+| `logs GUEST` | `--lines N` |
+| `nodes` / `guests` / `gpu list` / `ip pool` / `profile list` | — |
+| `providers` | `--probe` |
+| `volume create NAME` | `--size-hint 100G` (metadata only) |
+| `volume adopt PATH` | `--name`, `--size-hint` |
+| `volume attach NAME [INSTANCE]` | `--path`, `--shared`, `--no-restart` |
+| `volume detach NAME [INSTANCE]` | `--no-restart` |
+| `volume ls` / `volume inspect NAME` | — |
+| `volume rm NAME` | `--force`, `--keep-directory` |
+| `port map INSTANCE GUEST_PORT` | `--as TAILNET_PORT`, `--transport {https,http,tcp,tls-tcp}`, `--path`, `--proto`/`--publish-mode` (aliases) |
+| `port ls` | `--verify` |
+| `port inspect ID` / `port rm ID` | `port rm` also takes `--instance NAME --guest-port N` |
+| `port sync` | `--fix` |
+| `space create NAME` | `--image`, `--cpus`, `--memory MB`, `--disk GB`, `--env K=V` (repeatable), `--volume NAME:PATH`, `--ready-timeout`, `--dry-run` |
+| `space exec NAME -- CMD...` | `--env K=V`, `--timeout` |
+| `space resize NAME` | `--grow GB`, `--disk GB`, `--dry-run` |
+| `space autogrow` | `--dry-run` |
+| `space volume-attach NAME VOLUME` | `--path`, `--read-only`, `--no-restart` |
+| `space volume-detach NAME VOLUME` | `--no-restart` |
+| `space ls` / `inspect` / `start` / `stop` / `rm` / `publish` / `unpublish` / `images` / `image-build` | — |
+| `reconcile` | `--fix`, `--include-remote` |
+| `prune` | `--force`, `--purge`, `--include-running` |
+| `token whoami` / `ls` / `revoke ID` / `install-cli NAME` | — |
+| `token issue NAME` | `--actions`, `--all`, `--target`, `--ttl`, `--spawn-profile`, `--spawn-gpu`, `--spawn-volume`, `--max-children`, `--note`, `--install` |
+| `operator ls` / `add USER` / `rm USER` | — |
+| `operations` | `--limit N` |
+| `api serve` | `--host`, `--port` (systemd runs this) |
+| `panel` | `--host`, `--port`, `--prefix`, `--api-url` |
+
+`--dry-run` on `create`/`destroy`/`prune`/`space create` prints the exact argv it
+would run, including the selected node, placement score, skipped nodes with
+reasons and the GPU allowlist when applicable.
 
 ### Volume ergonomics details
 
@@ -1124,7 +1202,7 @@ mvm providers --probe                 # name, kind, url, reachable, version, gue
 mvm list --all                        # instances from every provider (PROVIDER column)
 mvm list --provider vps1
 mvm create work-01 --profile standard --provider vps1
-mvm exec work-01 --hostname --provider vps1 -- -- hostname
+mvm exec work-01 --provider vps1 -- hostname
 mvm reconcile --include-remote        # remote providers are ignored unless asked
 ```
 
