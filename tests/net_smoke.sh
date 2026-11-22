@@ -120,6 +120,17 @@ check(BEGIN in pve.written[360] and "localhost" in pve.written[360],
 second = hosts.sync()
 check(second["updated"] == [], "a second sync is a no-op")
 
+# -- a stopped pod leaves the names ------------------------------------------
+db.update_instance_state("pod-b", "stopped")
+ADDRESSES[361] = None
+result = hosts.sync()
+check("pod-b" not in hosts.entries(), "a stopped pod has no name")
+check("pod-b" not in pve.written[360].split("mvm names")[-1],
+      "the next sync removes it from the other pods")
+db.update_instance_state("pod-b", "running")
+ADDRESSES[361] = "10.0.0.6"
+hosts.sync()
+
 # -- exposure: real listeners, real TCP --------------------------------------
 registry = Exposures(cfg, cfg['db_path'], pve)
 

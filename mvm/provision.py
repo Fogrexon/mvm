@@ -1002,6 +1002,7 @@ class Provisioner:
             if str(token_row.get("instance")) == name:
                 self.db.revoke_token(int(token_row["id"]))
         self.db.delete_instance(name)
+        self.sync_names()
         self.db.record_op(
             "instance.destroy",
             name,
@@ -1195,6 +1196,8 @@ class Provisioner:
             "instance.stop", name, "ok",
             f"vmid={vmid} node={node} gpu_leases_released={released}",
         )
+        # A stopped pod has no address, so it must leave the other pods' names.
+        self.sync_names()
         return {"name": name, "vmid": vmid, "node": node, "state": "stopped",
                 "gpu_leases_released": released}
 
