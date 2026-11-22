@@ -397,6 +397,42 @@ class Database:
             )
             return cur.rowcount
 
+    # -- vmid reservations --------------------------------------------
+    def reserve_vmid(self, vmid: int, name: str) -> bool:
+        """Atomically claim a vmid. Returns False if someone else already holds it."""
+        import sqlite3 as _sq
+        try:
+            self.conn.execute(
+                "INSERT INTO vmid_reservations (vmid, name, created_at) VALUES (?, ?, ?)",
+                (int(vmid), str(name), utcnow()),
+            )
+            self.conn.commit()
+            return True
+        except _sq.IntegrityError:
+            self.conn.rollback()
+            return False
+
+    def release_vmid(self, vmid: int) -> None:
+        self.conn.execute(
+            "DELETE FROM vmid_reservations WHERE vmid = ?", (int(vmid),)
+        )
+        self.conn.commit()
+
+    def list_reserved_vmids(self) -> set[int]:
+        rows = self.conn.execute("SELECT vmid FROM vmid_reservations").fetchall()
+        return {int(r["vmid"]) for r in rows}
+
+    def clear_stale_reservations(self, max_age_seconds: int = 3600) -> int:
+        """Drop reservations that were never turned into an instance (crashed create)."""
+        import datetime as _dt
+        cutoff = (_dt.datetime.now(_dt.timezone.utc)
+                  - _dt.timedelta(seconds=max_age_seconds)).isoformat()
+        cur = self.conn.execute(
+            "DELETE FROM vmid_reservations WHERE created_at < ?", (cutoff,)
+        )
+        self.conn.commit()
+        return cur.rowcount
+
     # -- volumes -------------------------------------------------------
     def allocated_ips(self) -> dict[str, str]:
         """Addresses handed out by the IP pool: {ip: instance}."""

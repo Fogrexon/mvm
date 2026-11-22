@@ -102,6 +102,9 @@ jobs:
       - name: GPU lease drift (running pod, missing lease)
         run: sh tests/gpu_lease_smoke.sh
 
+      - name: Create path (vmid reservation -> instance row -> state)
+        run: sh tests/create_smoke.sh
+
       - name: Shared GPU leases (mode resolution, migration, inventory)
         run: sh tests/gpu_shared_smoke.sh
 
