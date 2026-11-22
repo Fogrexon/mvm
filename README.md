@@ -77,7 +77,7 @@ Installed paths:
 | `/etc/systemd/system/mvm-api.service` | API service (root, `Type=simple`, restart on failure) |
 | `/var/lib/mvm/mvm.db` | SQLite state (mode `0600`) |
 | `/var/lib/mvm/volumes/` | default volumes root |
-| `/opt/mvm/mvm/web/` | web panel assets (no build step, served locally, shipped as package data; `/opt/mvm/web` is a compatibility symlink) |
+| `/opt/mvm/mvm/web/` | web panel assets (no build step, served locally, shipped as package data; `/opt/mvm/web` links to it) |
 | `/etc/systemd/system/mvm-panel.service` | panel service (root, `127.0.0.1:8790`) |
 
 ## Install
@@ -162,7 +162,7 @@ node, result, detail including the executed argv).
 ### Multi-node model
 
 * The placement pool is every node from `pvesh get /nodes` (`nodes: auto`) or the
-  explicit `nodes:` list. `node: X` is a backwards-compatible single-node alias.
+  explicit `nodes:` list. `node: X` names a single node.
 * **Placement** filters out offline nodes, nodes without the rootfs/template
   storage, nodes that cannot fit the requested cores/memory/disk (with
   configurable reserves), and (for GPU requests) nodes without a matching GPU.
@@ -283,7 +283,7 @@ important ones:
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `nodes` | `auto` | placement pool: `auto`, a node name, or a list |
-| `node` | — | legacy alias: single node, discovery disabled |
+| `node` | — | single-node alias: `node: X` means `nodes: [X]`, no discovery |
 | `mode` | `api` | CLI backend: `api` (fallback to direct) or `direct` |
 | `db_path` | `/var/lib/mvm/mvm.db` | SQLite state |
 | `token_file` | `/etc/mvm/token` | API bearer token, `0600` |

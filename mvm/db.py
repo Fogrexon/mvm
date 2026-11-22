@@ -209,7 +209,6 @@ class Database:
 
     def _migrate(self) -> None:
         self._migrate_gpu_leases()
-        self._drop_legacy_port_mappings()
         for table, column, definition in MIGRATIONS:
             existing = {
                 row["name"]
@@ -244,20 +243,6 @@ class Database:
             " SELECT gpu_id, instance, mode, acquired_at FROM gpu_leases_old"
         )
         self.conn.execute("DROP TABLE gpu_leases_old")
-        self.conn.commit()
-
-    def _drop_legacy_port_mappings(self) -> None:
-        """Drop the table of the removed external port publisher.
-
-        It only ever held mappings mvm itself created and could not honour once
-        the feature was gone; keeping it around would just be dead state.
-        """
-        row = self.conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name='port_mappings'"
-        ).fetchone()
-        if row is None:
-            return
-        self.conn.execute("DROP TABLE IF EXISTS port_mappings")
         self.conn.commit()
 
     # -- lifecycle -----------------------------------------------------

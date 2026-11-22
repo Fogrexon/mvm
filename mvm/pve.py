@@ -546,9 +546,8 @@ class Pve:
         return out
 
     def stop(self, node: str, vmid: int, *, force: bool = False) -> str:
-        # PVE 9 `pct stop` accepts no --force flag; it already escalates to
-        # SIGKILL after its internal timeout. `force` is kept for API/CLI
-        # compatibility but does not alter the behavior.
+        # `pct stop` has no --force flag; PVE already escalates to SIGKILL after
+        # its internal timeout, so `force` changes nothing here.
         if self.is_local(node):
             out = self.run([PCT, "stop", str(int(vmid))], timeout=300).stdout
         else:

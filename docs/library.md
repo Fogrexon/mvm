@@ -22,8 +22,8 @@ pip install -e /opt/mvm           # editable, for hacking
 Or build a distributable wheel and copy it anywhere:
 
 ```bash
-pip install build && python -m build   # -> dist/mvm-0.5.0-py3-none-any.whl
-pip install dist/mvm-0.5.0-py3-none-any.whl
+pip install build && python -m build   # -> dist/mvm-<version>-py3-none-any.whl
+pip install dist/mvm-*.whl
 ```
 
 That gives you the package, the `mvm` console script, `mvm-panel`, and the panel

@@ -106,9 +106,9 @@ cfg = load_config(cfg_path)
 # -- config validation -------------------------------------------------------
 check(socket_settings(cfg)["mode"] == 0o666, "socket_mode parses as octal")
 check(socket_settings(cfg)["groups"] == [], "no group is required by default")
-legacy = dict(cfg, api=dict(cfg["api"], socket_group="staff", socket_groups=["a"]))
-check(socket_settings(legacy)["groups"] == ["a", "staff"],
-      "socket_group (singular) is still accepted")
+spaced = dict(cfg, api=dict(cfg["api"], socket_groups="ops admins"))
+check(socket_settings(spaced)["groups"] == ["ops", "admins"],
+      "socket_groups accepts a space-separated string")
 try:
     socket_settings(dict(cfg, api=dict(cfg["api"], socket_mode="nonsense")))
     check(False, "a non-octal socket_mode is rejected")

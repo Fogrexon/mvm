@@ -9,7 +9,7 @@ Node configuration supports three forms:
 * ``nodes: auto`` (default) - discover the placement pool from
   ``pvesh get /nodes``.
 * ``nodes: [pve-a, pve-b]`` - explicit placement pool.
-* ``node: pve-a`` - legacy single-node alias, equivalent to ``nodes: [pve-a]``
+* ``node: pve-a`` - single-node alias, equivalent to ``nodes: [pve-a]``
   with discovery disabled.
 
 Multi-provider configuration (``providers:``) adds remote mvm control planes
@@ -51,7 +51,7 @@ PROVIDER_TIMEOUT_MAX = 120
 
 DEFAULTS: dict[str, Any] = {
     # Node placement pool. "auto" discovers every node in the cluster; a list
-    # restricts placement.  ``node:`` (legacy alias) means that single node.
+    # restricts placement.  ``node:`` (alias) means that single node.
     "nodes": "auto",
     "node": "",
     "db_path": "/var/lib/mvm/mvm.db",
@@ -421,7 +421,7 @@ def load_config(path: str | None = None) -> dict[str, Any]:
             raise ConfigError(f"config {path} must be a YAML mapping")
         data = loaded
     cfg = _deep_merge(DEFAULTS, data)
-    # Legacy single-node alias: node: X means nodes: [X] and no discovery.
+    # Single-node alias: node: X means nodes: [X] and no discovery.
     if "nodes" not in data and data.get("node"):
         cfg["nodes"] = [str(data["node"])]
     elif "nodes" not in data and not data.get("node"):
@@ -581,10 +581,6 @@ def socket_settings(cfg: dict[str, Any]) -> dict[str, Any]:
         groups = []
     elif isinstance(groups, str):
         groups = [part for part in groups.replace(",", " ").split() if part]
-    # `socket_group` (singular) is the older key; still accepted.
-    legacy = str(api_cfg.get("socket_group") or "").strip()
-    if legacy and legacy not in groups:
-        groups = [*groups, legacy]
     groups = [str(item).strip() for item in groups if str(item).strip()]
     raw_mode = api_cfg.get("socket_mode", "0666")
     try:
