@@ -256,6 +256,9 @@ DEFAULTS: dict[str, Any] = {
             "features": "nesting=1,keyctl=1",
         },
     },
+    # Self update (`mvm update`): the repository whose releases are installed.
+    # The token is read from MVM_GITHUB_TOKEN, /etc/mvm/github.token or `gh`.
+    "update": {"repo": "Fogrexon/mvm"},
     # Cua Spaces: a Space is one unprivileged LXC booted from a per-image
     # template container (linked clone).  cua-spacesd runs inside the guest and
     # is reached on `spacesd_port`; mvm only owns the Proxmox side.

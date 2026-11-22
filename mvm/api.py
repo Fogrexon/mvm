@@ -76,6 +76,7 @@ from .config import (
 from .db import Database, DbError
 from .expose import ExposeError, Exposures
 from . import session as session_mod
+from . import update as update_mod
 from .images import ImageError, Images
 from .provision import ProvisionError, Provisioner
 from .providers import (
@@ -246,6 +247,8 @@ class Api:
         routes.add(
             "GET", rf"/v1/spaces/(?P<name>{_REF})/endpoints", self.space_endpoints
         )
+        routes.add("GET", r"/v1/update", self.update_check)
+        routes.add("POST", r"/v1/update", self.update_apply)
         routes.add("GET", r"/v1/sessions", self.sessions_list)
         routes.add("POST", r"/v1/sessions", self.session_create)
         routes.add("DELETE", rf"/v1/sessions/(?P<session>{_REF})", self.session_delete)
@@ -1219,6 +1222,37 @@ class Api:
             reference, force=self._bool(body.get("force"), False)
         )
 
+    # -- updates -------------------------------------------------------
+    def update_check(self, **_kwargs: Any) -> tuple[int, dict[str, Any]]:
+        repo = str((self.cfg.get("update") or {}).get("repo")
+                   or update_mod.REPO_DEFAULT)
+        try:
+            prepared = update_mod.plan(repo=repo)
+        except update_mod.UpdateError as exc:
+            raise ApiError(400, str(exc)) from exc
+        prepared.pop("release", None)
+        return 200, prepared
+
+    def update_apply(
+        self, *, body: dict[str, Any], principal: Any = None, **_kwargs: Any
+    ) -> tuple[int, dict[str, Any]]:
+        if principal is None or not principal.admin:
+            raise ApiError(403, "only an operator can update the control plane")
+        repo = str((self.cfg.get("update") or {}).get("repo")
+                   or update_mod.REPO_DEFAULT)
+        try:
+            if self._bool(body.get("rollback"), False):
+                result = update_mod.rollback(restart=True)
+            else:
+                result = update_mod.apply(
+                    repo=repo, version=body.get("version") or None,
+                    restart=not self._bool(body.get("no_restart"), False),
+                )
+        except update_mod.UpdateError as exc:
+            raise ApiError(400, str(exc)) from exc
+        LOG.info("update %s by %s", result, principal.actor())
+        return 200, result
+
     # -- persistent sessions -------------------------------------------
     def sessions_list(self, **_kwargs: Any) -> tuple[int, dict[str, Any]]:
         return 200, {"sessions": session_mod.list_sessions(self.session_dir)}
@@ -1391,6 +1425,7 @@ ERROR_STATUS = {
     ImageError: 400,
     ExposeError: 400,
     session_mod.SessionError: 400,
+    update_mod.UpdateError: 400,
     ProvisionError: 400,
     VolumeError: 400,
     gpu_mod.GpuError: 400,

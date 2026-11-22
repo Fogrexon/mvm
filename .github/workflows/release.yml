@@ -1,0 +1,62 @@
+name: release
+
+# A tag is the source of truth for `mvm update`: this job builds the wheel the
+# same way CI does, publishes it with SHA256SUMS, and `mvm update` installs
+# exactly that artifact (verified) over /opt/mvm/mvm.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build the wheel
+        run: |
+          set -eu
+          python -m pip install --upgrade pip build
+          python -m build --wheel --outdir dist
+          wheel=$(ls dist/*.whl)
+          # The wheel must carry the web assets, or an update would break the
+          # panel; the version must match the tag, or `mvm update` refuses it.
+          python - "$wheel" <<'PY'
+          import sys, zipfile
+          import mvm
+          wheel = sys.argv[1]
+          names = zipfile.ZipFile(wheel).namelist()
+          assert "mvm/web/index.html" in names, "panel assets missing"
+          print("wheel:", wheel, "version:", mvm.__version__)
+          PY
+          tag="${GITHUB_REF_NAME#v}"
+          python - "$tag" <<'PY'
+          import sys
+          import mvm
+          tag = sys.argv[1]
+          assert mvm.__version__ == tag, (
+              f"tag is v{tag} but the package says {mvm.__version__}")
+          PY
+
+      - name: Checksums
+        run: |
+          set -eu
+          cd dist
+          sha256sum *.whl > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          gh release create "$GITHUB_REF_NAME" dist/*.whl dist/SHA256SUMS \
+            --title "$GITHUB_REF_NAME" \
+            --notes "Built by CI from $GITHUB_SHA. Install with: mvm update"

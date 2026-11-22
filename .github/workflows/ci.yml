@@ -105,6 +105,9 @@ jobs:
       - name: Create path (vmid reservation -> instance row -> state)
         run: sh tests/create_smoke.sh
 
+      - name: Self-update (release parsing, checksum, swap, rollback)
+        run: sh tests/update_smoke.sh
+
       - name: Persistent sessions (pty, detach, re-attach, exit codes)
         run: sh tests/session_smoke.sh
 

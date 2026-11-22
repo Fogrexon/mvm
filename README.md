@@ -424,6 +424,8 @@ Responses are JSON; errors use a non-200 status and `{"error": "..."}`.
 | DELETE | `/v1/volumes/{name}` | remove (`?force=true`, `?keep_directory=true`) |
 | POST | `/v1/volumes/{name}/attach` | attach (`instance`, optional `mount_path`, `no_restart`) |
 | POST | `/v1/volumes/{name}/detach` | detach (`instance` optional, `no_restart`) |
+| GET | `/v1/update` | current version, latest release, whether it is newer |
+| POST | `/v1/update` | install (operator only; `{"version","rollback","no_restart"}`) |
 | GET | `/v1/sessions` | open sessions |
 | POST | `/v1/sessions` | start one (`{"instance","command"?,"rows","cols"}`) |
 | DELETE | `/v1/sessions/{id}` | kill it |
@@ -540,6 +542,10 @@ mvm expose add dsh-llm 8080 --as 18080
 mvm expose ls                            # PUBLISHED-AT -> ROUTES-TO, guest ip
 mvm expose rm dsh-cast-7861
 
+mvm update --check                       # is there a newer release?
+mvm update                               # install it and restart mvm-api
+mvm update --rollback                    # put the previous package back
+
 mvm reconcile                            # drift report (read-only)
 mvm reconcile --fix                      # repair DB drift, stale leases, state
 mvm prune                                # dry-run: mvm-named guests with no DB row
@@ -635,6 +641,7 @@ Options below are the long form; `--help` on any action shows the same list.
 | `dns ls` / `dns sync [INSTANCE]` | — |
 | `expose add INSTANCE PORT` | `--as PORT`, `--name LABEL` |
 | `expose ls` / `expose rm NAME` | — |
+| `update` | `--check`/`--dry-run`, `--version X.Y.Z`, `--rollback`, `--no-restart` |
 | `operations` | `--limit N` |
 | `api serve` | `--host`, `--port` (systemd runs this) |
 | `panel` | `--host`, `--port`, `--prefix`, `--api-url` |
@@ -1238,6 +1245,38 @@ outside ──► gateway pod (Caddy) ──► pod addresses   (the only public
   where the path is stat-able, i.e. the local/shared filesystem).
 
 Proxmox guests are never deleted by reconcile.
+
+## Updating
+
+The repository is the source of truth. A tag builds a release (wheel +
+`SHA256SUMS`) in CI, and `mvm update` installs exactly that artifact:
+
+```bash
+mvm update --check      # current / latest / whether it is newer
+mvm update              # download, verify, swap, restart mvm-api
+mvm update --rollback   # put the previous package back
+```
+
+What it does:
+
+1. asks GitHub for the latest release of `update.repo` (`Fogrexon/mvm`),
+2. downloads the wheel and `SHA256SUMS`, and **refuses** on a checksum
+   mismatch or a wheel whose internal version differs from the tag,
+3. unpacks it next to the package and swaps `/opt/mvm/mvm` atomically (the
+   previous tree stays at `/opt/mvm/mvm.prev`),
+4. schedules `systemctl restart mvm-api` from a transient unit, so the API is
+   not restarted by the request it is answering; the CLI waits until
+   `/v1/health` reports the new version,
+5. the in-guest CLIs catch up with the next `reconcile --fix` (or right away via
+   `./deploy.sh --restart`).
+
+Only the package directory is replaced - `deploy.sh`, `docs/` and `/etc/mvm/`
+are untouched, and the database migrates itself on start.
+
+Credentials: the repository is private, so a token is needed. `mvm update`
+uses `$MVM_GITHUB_TOKEN`, then `/etc/mvm/github.token` (root, 0600), then
+`gh auth token`. Publishing a release is `git tag vX.Y.Z && git push --tags`;
+the `release` workflow builds and attaches the wheel.
 
 ## Service management
 

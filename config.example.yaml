@@ -47,6 +47,11 @@ api:
     name_prefix: true
     allow_gpu: false
     allowed_volumes: []
+# `mvm update` installs the wheel published by this repository's release
+# workflow (verified against its SHA256SUMS). A token is needed because the
+# repository is private: MVM_GITHUB_TOKEN, /etc/mvm/github.token, or `gh auth`.
+update:
+  repo: Fogrexon/mvm
 storage:
   rootfs: local-lvm
   templates: local
