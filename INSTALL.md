@@ -97,11 +97,11 @@ network:
 > Either widen the range on the router, or let mvm assign static addresses with
 > `network.ip_pool` + `mvm create --ip pool`. `mvm ip pool` shows usage.
 
-> **Nameserver gotcha.** If your host's own resolver is a VPN/tailnet address
-> (Tailscale MagicDNS `100.100.100.100`, WireGuard DNS, …) that a bridged guest
-> cannot reach, `apt` inside new containers will hang for a minute per request.
-> Set `network.nameserver` to a resolver the guests can actually reach (usually
-> your LAN router).
+> **Nameserver gotcha.** If the host's own resolver is an address a bridged
+> guest cannot reach (a VPN-provided resolver such as `100.100.100.100`, or a
+> DNS server bound to `127.0.0.1`), `apt` inside new containers hangs for a
+> minute per request. Set `network.nameserver` to a resolver the guests can
+> actually reach (usually your LAN router).
 
 The API token is generated automatically at `/etc/mvm/token` (mode `0600`) the
 first time the service starts. Operators on the host do not need it (they use
@@ -236,7 +236,7 @@ again (PVE cannot hot-remove a mountpoint). `--no-restart` refuses instead.
 
 Every container gets a bridged address; containers reach each other directly
 over the bridge, which covers pipelines and internal APIs. mvm does not publish
-ports, proxy traffic or touch tailscale - by design.
+ports or proxy traffic - by design.
 
 To expose something to another machine, run a **gateway container** (Caddy,
 nginx, Traefik) that terminates TLS and forwards to guest addresses, and let
@@ -322,7 +322,7 @@ mvm exec work-01 --provider other -- hostname
 ```
 
 The remote host only needs its own normal install plus a reachable API (bind it
-to a private address, or put it behind Tailscale / an SSH tunnel). See
+to a private address, or reach it through an SSH tunnel or a VPN). See
 [docs/providers.md](docs/providers.md).
 
 ---
@@ -362,7 +362,7 @@ deleting the database. Anything left over after that is reported by
 | `unable to create CT … Cannot change ownership to uid 100000` | the template tarball carries host-side IDs — rebuild it with the inside-the-container export in step 4 |
 | New containers get no IP, `No DHCPOFFERS received` / `DHCPNAK` | the template carried a stale `/var/lib/dhcp/dhclient.*.leases` from the container it was built from, so every clone demands that old address. Clear the lease files when building the template (step 4) |
 | `sudo: must be owned by uid 0 and have the setuid bit set` inside a new container | the tarball lost setuid bits; check with the `tar -tvf` command in step 4 |
-| New containers cannot reach the network / `apt` hangs | `network.nameserver` points at a resolver guests cannot reach (VPN/tailnet DNS) |
+| New containers cannot reach the network / `apt` hangs | `network.nameserver` points at a resolver guests cannot reach (VPN DNS, `127.0.0.1`) |
 | `no node can host this instance: … insufficient memory` | placement correctly refused; free memory, or widen `vmid_pool` / add a node |
 | `store-bulk`-style storage reports the root filesystem's size after a disk disappears | add `is_mountpoint <path>` to that storage's `/etc/pve/storage.cfg` stanza; `mvm` does the equivalent guard for `volumes_root` |
 | `pct stop: Unknown option: force` | PVE 9 removed it; already handled by `mvm` |
@@ -395,7 +395,7 @@ journalctl -u mvm-panel -n 100
   wildcard device allowlist; GPUs are attached with an explicit per-device
   `c <major>:<minor>` allowlist.
 - The API binds `127.0.0.1:8787` and requires a bearer token. Expose it only
-  through something that keeps it private (tailnet, SSH tunnel, authenticating
+  through something that keeps it private (SSH tunnel, VPN, authenticating
   proxy).
 - `mvm` refuses to destroy anything it does not own, and `reconcile --fix` never
   deletes Proxmox guests.

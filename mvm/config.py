@@ -295,9 +295,9 @@ DEFAULTS: dict[str, Any] = {
         "crane": "/usr/local/bin/crane",
         "hostname_prefix": "cua-",
         # DNS for the guest.  PVE copies the host's /etc/resolv.conf into a new
-        # container; on a host that uses Tailscale MagicDNS that points at
-        # 100.100.100.100, which a guest cannot reach, so set the LAN resolver
-        # here (empty = inherit the host, i.e. broken DNS on such a host).
+        # container; when that points at a resolver a bridged guest cannot reach
+        # (a VPN resolver, 127.0.0.1), set the LAN resolver here (empty = inherit
+        # the host, i.e. broken DNS on such a host).
         "nameserver": "",
         "searchdomain": "",
         # Publishing a Space to the Cua relay (so other signed-in devices can

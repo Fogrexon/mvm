@@ -12,8 +12,8 @@ the listener lives on the host's bridge address and re-resolves the guest
 address for every connection, so a recreated pod keeps its published port.
 
 Deliberately *not* a public exposure feature: the listener binds the bridge
-address only (``api.agent_host`` by default), never 0.0.0.0, and nothing touches
-tailscale, certificates or the outside world.  For traffic leaving the cluster
+address only (``api.agent_host`` by default), never 0.0.0.0, and nothing here
+deals with certificates or the outside world.  For traffic leaving the cluster
 use a gateway pod.
 """
 from __future__ import annotations

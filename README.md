@@ -12,7 +12,7 @@ On a node, operators use the CLI over a unix socket: **no `sudo`, no group and n
 shared secret** ([Access model](#access-model)). Pods find each other by name
 (`mvm dns`, a managed `/etc/hosts` block) and a pod port can be published on the
 bridge for the other pods (`mvm expose`) — both **cluster-internal only**: mvm
-does not touch tailscale or the outside world, a gateway pod does that
+publishes nothing to the outside world, a gateway pod does that
 ([Networking](#networking-and-exposure)). Two extras round it out: a
 **graphical web panel** (`mvm panel`, boat.dev-style mission control) and
 **federation** — one `mvm` can drive other `mvm` instances over HTTP to manage
@@ -257,8 +257,8 @@ prefixed automatically.
 
 9. **Nothing is exposed outside the cluster.** `mvm expose` binds the bridge
    address (`api.agent_host`) only, never `0.0.0.0`, and mvm never edits
-   tailscale, firewall or DNS settings. Publishing to another machine is a
-   gateway pod's job; pods reach each other over the bridge
+   firewall or NAT rules. Publishing to another machine is a gateway pod's job;
+   pods reach each other over the bridge
    ([Networking](#networking-and-exposure)).
 
 ### PVE 9 device passthrough note
@@ -1235,7 +1235,8 @@ mvm panel --port 8790 --prefix /mvm   # mount under a URL prefix behind a proxy
 
 **Security**: the panel is unauthenticated by design *because* it holds the
 token. Keep it on loopback, or publish it only behind a proxy that adds
-authentication (e.g. a tailnet-only reverse proxy). Same-origin + JSON-only
+authentication (e.g. a reverse proxy that requires a login). Same-origin +
+JSON-only
 guards stop browser CSRF, not someone who can reach the port.
 
 See `docs/panel.md` for the request flow, flags and endpoint list.

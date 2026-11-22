@@ -1793,7 +1793,7 @@ def serve(cfg: dict[str, Any], *, host: str | None = None, port: int | None = No
                      stat.S_IMODE(os.stat(sock["path"]).st_mode),
                      sock["operators"] or "-", ",".join(sock["groups"]) or "-")
     # A second listener on the bridge address, so containers can reach the API.
-    # Without it only the host (and the tailnet proxy) can talk to mvm.
+    # Without it only the host itself can talk to mvm.
     agent_host = str((cfg.get("api") or {}).get("agent_host") or "").strip()
     if agent_host and agent_host != host:
         try:

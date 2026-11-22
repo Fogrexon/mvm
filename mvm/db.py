@@ -127,23 +127,6 @@ CREATE TABLE IF NOT EXISTS api_tokens (
     note           TEXT NOT NULL DEFAULT ''
 );
 
--- Legacy: port publishing (`mvm port ...`, tailscale serve) was removed in
--- 0.7.0.  The table stays so old databases keep working; nothing writes to it.
-CREATE TABLE IF NOT EXISTS port_mappings (
-    id           INTEGER PRIMARY KEY AUTOINCREMENT,
-    instance     TEXT NOT NULL,
-    node         TEXT NOT NULL DEFAULT '',
-    guest_port   INTEGER NOT NULL,
-    tailnet_port INTEGER NOT NULL UNIQUE,
-    mode         TEXT NOT NULL DEFAULT 'https',
-    path         TEXT NOT NULL DEFAULT '/',
-    target       TEXT NOT NULL DEFAULT '',
-    created_at   TEXT NOT NULL,
-    UNIQUE (instance, guest_port)
-);
-
-CREATE INDEX IF NOT EXISTS idx_port_mappings_instance ON port_mappings(instance);
-
 -- Internal port exposure (see mvm/expose.py): a listener on the bridge address
 -- that forwards into one guest.  Not public exposure - the bridge only.
 CREATE TABLE IF NOT EXISTS exposures (
@@ -172,8 +155,6 @@ MIGRATIONS = (
     ("instances", "ip", "TEXT NOT NULL DEFAULT ''"),
     ("volumes", "node", "TEXT NOT NULL DEFAULT ''"),
     ("volume_attachments", "shared", "INTEGER NOT NULL DEFAULT 0"),
-    # Routing destination ("ip:port") captured when the mapping was created.
-    ("port_mappings", "target", "TEXT NOT NULL DEFAULT ''"),
     # Extra instances a token may touch besides its own (see mvm/tokens.py).
     ("api_tokens", "targets", "TEXT NOT NULL DEFAULT ''"),
     # Instances whose files/commands a token may use (exec + inspect) without
@@ -228,6 +209,7 @@ class Database:
 
     def _migrate(self) -> None:
         self._migrate_gpu_leases()
+        self._drop_legacy_port_mappings()
         for table, column, definition in MIGRATIONS:
             existing = {
                 row["name"]
@@ -262,6 +244,20 @@ class Database:
             " SELECT gpu_id, instance, mode, acquired_at FROM gpu_leases_old"
         )
         self.conn.execute("DROP TABLE gpu_leases_old")
+        self.conn.commit()
+
+    def _drop_legacy_port_mappings(self) -> None:
+        """Drop the table of the removed external port publisher.
+
+        It only ever held mappings mvm itself created and could not honour once
+        the feature was gone; keeping it around would just be dead state.
+        """
+        row = self.conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='port_mappings'"
+        ).fetchone()
+        if row is None:
+            return
+        self.conn.execute("DROP TABLE IF EXISTS port_mappings")
         self.conn.commit()
 
     # -- lifecycle -----------------------------------------------------

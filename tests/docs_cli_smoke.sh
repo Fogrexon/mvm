@@ -209,6 +209,19 @@ for match in re.finditer(r"\bv(\d+\.\d+\.\d+)\b", readme):
         problems.append(f"README.md: mentions v{match.group(1)}, but the package is"
                         f" {version}")
 
+# -- mvm does not integrate with a tailnet: no wording suggesting it does -----
+BANNED = ("tailscale", "tailnet", "magicdns")
+for doc in docs:
+    if not doc.exists():
+        continue
+    for index, line in enumerate(doc.read_text(encoding="utf-8").splitlines(), 1):
+        lowered = line.lower()
+        for word in BANNED:
+            if word in lowered:
+                problems.append(
+                    f"{doc.relative_to(REPO)}:{index}: mentions {word!r}; mvm has no"
+                    " tailnet integration")
+
 if problems:
     print(f"{len(problems)} documentation problem(s):\n")
     for item in problems:

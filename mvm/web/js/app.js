@@ -48,7 +48,7 @@ const LOADERS = {
   nodes: () => api.get("nodes", { timeout: 45000 }),
   // The CPU view only needs the rolling series on arrival; afterwards it keeps
   // its own copy and asks for the newest sample alone (a 30 KB payload a second
-  // over a tailnet is not free).
+  // over a remote link is not free).
   cpu: () => api.get(state.cpuWantHistory ? "cpu" : "cpu?history=0", { timeout: 15000 }),
   gpus: () => api.get("gpus", { timeout: 45000 }),
   guests: () => api.get("guests", { timeout: 45000 }),

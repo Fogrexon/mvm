@@ -84,7 +84,8 @@ you need it.
    tokens cannot reach it.
 5. **TLS verification is on by default.** `verify_tls: false` disables
    certificate *and* hostname verification for that one provider – use it only
-   for a self-signed certificate on a network you trust (e.g. a tailnet).
+   for a self-signed certificate on a network you trust (a VPN or an SSH
+   tunnel).
 6. **Bounded reachability.** Every probe is bounded by the provider's `timeout`
    (plus a small grace period); an unreachable provider is reported as
    `reachable: false` with a short error. It never hangs the CLI or the API, and
@@ -197,9 +198,9 @@ On the machine you want to manage remotely:
    `/etc/mvm/config.yaml`, database and token – a normal single-node install.
 2. Make its API reachable from the host you run the CLI on. The default bind is
    `127.0.0.1:8787`, which is deliberate; expose it through a private network
-   (Tailscale, WireGuard, an SSH tunnel) rather than the public internet:
-   * Tailscale: `tailscale serve https / http://127.0.0.1:8787` (or a plain
-     `http://<tailnet-ip>:8787` listener with a firewall rule);
+   (WireGuard, a private VLAN, an SSH tunnel) rather than the public internet:
+   * a reverse proxy with TLS in front of `http://127.0.0.1:8787`, or an
+     `http://<private-ip>:8787` listener plus a firewall rule;
    * SSH tunnel: `ssh -L 8787:127.0.0.1:8787 user@remote-host`, then use
      `url: http://127.0.0.1:8787` as a provider.
    Set `api.host`/`api.port` in its config if you really need a wider bind, and

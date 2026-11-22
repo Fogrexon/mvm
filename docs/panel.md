@@ -58,7 +58,7 @@ attaches it to each proxied call:
 What this does **not** give you: the panel has no user accounts or sessions.
 Anything that can open a TCP connection to the listen address can drive mvm.
 Keep it on loopback and front it with an authenticated reverse proxy (e.g. the
-tailnet proxy) if remote access is needed — the UI is prefix-friendly (see
+reverse proxy) if remote access is needed — the UI is prefix-friendly (see
 below), and put the proxy's own auth in front of it.
 
 Path traversal is blocked by resolving each request under `web/` and rejecting
