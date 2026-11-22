@@ -620,6 +620,9 @@ mvm gpu mode cast1 exclusive  # refused while llm1 still shares it
   `gpu.allow_shared: false` pins everything to exclusive.
 - An **exclusive** holder blocks everyone; asking for exclusive while shared
   holders exist is refused (a GPU cannot be un-shared from under a running pod).
+- `mvm gpu list` reports `AVAILABLE` for the *default* mode: a GPU held by
+  shared leases shows `no` while `gpu.mode: exclusive`, because a plain
+  `create` would be refused - pass `--gpu-mode shared` (or set the default).
 - mvm does not schedule around the contention inside the GPU: two inference
   servers on one iGPU simply share VRAM/queueing. Use `shared` only where that
   is acceptable (an iGPU with a small model, or a GPU with MPS/MIG).
