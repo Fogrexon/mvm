@@ -237,6 +237,7 @@ class Api:
             "GET", rf"/v1/spaces/(?P<name>{_REF})/endpoints", self.space_endpoints
         )
         routes.add("POST", r"/v1/reconcile", self.reconcile)
+        routes.add("POST", r"/v1/prune", self.prune)
         routes.add("GET", r"/v1/operations", self.operations)
         # Who may use the operator socket (operator-only; agent tokens have no
         # route for it, so `tokens.classify` never lets them in).
@@ -1266,6 +1267,16 @@ class Api:
                 self.cfg, fix=self._bool(body.get("fix"), False)
             )
         return 200, report
+
+    def prune(
+        self, *, provisioner: Provisioner, body: dict[str, Any], **_kwargs: Any
+    ) -> tuple[int, dict[str, Any]]:
+        """Destroy mvm-named guests with no database row (operator only)."""
+        return 200, provisioner.prune_orphans(
+            dry_run=self._bool(body.get("dry_run"), True),
+            force=self._bool(body.get("force"), False),
+            include_running=self._bool(body.get("include_running"), False),
+        )
 
     def operations(
         self, *, db: Database, query: dict[str, list[str]], **_kwargs: Any

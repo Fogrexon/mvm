@@ -900,6 +900,68 @@ class Provisioner:
             "container_present": bool(guest),
         }
 
+    def prune_orphans(self, *, dry_run: bool = True, force: bool = False,
+                      include_running: bool = False) -> dict[str, Any]:
+        """Destroy mvm-named guests that mvm does not own.
+
+        An "orphan" is a guest whose hostname carries the mvm prefix, that
+        lives inside the vmid pool, and that has no row in the instances table
+        - typically left behind when the database was restored, reset or lost
+        while Proxmox still had the container.  Anything else (infra guests,
+        Cua Spaces, their templates, hand-made containers) is never touched.
+
+        ``dry_run`` is the default: the caller has to ask for the deletion.
+        Running orphans are only stopped and destroyed with ``include_running``,
+        because a running guest may still be in use by something mvm cannot see.
+        """
+        from .reconcile import Reconciler  # local import: reconcile imports us
+
+        report = Reconciler(self.cfg, self.db, self.pve).run(fix=False)
+        candidates: list[dict[str, Any]] = []
+        destroyed: list[dict[str, Any]] = []
+        skipped: list[dict[str, Any]] = []
+        for entry in report.get("pve_only") or []:
+            if entry.get("classification") != "mvm-orphan":
+                continue
+            item = {
+                "vmid": int(entry["vmid"]),
+                "name": entry.get("name"),
+                "node": entry.get("node"),
+                "status": entry.get("status"),
+                "action": "destroy",
+            }
+            candidates.append(item)
+            if str(entry.get("status")) == "running" and not include_running:
+                item["action"] = "skipped (running; --include-running)"
+                skipped.append(item)
+                continue
+            if dry_run:
+                item["action"] = "would destroy"
+                continue
+            node = str(entry.get("node") or self.pve.local_node)
+            vmid = int(entry["vmid"])
+            try:
+                if str(entry.get("status")) == "running":
+                    self.pve.stop(node, vmid, force=True)
+                self.pve.destroy(node, vmid, force=True)
+            except PveError as exc:
+                item["error"] = str(exc)
+                self.db.record_op("instance.prune", str(vmid), "failed",
+                                  f"name={entry.get('name')} node={node} error={exc}")
+                skipped.append(item)
+                continue
+            item["action"] = "destroyed"
+            destroyed.append(item)
+            self.db.record_op("instance.prune", str(vmid), "ok",
+                              f"name={entry.get('name')} node={node}"
+                              " (mvm orphan, not in the database)")
+        return {
+            "dry_run": dry_run,
+            "orphans": candidates,
+            "destroyed": destroyed,
+            "skipped": skipped,
+        }
+
     def destroy(self, name: str, *, dry_run: bool = False, force: bool = False) -> dict[str, Any]:
         plan = self.plan_destroy(name, force=force)
         plan["dry_run"] = dry_run

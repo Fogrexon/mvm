@@ -475,6 +475,14 @@ class ApiBackend:
     def operations(self, limit: int) -> list[dict[str, Any]]:
         return self._request("GET", f"/v1/operations?limit={limit}")["operations"]
 
+    def prune_orphans(self, *, dry_run: bool = True, force: bool = False,
+                      include_running: bool = False) -> dict[str, Any]:
+        return self._request(
+            "POST", "/v1/prune",
+            {"dry_run": dry_run, "force": force, "include_running": include_running},
+            timeout=1800,
+        )
+
     # -- operators (who may use the unix socket) -----------------------
     def operators(self) -> dict[str, Any]:
         return self._request("GET", "/v1/operators")
@@ -721,6 +729,12 @@ class DirectBackend:
 
     def operations(self, limit: int) -> list[dict[str, Any]]:
         return self.db.list_operations(limit)
+
+    def prune_orphans(self, *, dry_run: bool = True, force: bool = False,
+                      include_running: bool = False) -> dict[str, Any]:
+        return self.provisioner.prune_orphans(
+            dry_run=dry_run, force=force, include_running=include_running
+        )
 
     # -- agent tokens --------------------------------------------------
     def whoami(self) -> dict[str, Any]:
@@ -1719,6 +1733,52 @@ def cmd_ip(cfg: dict[str, Any], args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_prune(cfg: dict[str, Any], args: argparse.Namespace) -> int:
+    """Clean up mvm-named guests that the database does not know about."""
+    backend = get_backend(cfg)
+    result = backend.prune_orphans(
+        dry_run=not args.force,
+        force=args.purge,
+        include_running=args.include_running,
+    )
+    if args.output == "json":
+        _emit_json(result)
+        if result.get("skipped"):
+            return 1
+        return 0
+    orphans = result.get("orphans") or []
+    if not orphans:
+        print("no orphan containers: every mvm-named guest in the vmid pool is"
+              " owned by mvm")
+        return 0
+    rows = [
+        {
+            "vmid": row.get("vmid"),
+            "name": row.get("name"),
+            "status": row.get("status"),
+            "action": row.get("action"),
+            "error": row.get("error") or "",
+        }
+        for row in orphans
+    ]
+    _emit_table(
+        rows,
+        [("vmid", "VMID"), ("name", "NAME"), ("status", "STATUS"),
+         ("action", "ACTION"), ("error", "ERROR")],
+    )
+    destroyed = len(result.get("destroyed") or [])
+    if result.get("dry_run"):
+        print(f"\nDRY-RUN: {len(orphans)} orphan(s) would be destroyed."
+              " Re-run with --force to delete them (stopped only; add"
+              " --include-running for running ones).")
+        return 0
+    print(f"\ndestroyed {destroyed} orphan(s)")
+    for row in result.get("skipped") or []:
+        print(f"  skipped {row.get('vmid')} {row.get('name')}:"
+              f" {row.get('error') or row.get('action')}")
+    return 0 if destroyed or not result.get("skipped") else 1
+
+
 def cmd_reconcile(cfg: dict[str, Any], args: argparse.Namespace) -> int:
     backend = get_backend(cfg)
     report = backend.reconcile(
@@ -2710,6 +2770,17 @@ def build_parser() -> argparse.ArgumentParser:
                                           help="take the permission away again")
     operator_rm.add_argument("user")
     operator_rm.set_defaults(func=cmd_operator)
+
+    prune = sub.add_parser(
+        "prune", parents=[common],
+        help="destroy mvm-named guests that are missing from the database")
+    prune.add_argument("--force", action="store_true",
+                       help="actually destroy them (default: dry-run)")
+    prune.add_argument("--purge", action="store_true",
+                       help="also purge the container's disks and options")
+    prune.add_argument("--include-running", action="store_true",
+                       help="also stop and destroy orphans that are running")
+    prune.set_defaults(func=cmd_prune)
 
     operations = sub.add_parser("operations", parents=[common],
                                 help="show the operations log")

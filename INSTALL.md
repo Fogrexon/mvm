@@ -357,6 +357,7 @@ Diagnostics:
 
 ```bash
 mvm reconcile            # DB vs. live Proxmox drift, ownership, stale leases
+mvm prune                # dry-run: mvm-named guests that the DB does not know
 mvm nodes
 mvm guests
 mvm operations           # audit log of every write

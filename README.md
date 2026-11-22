@@ -517,6 +517,8 @@ mvm space image-build ghcr.io/trycua/linux:24.04
 
 mvm reconcile                 # cluster-wide drift report
 mvm reconcile --fix
+mvm prune                     # dry-run: mvm-named guests with no DB row (orphans)
+mvm prune --force             # destroy them (stopped ones; --include-running too)
 mvm operations -n 20
 mvm api serve                 # normally run by systemd
 ```
