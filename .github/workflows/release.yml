@@ -23,7 +23,8 @@ jobs:
       - name: Build the wheel
         run: |
           set -eu
-          python -m pip install --upgrade pip build
+          # PyYAML too: the checks below import mvm, which needs it.
+          python -m pip install --upgrade pip build PyYAML
           python -m build --wheel --outdir dist
           wheel=$(ls dist/*.whl)
           # The wheel must carry the web assets, or an update would break the
