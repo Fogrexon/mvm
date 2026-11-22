@@ -579,7 +579,7 @@ mvm token issue worker --spawn-profile lightweight --max-children 2 --install
 mvm token issue worker --all --target '*' # wildcard (operator-trusted sandbox)
 mvm token ls                              # ids, owner, actions, expiry, revoked
 mvm token revoke 12
-mvm token install-cli dev1                # refresh the mvm CLI inside a guest
+mvm token install-cli dev1                # force-refresh the mvm CLI inside a guest
 ```
 
 `--install` writes the new token plus the CLI into the running guest
@@ -796,6 +796,21 @@ token that created it, and `api_tokens.parent_token` records the issuer.
 `create` itself is default-deny: a token only carries it when it was issued with
 `create` / `--spawn-profile` / `*`. An automatic token never includes `create`
 unless its creator had it.
+
+### Keeping the in-guest CLI current
+
+A pod runs its own copy of mvm, so a host upgrade would otherwise leave agents
+with an old CLI (`mvm dns`, `mvm expose`, ... missing). The control plane keeps
+it in step:
+
+- `create` and `start` install the CLI and write `/usr/local/lib/mvm/VERSION`.
+- `reconcile --fix` (the 5-minute timer) reads that marker in every running
+  guest and reinstalls only where it differs.
+- `./deploy.sh --restart` does the same at the end of an upgrade and prints
+  which pods were refreshed (`guest CLI refreshed: dsh: 0.5.0 -> 0.7.0`).
+- `mvm token install-cli POD` forces a refresh by hand.
+
+The comparison is one `cat` per running guest, so the timer stays cheap.
 
 ### Delegation: a pod can issue the key its child needs
 

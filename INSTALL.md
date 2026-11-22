@@ -335,7 +335,9 @@ sudo ./deploy.sh --restart
 ```
 
 `deploy.sh` reinstalls code, units and web assets; it does **not** touch
-`/etc/mvm/` (config + token) or `/var/lib/mvm/mvm.db`.
+`/etc/mvm/` (config + token) or `/var/lib/mvm/mvm.db`. It also refreshes the
+mvm CLI inside every running pod whose copy is older than the host's (pods run
+their own copy, so an upgrade has to reach them), and reports which ones moved.
 
 ## 11. Uninstalling
 

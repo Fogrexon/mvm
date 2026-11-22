@@ -166,6 +166,71 @@ else:
 check(db.get_instance("pod4") is None, "no row is left behind")
 check(db.list_reserved_vmids() == set(), "no vmid reservation is left behind")
 
+# -- the guest CLI is version-stamped and refreshed when it lags ------------
+from mvm import agent as agent_mod  # noqa: E402
+
+check(agent_mod.VERSION_PATH == "/usr/local/lib/mvm/VERSION",
+      "the installed CLI carries a version marker")
+
+
+class CliPve(StubPve):
+    """A guest whose /usr/local/lib/mvm/VERSION we control."""
+
+    def __init__(self, version=""):
+        super().__init__()
+        self.version = version
+        self.installed = 0
+
+    def status(self, node, vmid):
+        return "running"
+
+    def run(self, argv, timeout=30, check=True, input_text=None, env=None):
+        class R:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+        out = R()
+        if "cat" in argv and argv[-1] == agent_mod.VERSION_PATH:
+            if not self.version:
+                out.returncode = 1
+                return out
+            out.stdout = self.version + "\n"
+            return out
+        return out
+
+
+from mvm import __version__ as PKG_VERSION  # noqa: E402
+
+current = CliPve(PKG_VERSION)
+check(agent_mod.ensure_cli(cfg, "pod1", db=db, pve=current) is None,
+      "a guest on the same version is left alone")
+
+stale = CliPve("0.5.0")
+installs = []
+real_install = agent_mod.install_cli
+
+
+def fake_install(cfg_, instance, *, db=None, pve=None):
+    installs.append(instance)
+    return {"instance": instance, "cli": "/usr/local/bin/mvm",
+            "config": "/etc/mvm/config.yaml", "api_url": "http://bridge:8787",
+            "version": PKG_VERSION}
+
+
+agent_mod.install_cli = fake_install
+try:
+    result = agent_mod.ensure_cli(cfg, "pod1", db=db, pve=stale)
+finally:
+    agent_mod.install_cli = real_install
+check(result is not None and result.get("was") == "0.5.0",
+      "an older guest CLI is reported as stale")
+check(installs == ["pod1"], "and gets the new one")
+check(result.get("version") == PKG_VERSION, "the result names the new version")
+
+missing = CliPve("")
+check(agent_mod.guest_cli_version(cfg, "pod1", db=db, pve=missing) == "",
+      "a guest without a marker reads as unknown")
+
 # -- the CLI/API layer reaches the same code ---------------------------------
 from mvm import api as api_mod  # noqa: E402
 

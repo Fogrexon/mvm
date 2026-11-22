@@ -28,6 +28,7 @@ import shutil
 from dataclasses import dataclass, field
 from typing import Any, Sequence
 
+from . import __version__
 from . import agent as agent_mod
 
 from . import gpu as gpu_mod
@@ -1037,6 +1038,30 @@ class Provisioner:
             self.db.record_op("session.kill", name, "ok",
                               f"ids={','.join(killed)} (instance went away)")
         return killed
+
+    def refresh_guest_cli(self) -> dict[str, Any]:
+        """Bring the bundled CLI in every running guest up to this version."""
+        updated: list[dict[str, Any]] = []
+        skipped: list[dict[str, str]] = []
+        for inst in self.db.list_instances():
+            name = str(inst.get("name") or "")
+            node = str(inst.get("node") or self.pve.local_node)
+            if not self.pve.is_local(node):
+                skipped.append({"name": name, "reason": "not on this node"})
+                continue
+            if self.pve.status(node, int(inst["vmid"])) != "running":
+                skipped.append({"name": name, "reason": "not running"})
+                continue
+            result = agent_mod.ensure_cli(self.cfg, name, db=self.db, pve=self.pve)
+            if result is None:
+                continue
+            if result.get("error"):
+                skipped.append({"name": name, "reason": str(result["error"])})
+            else:
+                updated.append({"name": name, "was": result.get("was"),
+                                "now": result.get("version") or __version__})
+        return {"updated": updated, "skipped": skipped,
+                "version": __version__}
 
     def guest_names(self) -> dict[str, str]:
         """name -> address for every running instance (pod-to-pod DNS)."""

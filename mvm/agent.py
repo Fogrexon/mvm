@@ -10,6 +10,7 @@ import os
 import subprocess
 from typing import Any, Sequence
 
+from . import __version__
 from . import tokens as tokens_mod
 from .db import Database
 from .pve import PCT, Pve
@@ -20,6 +21,10 @@ CLI_WRAPPER = """#!/bin/sh
 exec env PYTHONPATH=/usr/local/lib/mvm MVM_CONFIG=/etc/mvm/config.yaml \\
     python3 -m mvm "$@"
 """
+
+#: Written inside the guest so the control plane can tell - with one cheap
+#: ``cat`` - whether the bundled CLI matches the host's version.
+VERSION_PATH = "/usr/local/lib/mvm/VERSION"
 
 CLI_CONFIG = """# Installed by mvm.
 # This guest only talks to the control plane over the bridge; the scoped token
@@ -113,7 +118,11 @@ def _local_target(pve: Pve, db: Database, instance: str) -> int:
     if not row:
         raise AgentError(f"no such instance: {instance}")
     node = str(row.get("node") or pve.local_node)
-    pve._require_local(node, "installing agent access")
+    if not pve.is_local(node):
+        raise AgentError(
+            f"{instance} runs on {node}; its CLI can only be installed from"
+            f" that node (pct works locally)"
+        )
     return int(row["vmid"])
 
 
@@ -146,6 +155,9 @@ def install_cli(cfg: dict[str, Any], instance: str, *, db: Database | None = Non
                  "cat > /usr/local/bin/mvm"], timeout=60, input_text=CLI_WRAPPER)
         pve.run([PCT, "exec", str(vmid), "--", "chmod", "755",
                  "/usr/local/bin/mvm"], timeout=60)
+        pve.run([PCT, "exec", str(vmid), "--", "sh", "-c",
+                 f"cat > {VERSION_PATH}"], timeout=60,
+                input_text=__version__ + "\n")
         if not _guest_ok(vmid, ["python3", "-c", "import yaml"]):
             # Fresh guests ship stale apt lists, so prefer vendoring the host's
             # PyYAML (same Python minor) over a network install.
@@ -157,9 +169,11 @@ def install_cli(cfg: dict[str, Any], instance: str, *, db: Database | None = Non
             pve.run([PCT, "exec", str(vmid), "--", "bash", "-lc",
                      "apt-get update -qq && apt-get install -y -q python3-yaml"],
                     timeout=300)
-        db.record_op("token.install-cli", instance, "ok", f"api=http://{host}:{port}")
+        db.record_op("token.install-cli", instance, "ok",
+                     f"api=http://{host}:{port} version={__version__}")
         return {"instance": instance, "cli": "/usr/local/bin/mvm",
-                "config": "/etc/mvm/config.yaml", "api_url": f"http://{host}:{port}"}
+                "config": "/etc/mvm/config.yaml", "api_url": f"http://{host}:{port}",
+                "version": __version__}
     finally:
         if owns_db:
             db.close()
@@ -199,12 +213,55 @@ def install_token(cfg: dict[str, Any], instance: str, token: str, *,
         raise AgentError(f"no such instance: {instance}")
     node = str(row.get("node") or pve.local_node)
     vmid = int(row["vmid"])
-    pve._require_local(node, "installing an agent token")
+    if not pve.is_local(node):
+        raise AgentError(
+            f"{instance} runs on {node}; its token can only be installed from"
+            " that node"
+        )
     if pve.status(node, vmid) != "running":
         raise AgentError(f"instance {instance} is not running; start it first")
     written = write_credentials(cfg, instance, token, db=db, pve=pve, vmid=vmid)
     cli = install_cli(cfg, instance, db=db, pve=pve)
     return {"instance": instance, **written, "cli": cli.get("cli")}
+
+
+def guest_cli_version(cfg: dict[str, Any], instance: str, *,
+                      db: Database, pve: Pve) -> str:
+    """The CLI version installed in a guest ('' when it cannot be read)."""
+    row = db.get_instance(instance)
+    if not row:
+        return ""
+    node = str(row.get("node") or pve.local_node)
+    vmid = int(row["vmid"])
+    if not pve.is_local(node) or pve.status(node, vmid) != "running":
+        return ""
+    try:
+        result = pve.run([PCT, "exec", str(vmid), "--", "cat", VERSION_PATH],
+                         timeout=30)
+    except Exception:  # noqa: BLE001 - an unreadable guest is "unknown"
+        return ""
+    if result.returncode != 0:
+        return ""
+    return (result.stdout or "").strip()
+
+
+def ensure_cli(cfg: dict[str, Any], instance: str, *, db: Database,
+               pve: Pve) -> dict[str, Any] | None:
+    """Install the CLI when the guest has none or an older one.
+
+    Called from ``reconcile --fix`` (the 5-minute timer) and by ``deploy.sh``,
+    so a host upgrade reaches every running guest without anyone entering it.
+    """
+    current = guest_cli_version(cfg, instance, db=db, pve=pve)
+    if current == __version__:
+        return None
+    try:
+        installed = install_cli(cfg, instance, db=db, pve=pve)
+    except AgentError as exc:
+        db.record_op("token.install-cli", instance, "failed", str(exc))
+        return {"instance": instance, "error": str(exc), "was": current}
+    installed["was"] = current or "none"
+    return installed
 
 
 def provision(cfg: dict[str, Any], db: Database, instance: str, *,

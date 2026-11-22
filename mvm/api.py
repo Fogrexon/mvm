@@ -1341,11 +1341,17 @@ class Api:
         fix = self._bool(body.get("fix"), False)
         report = reconciler.run(fix=fix)
         if fix:
+            provisioner = Provisioner(self.cfg, db, pve)
             # Names are a convenience layer that must follow instance changes.
             try:
-                report["names"] = Provisioner(self.cfg, db, pve).sync_names()
+                report["names"] = provisioner.sync_names()
             except Exception as exc:  # noqa: BLE001 - never break reconcile
                 report["names"] = {"error": str(exc)}
+            # Pods carry their own copy of the CLI: keep it on this version.
+            try:
+                report["guest_cli"] = provisioner.refresh_guest_cli()
+            except Exception as exc:  # noqa: BLE001
+                report["guest_cli"] = {"error": str(exc)}
         # Remote providers are ignored unless explicitly opted in, so the local
         # reconcile keeps reporting exactly its own node by default.
         if self._bool(body.get("include_remote"), False):

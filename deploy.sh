@@ -375,6 +375,36 @@ else
     else
         dim "API not running yet (starts on --restart or at boot)"
     fi
+
+    # Pods carry their own copy of the CLI (agents run `mvm` inside them).
+    # Refresh the ones that lag behind this version, so an upgrade reaches the
+    # guests without anyone entering them.
+    if [ "$RESTART" = 1 ]; then
+        if out=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 5 \
+                 --unix-socket /run/mvm/mvm.sock http://mvm/v1/health 2>/dev/null); then
+            if [ "$out" = "200" ]; then
+                if refreshed=$(curl -sS --max-time 300 --unix-socket /run/mvm/mvm.sock \
+                        -X POST -H 'Content-Type: application/json' -d '{"fix":true}' \
+                        http://mvm/v1/reconcile 2>/dev/null); then
+                    summary=$(printf '%s' "$refreshed" | python3 -c '
+import json, sys
+data = json.load(sys.stdin)
+cli = data.get("guest_cli") or {}
+rows = cli.get("updated") or []
+print(", ".join(f"{r["name"]}: {r["was"]} -> {r["now"]}" for r in rows)
+      + (f" (skipped {len(cli.get("skipped") or [])})" if cli.get("skipped") else ""))
+' 2>/dev/null) || summary=""
+                    if [ -n "$summary" ]; then
+                        info "guest CLI refreshed: $summary"
+                    else
+                        info "guest CLI: every running pod already has $(mvm --version | awk '{print $2}')"
+                    fi
+                else
+                    warn "could not refresh the in-guest CLI (mvm reconcile --fix)"
+                fi
+            fi
+        fi
+    fi
 fi
 
 cat <<EOF
