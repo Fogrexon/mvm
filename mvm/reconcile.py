@@ -26,7 +26,7 @@ import os
 from typing import Any
 
 from .config import is_managed_name
-from .db import Database, utcnow
+from .db import Database, DbError, utcnow
 from .pve import Pve, PveError
 
 
@@ -76,6 +76,7 @@ class Reconciler:
                 "state_drift": 0,
                 "node_drift": 0,
                 "stale_gpu_leases": 0,
+                "missing_gpu_leases": 0,
                 "stale_volume_attachments": 0,
                 "missing_volume_dirs": 0,
                 "fixed": 0,
@@ -86,6 +87,7 @@ class Reconciler:
             "state_drift": [],
             "node_drift": [],
             "stale_gpu_leases": [],
+            "missing_gpu_leases": [],
             "stale_volume_attachments": [],
             "missing_volume_dirs": [],
             "port_drift": {},
@@ -234,6 +236,54 @@ class Reconciler:
                     {"action": "release_gpu_lease", "gpu_id": gpu_id}
                 )
 
+        # Missing GPU leases: a *running* instance whose row names a GPU but
+        # which holds no lease row.  That happens after a guest is started
+        # outside mvm (pct start, onboot after a reboot) or when a failed
+        # `start` gave the lease back while the guest kept running; the GPU
+        # then looks free and a second pod can be granted it.  Repairing this
+        # needs no restart - the devices are already attached to the guest.
+        for inst in instances:
+            gpu_id = str(inst.get("gpu_id") or "")
+            if not gpu_id:
+                continue
+            guest = live.get(int(inst["vmid"]))
+            if not guest or str(guest.get("status") or "") != "running":
+                continue
+            lease = self.db.get_lease(gpu_id)
+            if lease is not None and str(lease.get("instance")) == inst["name"]:
+                continue
+            entry = {
+                "name": inst["name"],
+                "vmid": int(inst["vmid"]),
+                "node": str(guest.get("node") or self._node_of(inst)),
+                "gpu_id": gpu_id,
+                "mode": str(inst.get("gpu_mode") or "exclusive"),
+                "action": "acquire lease" if fix else "would acquire lease",
+            }
+            if lease is not None:
+                # Two instances on one GPU: never resolved automatically (that
+                # would silently unlease a pod that may be using it), but it
+                # must be visible.
+                entry["action"] = "resolve conflict by hand"
+                entry["leased_to"] = str(lease.get("instance"))
+                report["missing_gpu_leases"].append(entry)
+                continue
+            report["missing_gpu_leases"].append(entry)
+            if fix:
+                try:
+                    self.db.acquire_lease(gpu_id, inst["name"], entry["mode"])
+                except DbError as exc:
+                    entry["error"] = str(exc)
+                    continue
+                self.db.record_op(
+                    "gpu.lease.acquire", gpu_id, "ok",
+                    f"instance={inst['name']} (reconcile: running without a lease)",
+                )
+                report["fixed"].append(
+                    {"action": "acquire_gpu_lease", "gpu_id": gpu_id,
+                     "instance": inst["name"]}
+                )
+
         # Stale volume attachments.
         for attachment in self.db.list_attachments():
             inst = self.db.get_instance(attachment["instance"])
@@ -294,6 +344,7 @@ class Reconciler:
                 "state_drift": len(report["state_drift"]),
                 "node_drift": len(report["node_drift"]),
                 "stale_gpu_leases": len(report["stale_gpu_leases"]),
+                "missing_gpu_leases": len(report["missing_gpu_leases"]),
                 "stale_volume_attachments": len(report["stale_volume_attachments"]),
                 "missing_volume_dirs": len(report["missing_volume_dirs"]),
                 "port_drift": len(report["port_drift"].get("missing_in_serve") or [])

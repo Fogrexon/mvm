@@ -959,6 +959,41 @@ class Provisioner:
             inst["node"] = self.default_node()
         return inst
 
+    def _ensure_gpu_lease(self, name: str, inst: dict[str, Any], *,
+                          strict: bool) -> tuple[str | None, str | None]:
+        """Make sure a *running* instance holds the lease of its GPU.
+
+        ``strict`` is for the stopped -> running path: another holder is a
+        refusal.  Without it (the guest is already running) the lease is only
+        filled in when it is free, and a conflicting holder is reported as a
+        note instead of failing a reboot.
+        """
+        gpu_id = str(inst.get("gpu_id") or "")
+        if not gpu_id:
+            return None, None
+        lease = self.db.get_lease(gpu_id)
+        if lease is not None:
+            if str(lease.get("instance")) == name:
+                return gpu_id, None
+            note = (f"GPU {gpu_id} is leased to {lease['instance']} (since"
+                    f" {lease.get('acquired_at')}) while {name} is running it too;"
+                    " fix the double booking by hand")
+            if strict:
+                raise ProvisionError(f"cannot start {name}: {note}")
+            self.db.record_op("gpu.lease.conflict", gpu_id, "conflict",
+                              f"instance={name} {note}")
+            return gpu_id, note
+        try:
+            self.db.acquire_lease(gpu_id, name,
+                                  str(inst.get("gpu_mode") or "exclusive"))
+        except DbError as exc:
+            if strict:
+                raise ProvisionError(f"cannot start {name}: {exc}") from exc
+            return gpu_id, str(exc)
+        self.db.record_op("gpu.lease.acquire", gpu_id, "ok",
+                          f"instance={name} (the lease was missing)")
+        return gpu_id, None
+
     def _reacquire_gpu_lease(self, name: str, inst: dict[str, Any]) -> str | None:
         """Take back the GPU lease that ``stop()`` released.
 
@@ -991,16 +1026,36 @@ class Provisioner:
     def start(self, name: str) -> dict[str, Any]:
         inst = self._owned(name)
         node, vmid = str(inst["node"]), int(inst["vmid"])
+        if self.pve.status(node, vmid) == "running":
+            # Idempotent: `start` on a running guest used to make pct fail and
+            # then hand the GPU lease back, leaving a running pod on an
+            # unleased GPU (another pod could then be granted the same GPU).
+            gpu_id, note = self._ensure_gpu_lease(name, inst, strict=False)
+            self.db.update_instance_state(name, "running")
+            self.db.record_op("instance.start", name, "ok",
+                              f"vmid={vmid} node={node} (already running)"
+                              + (f"; {note}" if note else ""))
+            return {"name": name, "vmid": vmid, "node": node, "state": "running",
+                    "gpu_id": gpu_id, "already_running": True,
+                    "warning": note, "agent": None}
         gpu_id = self._reacquire_gpu_lease(name, inst)
         try:
             self.pve.start(node, vmid)
         except PveError as exc:
             if gpu_id:
-                self.db.release_lease(gpu_id)
-                self.db.record_op(
-                    "gpu.lease.release", gpu_id, "ok",
-                    f"instance={name} (start failed, lease given back)",
-                )
+                # Only give the lease back when the guest really is not up:
+                # a failed pct call on a running guest must not unlease it.
+                if self.pve.status(node, vmid) == "running":
+                    self.db.record_op(
+                        "gpu.lease.keep", gpu_id, "ok",
+                        f"instance={name} (start reported {exc}, guest is running)",
+                    )
+                else:
+                    self.db.release_lease(gpu_id)
+                    self.db.record_op(
+                        "gpu.lease.release", gpu_id, "ok",
+                        f"instance={name} (start failed, lease given back)",
+                    )
             self.db.record_op("instance.start", name, "failed", f"node={node} {exc}")
             raise ProvisionError(f"failed to start {name}: {exc}") from exc
         self.db.update_instance_state(name, "running")
@@ -1036,6 +1091,9 @@ class Provisioner:
     def restart(self, name: str) -> dict[str, Any]:
         inst = self._owned(name)
         node, vmid = str(inst["node"]), int(inst["vmid"])
+        # A reboot keeps the container and its GPU devices, so the lease must
+        # stay (or come back if it went missing): re-check it before rebooting.
+        gpu_id, note = self._ensure_gpu_lease(name, inst, strict=False)
         try:
             self.pve.reboot(node, vmid)
         except PveError as exc:
@@ -1043,7 +1101,8 @@ class Provisioner:
             raise ProvisionError(f"failed to restart {name}: {exc}") from exc
         self.db.update_instance_state(name, "running")
         self.db.record_op("instance.restart", name, "ok", f"vmid={vmid} node={node}")
-        return {"name": name, "vmid": vmid, "node": node, "state": "running"}
+        return {"name": name, "vmid": vmid, "node": node, "state": "running",
+                "gpu_id": gpu_id, "warning": note}
 
     # -- guest resolution (managed + infra) ---------------------------
     def resolve_guest(self, reference: str) -> dict[str, Any]:

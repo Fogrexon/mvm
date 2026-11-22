@@ -99,6 +99,9 @@ jobs:
       - name: Federation smoke test
         run: sh tests/providers_smoke.sh
 
+      - name: GPU lease drift (running pod, missing lease)
+        run: sh tests/gpu_lease_smoke.sh
+
       - name: deploy.sh is valid shell
         run: |
           set -eu

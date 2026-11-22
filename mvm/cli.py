@@ -1741,6 +1741,7 @@ def cmd_reconcile(cfg: dict[str, Any], args: argparse.Namespace) -> int:
             ("State drift", report.get("state_drift") or []),
             ("Node drift", report.get("node_drift") or []),
             ("Stale GPU leases", report.get("stale_gpu_leases") or []),
+            ("Running on a GPU with no lease", report.get("missing_gpu_leases") or []),
             ("Stale volume attachments", report.get("stale_volume_attachments") or []),
             ("Missing volume directories", report.get("missing_volume_dirs") or []),
         ]
