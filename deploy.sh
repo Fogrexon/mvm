@@ -153,6 +153,7 @@ if [ "$RSYNC" = 1 ]; then
         --exclude=/.git/ --exclude=/__pycache__/ --exclude='*.pyc' \
         --exclude=/build/ --exclude=/dist/ --exclude='*.egg-info/' \
         --exclude='*.bak-*' --exclude=/tests/ --exclude=/.github/ \
+        --exclude=/dev/ \
         "$HERE"/ "$MVM_HOME"/
 else
     run_sh_copy() {
@@ -162,7 +163,8 @@ else
             ( cd "$HERE" && tar -cf - \
                 --exclude=.git --exclude=__pycache__ --exclude=build \
                 --exclude=dist --exclude='*.egg-info' --exclude='*.bak-*' \
-                --exclude=config.yaml --exclude=tests --exclude=.github . ) \
+                --exclude=config.yaml --exclude=tests --exclude=.github \
+                --exclude=dev . ) \
                 | tar -xf - -C "$MVM_HOME"
         fi
     }

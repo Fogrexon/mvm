@@ -1,0 +1,144 @@
+#!/usr/bin/env bash
+# push2pod -- copy a directory into a running mvm pod over ssh + rsync.
+#
+# Interim standard until `mvm cp` lands (0.8.1). Rationale and the long form of
+# this procedure: contrib/README.md.
+#
+#   push2pod POD SRC [DEST]        # DEST defaults to ~/incoming/<basename SRC>
+#
+# The pod only needs: sshd (the mvm base image has it), an account that may log
+# in by public key, rsync. Everything else is done from here:
+#   1. the key is created on first use (~/.ssh/id_ed25519_push2pod)
+#   2. the public key is installed into the guest through `mvm exec`
+#   3. the directory is copied with rsync over ssh
+#   4. every file's md5 is compared on both ends (unless --no-verify)
+set -euo pipefail
+
+PROG=push2pod
+die() { printf '%s: %s\n' "$PROG" "$*" >&2; exit 1; }
+say() { printf '%s: %s\n' "$PROG" "$*" >&2; }
+
+usage() {
+    cat <<'EOF'
+usage: push2pod [options] POD SRC [DEST]
+
+  POD            running mvm instance name
+  SRC            local directory to copy (its contents, not the directory)
+  DEST           destination directory, default ~/incoming/<basename SRC>.
+                 Relative paths are relative to the ssh account's home.
+
+options:
+  -u, --user U   ssh account in the guest (default: fogrex)
+  -k, --key F    private key (default: $MVM_PUSH_KEY or ~/.ssh/id_ed25519_push2pod)
+  -i, --ip A     guest address; only needed when it cannot be discovered
+      --delete   delete files at DEST that are not in SRC
+      --no-verify  skip the md5 comparison
+  -n, --dry-run  show what rsync would do
+  -h, --help     this text
+EOF
+}
+
+pod=""; src=""; dest=""
+user="fogrex"
+key="${MVM_PUSH_KEY:-$HOME/.ssh/id_ed25519_push2pod}"
+key_given=0
+ip=""
+delete=0
+verify=1
+dry_run=0
+rsync_flags=(-a)
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -u|--user)    user="${2:?--user needs a value}"; shift 2 ;;
+        -k|--key)     key="${2:?--key needs a value}"; key_given=1; shift 2 ;;
+        -i|--ip)      ip="${2:?--ip needs a value}"; shift 2 ;;
+        --delete)     delete=1; shift ;;
+        --no-verify)  verify=0; shift ;;
+        -n|--dry-run) dry_run=1; shift ;;
+        -h|--help)    usage; exit 0 ;;
+        --)           shift; break ;;
+        -*)           die "unknown option: $1 (try --help)" ;;
+        *)            break ;;
+    esac
+done
+
+pod="${1:-}"; src="${2:-}"; dest="${3:-}"
+[ -n "$pod" ] && [ -n "$src" ] || { usage >&2; exit 2; }
+[ -d "$src" ] || die "$src is not a directory"
+command -v mvm  >/dev/null || die "mvm not on PATH"
+command -v rsync >/dev/null || die "rsync not on PATH (apt-get install rsync)"
+command -v ssh  >/dev/null || die "ssh not on PATH"
+
+src=$(cd "$src" && pwd)
+[ -n "$dest" ] || dest="incoming/$(basename "$src")"
+[ "$delete" = 1 ] && rsync_flags+=(--delete)
+[ "$dry_run" = 1 ] && rsync_flags+=(--dry-run)
+
+# -- 1. key ---------------------------------------------------------------
+if [ ! -f "$key" ]; then
+    [ "$key_given" = 1 ] && die "private key not found: $key"
+    say "creating $key"
+    mkdir -p "$(dirname "$key")"
+    chmod 700 "$(dirname "$key")"
+    ssh-keygen -q -t ed25519 -N '' -C "push2pod@$(hostname)" -f "$key"
+fi
+pub=$(cat "$key.pub" 2>/dev/null || true)
+[ -n "$pub" ] || pub=$(ssh-keygen -y -f "$key")
+authorized_line="${pub} push2pod@$(hostname)"
+
+# -- 2. guest address -----------------------------------------------------
+if [ -z "$ip" ]; then
+    ip=$(mvm exec "$pod" -- sh -c \
+        "ip -4 -o addr show dev eth0 2>/dev/null | awk '{print \$4}' | cut -d/ -f1 | head -1" \
+        2>/dev/null | tr -d '\r' | tail -1)
+fi
+[ -n "$ip" ] || die "cannot discover the guest address of $pod; pass --ip ADDR"
+
+# -- 3. install the public key + make sure sshd is up ----------------------
+say "preparing $pod ($ip) as $user"
+mvm exec "$pod" -- sh -c "
+set -e
+u='$user'
+line='$authorized_line'
+home=\$(getent passwd \"\$u\" | cut -d: -f6)
+[ -n \"\$home\" ] || { echo 'no such account: '\"\$u\" >&2; exit 3; }
+mkdir -p \"\$home/.ssh\"
+chmod 700 \"\$home/.ssh\"
+touch \"\$home/.ssh/authorized_keys\"
+grep -qxF \"\$line\" \"\$home/.ssh/authorized_keys\" || printf '%s\n' \"\$line\" >> \"\$home/.ssh/authorized_keys\"
+chmod 600 \"\$home/.ssh/authorized_keys\"
+chown -R \"\$u\" \"\$home/.ssh\" 2>/dev/null || true
+systemctl is-active --quiet ssh 2>/dev/null || systemctl start ssh
+" >/dev/null || die "cannot install the key in $pod (mvm exec failed)"
+
+# -- 4. copy --------------------------------------------------------------
+ssh_opts=(-i "$key" -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new
+          -o "UserKnownHostsFile=$HOME/.ssh/known_hosts_push2pod"
+          -o ConnectTimeout=10 -o BatchMode=yes)
+
+# rsync creates DEST but not its parents: make it first, over the same ssh.
+ssh "${ssh_opts[@]}" "$user@$ip" "mkdir -p $(printf '%q' "$dest")" \
+    || die "cannot create $dest in $pod"
+
+rsync -e "ssh ${ssh_opts[*]}" "${rsync_flags[@]}" "$src"/ "$user@$ip:$dest"/
+
+[ "$dry_run" = 1 ] && { say "dry run: nothing written"; exit 0; }
+
+# -- 5. verify ------------------------------------------------------------
+if [ "$verify" = 1 ]; then
+    local_list=$(cd "$src" && find . -type f -print0 | LC_ALL=C sort -z \
+                 | xargs -0 -r md5sum | LC_ALL=C sort -k2)
+    remote_list=$(ssh "${ssh_opts[@]}" "$user@$ip" \
+        "cd $(printf '%q' "$dest") && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r md5sum | LC_ALL=C sort -k2") \
+        || die "cannot read back $dest for verification"
+    if [ "$local_list" != "$remote_list" ]; then
+        printf '%s\n' "--- local" "$local_list" "--- remote" "$remote_list" >&2
+        die "md5 mismatch between $src and $pod:$dest"
+    fi
+    files=$(printf '%s\n' "$remote_list" | grep -c . || true)
+    bytes=$(ssh "${ssh_opts[@]}" "$user@$ip" "cd $(printf '%q' "$dest") && du -sb . | cut -f1")
+    say "ok: $files files, $bytes bytes, md5 identical"
+else
+    say "copied (verification skipped)"
+fi

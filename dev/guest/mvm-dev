@@ -1,0 +1,16 @@
+#!/bin/sh
+# Run the checkout in /workspace/src as the mvm CLI.
+#
+# Everything goes through the host control plane, exactly like the release CLI
+# (`mvm`), but the code is the version being edited here - so API/client
+# changes can be tried against the live node without deploying first:
+#
+#   mvm-dev ls
+#   mvm-dev create scratch --profile lightweight --volume ...
+#   mvm-dev inspect scratch
+#   mvm-dev destroy scratch
+#
+# The token in /etc/mvm/agent-token limits this container to itself and the
+# children it creates.
+exec env PYTHONPATH=/workspace/src MVM_CONFIG=/etc/mvm/config.yaml \
+    python3 -m mvm "$@"

@@ -1,6 +1,6 @@
 # mvm — managed virtual environment control plane
 
-`mvm` (v0.7.1) manages unprivileged LXC containers across a Proxmox VE cluster,
+`mvm` (v0.8.0) manages unprivileged LXC containers across a Proxmox VE cluster,
 and **Cua Spaces**: a Space is one LXC, created and driven by the Cua Spaces
 runtime through a JSON provider (see [Cua Spaces](#cua-spaces)).
 It owns the full lifecycle (`create / start / stop / restart / destroy`), node
@@ -41,6 +41,8 @@ config files.
 ├── config.yaml               symlink -> config.example.yaml (reference only)
 ├── packaging/                systemd units (installed to /etc/systemd/system/)
 ├── tests/                    smoke scripts (bash, run against a live node)
+├── dev/                      the mvm development container (host + guest
+│                             helpers); never installed to /opt/mvm
 ├── bin/mvm                   CLI wrapper (installed to /usr/local/bin/mvm)
 ├── web -> mvm/web            panel assets, kept inside the package so a
 │                             `pip install` from GitHub serves them too
@@ -134,7 +136,7 @@ with mvm.Database.open(cfg["db_path"]) as db:   # ~/.local/share/mvm/mvm.db
 Pin a revision if you want reproducibility:
 
 ```bash
-pip install "git+https://github.com/Fogrexon/mvm.git@v0.7.1"
+pip install "git+https://github.com/Fogrexon/mvm.git@v0.8.0"
 ```
 
 Anything that actually mutates the cluster still has to run on a node (it shells
@@ -209,16 +211,16 @@ whether placement will use it.
 ```sql
 instances(name PK, vmid UNIQUE, profile, template, gpu_id, gpu_mode,
           created_at, state, tags, node)
-volumes(name PK, path, size_hint, created_at, node)
+volumes(name PK, path, created_at, node)
 volume_attachments(volume, instance, mount_path, PRIMARY KEY(volume, instance))
 gpu_leases(gpu_id PK, instance, mode, acquired_at)
 operations(id PK, ts, action, target, result, detail)
 ```
 
 Older databases are migrated in place: `node` columns are added and existing
-rows are backfilled with the configured/only node on first use. GPU lease ids are
-`<node>:<gpu-id>` (e.g. `pve1:nvidia-gpu0`); pre-multi-node leases are
-prefixed automatically.
+rows are backfilled with the configured/only node on first use, and the columns
+of removed features are dropped. GPU lease ids are `<node>:<gpu-id>` (e.g.
+`pve1:nvidia-gpu0`); pre-multi-node leases are prefixed automatically.
 
 ## Security invariants
 
@@ -418,7 +420,7 @@ Responses are JSON; errors use a non-200 status and `{"error": "..."}`.
 | POST | `/v1/instances/{name}/stop` | stop |
 | POST | `/v1/instances/{name}/restart` | restart |
 | POST | `/v1/instances/{name}/exec` | exec in a managed instance |
-| POST | `/v1/volumes` | create volume (size is metadata only) |
+| POST | `/v1/volumes` | create volume |
 | GET | `/v1/volumes` | list volumes |
 | GET | `/v1/volumes/{name}` | inspect volume (source, usage, attachments) |
 | DELETE | `/v1/volumes/{name}` | remove (`?force=true`, `?keep_directory=true`) |
@@ -446,6 +448,22 @@ Responses are JSON; errors use a non-200 status and `{"error": "..."}`.
 | GET | `/v1/spaces/{name}/endpoints` | `{"host":"...","ports":{"3211":3211}}` |
 | GET | `/v1/spaces/images` | image cache (template containers) |
 | POST | `/v1/spaces/images` | build an OCI image into a template (`{"reference":"..."}`) |
+
+Both exec routes (`/v1/exec` and `/v1/instances/{name}/exec`) accept one
+additive field: `stdin_b64`, the base64-encoded bytes for the guest command's
+stdin. Omit it and the request, response and behaviour are identical to 0.7.1;
+invalid base64 returns `400`. The bytes are buffered in memory before the call
+and handed to `pct exec` unchanged.
+
+`api.max_stdin_bytes` (default `8388608`) caps the **decoded stdin payload**
+on **these two exec routes only**; the HTTP body allowance is derived from it
+internally (`ceil(limit * 4/3)` plus a small JSON margin), so the configured
+number always means payload bytes. The general `api.max_body_bytes` (default
+`1048576`) is unchanged for every other route. Exec stdout/stderr remain text
+responses in 0.8.0: with
+`--stdin`, binary stdout is decoded with replacement characters and is not
+guaranteed. Byte-exact two-way transfer arrives with `mvm cp` in 0.8.1; until
+then `contrib/push2pod` remains the way to put a file into a guest.
 
 Examples (as a member of the `mvm` group, no token):
 
@@ -612,7 +630,7 @@ Options below are the long form; `--help` on any action shows the same list.
 | `start` / `stop` / `restart NAME` | — |
 | `destroy NAME` | `--dry-run`, `--force` (purge disks and options) |
 | `enter [GUEST]` / `shell` | `--dry-run` (attaches to the instance's live session) |
-| `exec GUEST -- CMD...` | `--timeout SECONDS`, `-t`/`--tty` |
+| `exec GUEST -- CMD...` | `--timeout SECONDS`, `--stdin`, `-t`/`--tty` (`--stdin` and `--tty` are exclusive) |
 | `session new INSTANCE [-- CMD...]` | `--attach` |
 | `session ls` / `attach ID` / `kill ID` | `attach --dry-run` |
 | `logs GUEST` | `--lines N` |
@@ -620,8 +638,8 @@ Options below are the long form; `--help` on any action shows the same list.
 | `gpu list` | — (shows every holder: `LEASED_TO` is a list) |
 | `gpu mode INSTANCE {shared,exclusive}` | switch one instance's lease mode |
 | `providers` | `--probe` |
-| `volume create NAME` | `--size-hint 100G` (metadata only) |
-| `volume adopt PATH` | `--name`, `--size-hint` |
+| `volume create NAME` | — |
+| `volume adopt PATH` | `--name` |
 | `volume attach NAME [INSTANCE]` | `--path`, `--shared`, `--no-restart` |
 | `volume detach NAME [INSTANCE]` | `--no-restart` |
 | `volume ls` / `volume inspect NAME` | — |
@@ -649,6 +667,20 @@ Options below are the long form; `--help` on any action shows the same list.
 `--dry-run` on `create`/`destroy`/`prune`/`space create` prints the exact argv it
 would run, including the selected node, placement score, skipped nodes with
 reasons and the GPU allowlist when applicable.
+
+`mvm exec POD -- CMD` runs one command and returns its text stdout/stderr, with
+no ssh and no guest key. `--stdin` reads this process's stdin **bytes** and
+passes them to the guest command:
+
+```sh
+mvm exec POD --stdin -- md5sum < 1MB.bin
+```
+
+The payload is buffered in memory and sent as one base64 field in the exec
+request. `--stdin` and `-t`/`--tty` are mutually exclusive: with a terminal the
+tty is the command's input instead. Without `--stdin`, exec behaves exactly as
+in 0.7.1. Exec stdout/stderr stay text responses in 0.8.0, so binary stdout is
+not guaranteed; byte-exact two-way transfer arrives with `mvm cp` in 0.8.1.
 
 ### GPU sharing
 
@@ -686,9 +718,9 @@ mvm gpu mode cast1 exclusive  # refused while llm1 still shares it
   reporting `restarted: true`. If the start fails, the config change is rolled
   back, the container is started again, and the command fails loudly with both
   errors. `--no-restart` refuses instead of cycling a running container.
-* Volume sizes are metadata only; enforce quotas with filesystem/storage
-  policy. `volume inspect` shows the source directory, node, on-disk usage and
-  free space.
+* There is no per-volume quota: a volume is a plain host directory, so the only
+  limit is the filesystem it sits on. `volume inspect` shows the source
+  directory, node, on-disk usage and free space.
 
 ## Agent tokens (letting a container drive other containers)
 
@@ -1285,6 +1317,24 @@ sudo systemctl status mvm-api
 sudo systemctl restart mvm-api
 sudo journalctl -u mvm-api -f
 ```
+
+## Development container
+
+For working on mvm itself there is an optional container in `dev/`: an
+unprivileged pod with the checkout in a persistent volume that can install
+that checkout on the node with `mvm-dev-deploy` (which runs `deploy.sh
+--restart` through a small root agent, `mvm-dev-deployd`).
+
+```bash
+sudo dev/host/setup.sh          # create or repair the mvm-dev container
+sudo mvm enter mvm-dev          # shell inside
+cd /workspace/src
+mvm-dev-check                   # CI gates that do not need Proxmox
+mvm-dev-deploy                  # install this checkout + restart services
+```
+
+See [dev/README.md](dev/README.md) for the layout, the token scope and the
+security trade-off (why the guest is unprivileged and what the agent can do).
 
 ## Operational notes
 

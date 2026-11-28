@@ -1314,9 +1314,15 @@ class Provisioner:
             "state": str(guest.get("status") or "unknown"),
         }
 
-    def exec(self, reference: str, command: Sequence[str], *, timeout: int = 120) -> dict[str, Any]:
+    def exec(self, reference: str, command: Sequence[str], *, timeout: int = 120,
+             stdin: bytes | None = None) -> dict[str, Any]:
         guest = self.resolve_guest(reference)
-        result = self.pve.exec(guest["node"], guest["vmid"], command, timeout=timeout)
+        if stdin is None:
+            result = self.pve.exec(guest["node"], guest["vmid"], command,
+                                   timeout=timeout)
+        else:
+            result = self.pve.exec(guest["node"], guest["vmid"], command,
+                                   timeout=timeout, stdin=stdin)
         label = f"{guest['name'] or guest['vmid']}@{guest['node']}"
         self.db.record_op(
             "guest.exec",

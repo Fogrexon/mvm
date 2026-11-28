@@ -5,8 +5,8 @@ truth for ownership (which guests mvm may destroy), GPU leases and volume
 attachments.  Every mutating operation is appended to ``operations``.
 
 Multi-node: instances and volumes carry the node they live on.  Older databases
-are migrated in place (``ALTER TABLE ... ADD COLUMN``) and existing rows are
-backfilled with the configured/only node by the provisioner.
+are migrated in place (``ALTER TABLE ... ADD COLUMN`` / ``DROP COLUMN``) and
+existing rows are backfilled with the configured/only node by the provisioner.
 """
 
 from __future__ import annotations
@@ -34,7 +34,6 @@ CREATE TABLE IF NOT EXISTS instances (
 CREATE TABLE IF NOT EXISTS volumes (
     name       TEXT PRIMARY KEY,
     path       TEXT NOT NULL,
-    size_hint  TEXT,
     created_at TEXT NOT NULL,
     node       TEXT NOT NULL DEFAULT ''
 );
@@ -176,6 +175,15 @@ MIGRATIONS = (
     ("api_tokens", "parent_token", "INTEGER NOT NULL DEFAULT 0"),
 )
 
+# Columns dropped from the schema after their feature went away.  Dropping is
+# best effort: SQLite only learned ``DROP COLUMN`` in 3.35, and an older engine
+# simply leaves the column behind where nothing reads or writes it anymore.
+RETIRED_COLUMNS = (
+    # size_hint was free-form metadata only; a volume is a plain host directory,
+    # so no block is ever reserved for it and no size could be enforced.
+    ("volumes", "size_hint"),
+)
+
 
 def utcnow() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
@@ -218,6 +226,17 @@ class Database:
                 self.conn.execute(
                     f"ALTER TABLE {table} ADD COLUMN {column} {definition}"
                 )
+        for table, column in RETIRED_COLUMNS:
+            existing = {
+                row["name"]
+                for row in self.conn.execute(f"PRAGMA table_info({table})")
+            }
+            if column not in existing:
+                continue
+            try:
+                self.conn.execute(f"ALTER TABLE {table} DROP COLUMN {column}")
+            except sqlite3.OperationalError:
+                pass
 
     def _migrate_gpu_leases(self) -> None:
         """Rebuild gpu_leases when it still has ``gpu_id`` as the only key.
@@ -480,13 +499,13 @@ class Database:
         cur = self.conn.execute("SELECT * FROM volumes ORDER BY name")
         return [dict(row) for row in cur.fetchall()]
 
-    def insert_volume(self, *, name: str, path: str, size_hint: str, node: str) -> None:
+    def insert_volume(self, *, name: str, path: str, node: str) -> None:
         if self.get_volume(name):
             raise DbError(f"volume already exists: {name}")
         with self.transaction() as conn:
             conn.execute(
-                "INSERT INTO volumes(name, path, size_hint, created_at, node) VALUES (?,?,?,?,?)",
-                (name, path, size_hint, utcnow(), node),
+                "INSERT INTO volumes(name, path, created_at, node) VALUES (?,?,?,?)",
+                (name, path, utcnow(), node),
             )
 
     def delete_volume(self, name: str) -> None:

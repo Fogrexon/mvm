@@ -146,7 +146,7 @@ regardless of prefix.
   stop / restart / destroy (destroy needs the name typed) and a "shell" action
   that reveals `mvm enter <name>` with a copy button. Filter by state and free
   text.
-* **Volumes** — a rack view: each blade shows the host path, size hint, node,
+* **Volumes** — a rack view: each blade shows the host path, node,
   `shared` badge, and its attachments (possibly several) inline. Attach (instance
   + mount path, default `/workspace`, optional shared), detach, adopt an existing
   directory, create a volume, and expand a blade for lazily fetched disk usage /

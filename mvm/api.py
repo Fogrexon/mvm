@@ -410,6 +410,28 @@ class Api:
         )
 
     # -- helpers -------------------------------------------------------
+    def _stdin_limit(self) -> int:
+        """Cap on the *decoded* stdin payload, not on the base64 body text."""
+        value = (self.cfg.get("api") or {}).get("max_stdin_bytes",
+                                               8 * 1024 * 1024)
+        return int(value)
+
+    def _stdin_bytes(self, body: dict[str, Any]) -> bytes | None:
+        """Decode the additive ``stdin_b64`` field; absent means 0.7.1 behaviour."""
+        value = body.get("stdin_b64")
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ApiError(400, "stdin_b64 must be a base64 string")
+        try:
+            raw = base64.b64decode(value, validate=True)
+        except ValueError as exc:
+            raise ApiError(400, "stdin_b64 is not valid base64") from exc
+        limit = self._stdin_limit()
+        if len(raw) > limit:
+            raise ApiError(413, f"stdin payload too large (limit {limit})")
+        return raw
+
     @staticmethod
     def _require(body: dict[str, Any], key: str) -> Any:
         if key not in body or body[key] in (None, ""):
@@ -588,8 +610,13 @@ class Api:
             argv = [str(part) for part in command]
         else:
             raise ApiError(400, "body must contain 'command' as a list or string")
+        stdin = self._stdin_bytes(body)
+        if stdin is None:
+            return 200, provisioner.exec(
+                reference, argv, timeout=int(body.get("timeout", 120))
+            )
         return 200, provisioner.exec(
-            reference, argv, timeout=int(body.get("timeout", 120))
+            reference, argv, timeout=int(body.get("timeout", 120)), stdin=stdin
         )
 
     def guest_logs(
@@ -943,15 +970,21 @@ class Api:
             argv = [str(part) for part in command]
         else:
             raise ApiError(400, "body must contain 'command' as a list or string")
+        stdin = self._stdin_bytes(body)
+        if stdin is None:
+            return 200, provisioner.exec(
+                params["name"], argv, timeout=int(body.get("timeout", 120))
+            )
         return 200, provisioner.exec(
-            params["name"], argv, timeout=int(body.get("timeout", 120))
+            params["name"], argv, timeout=int(body.get("timeout", 120)),
+            stdin=stdin,
         )
 
     def volume_create(
         self, *, volumes: Volumes, body: dict[str, Any], **_kwargs: Any
     ) -> tuple[int, dict[str, Any]]:
         name = str(self._require(body, "name"))
-        return 200, volumes.create(name, str(body.get("size_hint") or ""))
+        return 200, volumes.create(name)
 
     def volume_adopt(
         self, *, volumes: Volumes, body: dict[str, Any], **_kwargs: Any
@@ -960,7 +993,6 @@ class Api:
         return 200, volumes.adopt(
             source,
             name=str(body.get("name") or ""),
-            size_hint=str(body.get("size_hint") or ""),
         )
 
     def volumes_list(self, *, volumes: Volumes, **_kwargs: Any) -> tuple[int, dict[str, Any]]:
@@ -1455,6 +1487,8 @@ def make_handler(api: Api) -> type[BaseHTTPRequestHandler]:
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(data)))
+            if status == 413:
+                self.send_header("Connection", "close")
             self.end_headers()
             try:
                 self.wfile.write(data)
@@ -1473,13 +1507,22 @@ def make_handler(api: Api) -> type[BaseHTTPRequestHandler]:
                 return ""
             return header[len(prefix):].strip()
 
-        def _read_body(self) -> dict[str, Any]:
+        def _read_body(self, limit: int | None = None) -> dict[str, Any]:
             try:
                 length = int(self.headers.get("Content-Length") or 0)
             except ValueError as exc:
                 raise ApiError(400, "invalid Content-Length") from exc
-            if length > self.max_body:
-                raise ApiError(413, f"request body too large (limit {self.max_body})")
+            cap = self.max_body if limit is None else max(self.max_body, limit)
+            if length > cap:
+                # Drain the body before replying.  Closing the socket while the
+                # client is still writing turns our 413 into a bare Broken pipe.
+                remaining = length
+                while remaining > 0:
+                    chunk = self.rfile.read(min(65536, remaining))
+                    if not chunk:
+                        break
+                    remaining -= len(chunk)
+                raise ApiError(413, f"request body too large (limit {cap})")
             raw = self.rfile.read(length) if length else b""
             if not raw:
                 return {}
@@ -1499,7 +1542,16 @@ def make_handler(api: Api) -> type[BaseHTTPRequestHandler]:
                 parsed = urlparse(self.path)
                 path = parsed.path.rstrip("/") or "/"
                 query = parse_qs(parsed.query)
-                body = self._read_body() if method in {"POST", "PUT", "PATCH"} else {}
+                body_cap = None
+                if method == "POST" and (path == "/v1/exec" or
+                                         re.fullmatch(r"/v1/instances/[^/]+/exec", path)):
+                    # max_stdin_bytes counts decoded bytes; base64 expands them
+                    # by 4/3, plus a small margin for the JSON envelope.  The
+                    # handler still checks the decoded length itself.
+                    payload_limit = api._stdin_limit()
+                    body_cap = ((payload_limit + 2) // 3) * 4 + 4096
+                body = (self._read_body(body_cap)
+                        if method in {"POST", "PUT", "PATCH"} else {})
                 peer = self._peer()
                 if method == "POST" and path == "/v1/console" and peer is not None:
                     self._console(peer, body)

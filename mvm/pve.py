@@ -55,6 +55,11 @@ class PveError(RuntimeError):
         }
 
 
+def _decode_output(value: bytes | None) -> str:
+    """Keep exec responses text-shaped; binary I/O is handled by ``mvm cp``."""
+    return (value or b"").decode("utf-8", errors="replace")
+
+
 def _resolve(binary: str, candidates: Iterable[str]) -> str:
     for candidate in candidates:
         if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
@@ -134,6 +139,46 @@ class Pve:
                 returncode=proc.returncode,
                 stdout=proc.stdout,
                 stderr=proc.stderr,
+            )
+        return proc
+
+    def run_bytes(
+        self,
+        argv: Sequence[str],
+        *,
+        check: bool = True,
+        timeout: int | None = None,
+        input_bytes: bytes | None = None,
+    ) -> subprocess.CompletedProcess[bytes]:
+        """Byte-oriented sibling of :meth:`run`; the only path that feeds raw
+        bytes to a child.  ``run`` keeps its ``text=True`` contract unchanged.
+        """
+        cmd = self._wrap(argv)
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=False,
+                timeout=timeout or self.timeout,
+                input=input_bytes,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise PveError(
+                f"command timed out after {timeout or self.timeout}s: {shell_join(cmd)}",
+                argv=cmd,
+            ) from exc
+        except FileNotFoundError as exc:
+            raise PveError(f"command not found: {cmd[0]}", argv=cmd) from exc
+        if check and proc.returncode != 0:
+            stdout = _decode_output(proc.stdout)
+            stderr = _decode_output(proc.stderr)
+            detail = (stderr or stdout).strip()
+            raise PveError(
+                f"command failed ({proc.returncode}): {shell_join(cmd)}: {detail}",
+                argv=cmd,
+                returncode=proc.returncode,
+                stdout=stdout,
+                stderr=stderr,
             )
         return proc
 
@@ -607,18 +652,27 @@ class Pve:
             )
 
     def exec(self, node: str, vmid: int, command: Sequence[str], *,
-             timeout: int = 120) -> dict[str, Any]:
+             timeout: int = 120, stdin: bytes | None = None) -> dict[str, Any]:
         self._require_local(node, "pct exec")
         argv = [PCT, "exec", str(int(vmid)), "--", *[str(part) for part in command]]
-        proc = self.run(argv, check=False, timeout=timeout)
+        if stdin is None:
+            # 0.7.1 behaviour, byte-for-byte: keep the existing text path.
+            proc = self.run(argv, check=False, timeout=timeout)
+            returncode, stdout, stderr = proc.returncode, proc.stdout, proc.stderr
+        else:
+            raw = self.run_bytes(argv, check=False, timeout=timeout,
+                                 input_bytes=stdin)
+            returncode = raw.returncode
+            stdout = _decode_output(raw.stdout)
+            stderr = _decode_output(raw.stderr)
         return {
             "vmid": int(vmid),
             "node": node,
             "argv": [str(part) for part in command],
-            "returncode": proc.returncode,
-            "stdout": proc.stdout,
-            "stderr": proc.stderr,
-            "success": proc.returncode == 0,
+            "returncode": returncode,
+            "stdout": stdout,
+            "stderr": stderr,
+            "success": returncode == 0,
         }
 
     def enter(self, node: str, vmid: int) -> int:

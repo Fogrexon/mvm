@@ -145,7 +145,6 @@ function renderDetail(detail, volume, extra) {
 
   group("Host path", volume.path || "—", true);
   group("Node", volume.node || "—");
-  group("Size hint", volume.size_hint || "not recorded");
   group("Created", volume.created_at ? relTime(volume.created_at) : "—");
   if (extra) {
     if (Number.isFinite(extra.disk_usage_bytes)) {
@@ -406,11 +405,6 @@ export const volumesView = {
       name: "name",
       attrs: { placeholder: "optional (derived from the path)", spellcheck: "false", autocomplete: "off" },
     });
-    const sizeHint = el("input", {
-      class: "input",
-      name: "size_hint",
-      attrs: { placeholder: "optional, e.g. 500G", spellcheck: "false", autocomplete: "off" },
-    });
 
     openFormModal({
       title: "Adopt a directory",
@@ -418,7 +412,6 @@ export const volumesView = {
       fields: [
         field("Source directory", source, "Absolute path on the Proxmox node"),
         field("Volume name", name),
-        field("Size hint", sizeHint, "Free-form, shown in the panel only"),
       ],
       submitLabel: "Adopt",
       async onSubmit(form) {
@@ -429,7 +422,6 @@ export const volumesView = {
           {
             source: sourcePath,
             name: fieldValue(form, "name") || undefined,
-            size_hint: fieldValue(form, "size_hint") || undefined,
           },
           { timeout: 120000 },
         );
@@ -448,19 +440,11 @@ export const volumesView = {
       name: "name",
       attrs: { placeholder: "e.g. datasets", spellcheck: "false", autocomplete: "off" },
     });
-    const sizeHint = el("input", {
-      class: "input",
-      name: "size_hint",
-      attrs: { placeholder: "optional, e.g. 100G", spellcheck: "false", autocomplete: "off" },
-    });
 
     openFormModal({
       title: "New volume",
       subtitle: "Creates a host directory that containers can mount and that survives their destruction.",
-      fields: [
-        field("Name", name, "lowercase letters, digits and dashes"),
-        field("Size hint", sizeHint),
-      ],
+      fields: [field("Name", name, "lowercase letters, digits and dashes")],
       submitLabel: "Create volume",
       async onSubmit(form) {
         const volumeName = fieldValue(form, "name");
@@ -469,7 +453,7 @@ export const volumesView = {
         }
         const payload = await api.post(
           "volumes",
-          { name: volumeName, size_hint: fieldValue(form, "size_hint") || undefined },
+          { name: volumeName },
           { timeout: 120000 },
         );
         toast("Volume created", {

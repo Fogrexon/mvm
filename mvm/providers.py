@@ -31,6 +31,7 @@ bottom layer for both.
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import socket
@@ -386,12 +387,15 @@ class RemoteClient:
             )
         return payload
 
-    def exec(self, reference: str, command: list[str], timeout: int = 120) -> dict[str, Any]:
+    def exec(self, reference: str, command: list[str], timeout: int = 120, *,
+             stdin: bytes | None = None) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "guest": reference, "command": command, "timeout": timeout,
+        }
+        if stdin is not None:
+            body["stdin_b64"] = base64.b64encode(stdin).decode("ascii")
         payload = self.request(
-            "POST",
-            "/v1/exec",
-            {"guest": reference, "command": command, "timeout": timeout},
-            timeout=timeout + 30,
+            "POST", "/v1/exec", body, timeout=timeout + 30,
         )
         if not isinstance(payload, dict):
             raise ProviderError(

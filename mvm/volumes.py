@@ -168,7 +168,7 @@ class Volumes:
             raise VolumeError(f"cannot chown {path}: {exc}") from exc
 
     # -- create / list / inspect / remove ------------------------------
-    def create(self, name: str, size_hint: str = "") -> dict[str, Any]:
+    def create(self, name: str) -> dict[str, Any]:
         validate_name(name)
         if self.db.get_volume(name):
             raise VolumeError(f"volume already exists in database: {name}")
@@ -184,20 +184,17 @@ class Volumes:
             raise VolumeError(f"cannot create volume directory {path}: {exc}") from exc
         self._chown_for_containers(path)
         node = self.owner_node()
-        self.db.insert_volume(name=name, path=path, size_hint=size_hint, node=node)
-        self.db.record_op(
-            "volume.create", name, "ok", f"path={path} node={node} size_hint={size_hint or '-'}"
-        )
+        self.db.insert_volume(name=name, path=path, node=node)
+        self.db.record_op("volume.create", name, "ok", f"path={path} node={node}")
         return {
             "name": name,
             "path": path,
-            "size_hint": size_hint,
             "node": node,
             "shared": self.shared(),
             "created": True,
         }
 
-    def adopt(self, source: str, *, name: str = "", size_hint: str = "") -> dict[str, Any]:
+    def adopt(self, source: str, *, name: str = "") -> dict[str, Any]:
         """Register an EXISTING directory as a managed volume (no data is copied).
 
         Intended for data extracted from a retired container that should become
@@ -225,14 +222,11 @@ class Volumes:
                     f"path already registered as volume '{existing['name']}'"
                 )
         node = self.owner_node()
-        self.db.insert_volume(name=vol_name, path=path, size_hint=size_hint, node=node)
-        self.db.record_op(
-            "volume.adopt", vol_name, "ok", f"path={path} node={node}"
-        )
+        self.db.insert_volume(name=vol_name, path=path, node=node)
+        self.db.record_op("volume.adopt", vol_name, "ok", f"path={path} node={node}")
         return {
             "name": vol_name,
             "path": path,
-            "size_hint": size_hint,
             "node": node,
             "shared": self.shared(),
             "adopted": True,

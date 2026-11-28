@@ -21,6 +21,7 @@ anything in either mode.
 from __future__ import annotations
 
 import argparse
+import base64
 import http.client
 import json
 import os
@@ -337,13 +338,14 @@ class ApiBackend:
     def power(self, name: str, action: str) -> dict[str, Any]:
         return self._request("POST", f"/v1/instances/{name}/{action}", timeout=300)
 
-    def exec(self, reference: str, command: list[str], timeout: int = 120) -> dict[str, Any]:
-        return self._request(
-            "POST",
-            "/v1/exec",
-            {"guest": reference, "command": command, "timeout": timeout},
-            timeout=timeout + 30,
-        )
+    def exec(self, reference: str, command: list[str], timeout: int = 120, *,
+             stdin: bytes | None = None) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "guest": reference, "command": command, "timeout": timeout,
+        }
+        if stdin is not None:
+            body["stdin_b64"] = base64.b64encode(stdin).decode("ascii")
+        return self._request("POST", "/v1/exec", body, timeout=timeout + 30)
 
     def logs(self, reference: str, lines: int = 100) -> dict[str, Any]:
         return self._request("POST", "/v1/logs", {"guest": reference, "lines": lines})
@@ -392,14 +394,14 @@ class ApiBackend:
             sock.close()
 
     # -- volumes -------------------------------------------------------
-    def volume_create(self, name: str, size_hint: str) -> dict[str, Any]:
-        return self._request("POST", "/v1/volumes", {"name": name, "size_hint": size_hint})
+    def volume_create(self, name: str) -> dict[str, Any]:
+        return self._request("POST", "/v1/volumes", {"name": name})
 
-    def volume_adopt(self, source: str, name: str, size_hint: str) -> dict[str, Any]:
+    def volume_adopt(self, source: str, name: str) -> dict[str, Any]:
         return self._request(
             "POST",
             "/v1/volumes/adopt",
-            {"source": source, "name": name, "size_hint": size_hint},
+            {"source": source, "name": name},
         )
 
     def volume_list(self) -> list[dict[str, Any]]:
@@ -714,8 +716,12 @@ class DirectBackend:
             "restart": self.provisioner.restart,
         }[action](name)
 
-    def exec(self, reference: str, command: list[str], timeout: int = 120) -> dict[str, Any]:
-        return self.provisioner.exec(reference, command, timeout=timeout)
+    def exec(self, reference: str, command: list[str], timeout: int = 120, *,
+             stdin: bytes | None = None) -> dict[str, Any]:
+        if stdin is None:
+            return self.provisioner.exec(reference, command, timeout=timeout)
+        return self.provisioner.exec(reference, command, timeout=timeout,
+                                     stdin=stdin)
 
     def logs(self, reference: str, lines: int = 100) -> dict[str, Any]:
         return self.provisioner.logs(reference, lines=lines)
@@ -731,11 +737,11 @@ class DirectBackend:
             return 0
         return self.provisioner.enter(reference)
 
-    def volume_create(self, name: str, size_hint: str) -> dict[str, Any]:
-        return self.volumes.create(name, size_hint)
+    def volume_create(self, name: str) -> dict[str, Any]:
+        return self.volumes.create(name)
 
-    def volume_adopt(self, source: str, name: str, size_hint: str) -> dict[str, Any]:
-        return self.volumes.adopt(source, name=name, size_hint=size_hint)
+    def volume_adopt(self, source: str, name: str) -> dict[str, Any]:
+        return self.volumes.adopt(source, name=name)
 
     def volume_list(self) -> list[dict[str, Any]]:
         return self.volumes.list()
@@ -1189,7 +1195,6 @@ def _volume_rows(volumes: list[dict[str, Any]]) -> list[dict[str, Any]]:
         rows.append(
             {
                 "name": volume["name"],
-                "size": volume.get("size_hint") or "-",
                 "node": volume.get("node") or "-",
                 "attached_to": attached_to,
                 "mount": mount,
@@ -1380,6 +1385,12 @@ def cmd_enter(cfg: dict[str, Any], args: argparse.Namespace) -> int:
 
 def cmd_exec(cfg: dict[str, Any], args: argparse.Namespace) -> int:
     command = [item for item in (args.command or []) if item != "--"]
+    stdin_flag = bool(getattr(args, "stdin", False))
+    # argparse's REMAINDER swallows options written after the guest name, so
+    # `mvm exec POD --stdin -- CMD` must work as well as the canonical form.
+    while command and command[0] == "--stdin":
+        command.pop(0)
+        stdin_flag = True
     if not command:
         raise CliError("exec needs a command, e.g. mvm exec NAME -- uname -a")
     provider_name = getattr(args, "provider", None)
@@ -1393,8 +1404,17 @@ def cmd_exec(cfg: dict[str, Any], args: argparse.Namespace) -> int:
         backend = get_backend(cfg)
         return _attach_or_start(cfg, backend, args.guest, " ".join(command),
                                reuse=False)
+    stdin = None
+    if stdin_flag:
+        if getattr(args, "tty", False):
+            raise CliError("--stdin and --tty cannot be used together")
+        stdin = sys.stdin.buffer.read()
     backend = backend_for(cfg, provider_name)
-    result = backend.exec(args.guest, command, timeout=args.timeout)
+    if stdin is None:
+        result = backend.exec(args.guest, command, timeout=args.timeout)
+    else:
+        result = backend.exec(args.guest, command, timeout=args.timeout,
+                              stdin=stdin)
     if args.output == "json":
         _emit_json(result)
         return 0 if result.get("success") else 1
@@ -1594,14 +1614,14 @@ def cmd_volume(cfg: dict[str, Any], args: argparse.Namespace) -> int:
     backend = get_backend(cfg)
     action = args.volume_action
     if action == "create":
-        result = backend.volume_create(args.name, args.size_hint or "")
+        result = backend.volume_create(args.name)
         if args.output == "json":
             _emit_json(result)
         else:
             print(f"created volume {result['name']} at {result['path']} (node {result['node']})")
         return 0
     if action == "adopt":
-        result = backend.volume_adopt(args.source, args.name or "", args.size_hint or "")
+        result = backend.volume_adopt(args.source, args.name or "")
         if args.output == "json":
             _emit_json(result)
         else:
@@ -1619,7 +1639,6 @@ def cmd_volume(cfg: dict[str, Any], args: argparse.Namespace) -> int:
                 _volume_rows(volumes),
                 [
                     ("name", "NAME"),
-                    ("size", "SIZE"),
                     ("node", "NODE"),
                     ("attached_to", "ATTACHED-TO"),
                     ("mount", "MOUNT"),
@@ -1640,7 +1659,6 @@ def cmd_volume(cfg: dict[str, Any], args: argparse.Namespace) -> int:
                     ("node", data.get("node")),
                     ("shared", data.get("shared")),
                     ("exists", data.get("exists")),
-                    ("size_hint", data.get("size_hint") or "-"),
                     ("disk_usage", _human_bytes(data.get("disk_usage_bytes"))),
                     (
                         "filesystem_free",
@@ -2810,6 +2828,10 @@ def build_parser() -> argparse.ArgumentParser:
     execute.add_argument("guest", help="mvm instance name, PVE hostname, or VMID")
     execute.add_argument("--timeout", type=int, default=120)
     execute.add_argument(
+        "--stdin", action="store_true",
+        help="pipe this process's stdin bytes into the guest command"
+    )
+    execute.add_argument(
         "-t", "--tty", action="store_true",
         help="allocate a terminal (runs as a session; Ctrl-P Ctrl-Q detaches)")
     execute.add_argument("--provider", default=None, metavar="NAME",
@@ -2839,7 +2861,6 @@ def build_parser() -> argparse.ArgumentParser:
     volume_sub = volume.add_subparsers(dest="volume_action", metavar="ACTION")
     volume_create = volume_sub.add_parser("create", parents=[common], help="create a volume")
     volume_create.add_argument("name")
-    volume_create.add_argument("--size-hint", default="")
     volume_create.set_defaults(func=cmd_volume)
     volume_adopt = volume_sub.add_parser(
         "adopt", parents=[common],
@@ -2847,7 +2868,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     volume_adopt.add_argument("source", help="name under volumes_root, or an absolute path")
     volume_adopt.add_argument("--name", default="", help="volume name (default: basename)")
-    volume_adopt.add_argument("--size-hint", default="")
     volume_adopt.set_defaults(func=cmd_volume)
     volume_list = volume_sub.add_parser("ls", parents=[common], aliases=["list"],
                                         help="list volumes")

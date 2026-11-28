@@ -6,6 +6,9 @@ api:
   host: 127.0.0.1
   port: 8787
   max_body_bytes: 1048576
+  # exec --stdin: decoded stdin payload limit (bytes) on exec routes only;
+  # the HTTP body allowance is derived from it (~4/3 plus a small margin).
+  max_stdin_bytes: 8388608
   # Operator socket: root and the users listed in socket_operators_file use the
   # CLI without sudo; the API authenticates them by uid (SO_PEERCRED), no token
   # and no group involved.  Being listed is equivalent to holding the admin
