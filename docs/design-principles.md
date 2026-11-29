@@ -37,3 +37,11 @@ continuing. `tests/invariants_smoke.sh` checks this after operations and
 that the normal code path is responsible for, and it must not run on a timer.
 Pruning is an explicit recovery action (`mvm reconcile --prune`), not a
 periodic job and not a second command with its own API route.
+
+## Do not require sudo on the caller
+
+Operations that need host root (template baking, package updates) are
+performed by `mvm-api`, which already runs as root. The caller uses the
+operator socket's uid authentication or a scoped token; it must never need
+`sudo` just to reach a root-side capability. Server-side bakes are
+serialized and clean up bake/clone containers in a `finally` block.

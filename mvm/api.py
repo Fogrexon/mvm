@@ -89,6 +89,7 @@ from .providers import (
 )
 from .pve import PCT, Pve, PveError
 from .reconcile import Reconciler
+from .templates import TemplateError, Templates
 from .volumes import VolumeError, Volumes
 
 LOG = logging.getLogger("mvm.api")
@@ -210,6 +211,8 @@ class Api:
             rf"/v1/volumes/(?P<name>{_REF})/detach",
             self.volume_detach,
         )
+        routes.add("GET", r"/v1/templates", self.templates_list)
+        routes.add("POST", r"/v1/templates/build", self.template_build)
         routes.add("GET", r"/v1/update", self.update_check)
         routes.add("POST", r"/v1/update", self.update_apply)
         routes.add("GET", r"/v1/sessions", self.sessions_list)
@@ -1009,6 +1012,21 @@ class Api:
             no_restart=self._bool(body.get("no_restart"), False),
         )
 
+    # -- built-in templates --------------------------------------------
+    def templates_list(
+        self, *, db: Database, pve: Pve, **_kwargs: Any
+    ) -> tuple[int, dict[str, Any]]:
+        return 200, Templates(self.cfg, db, pve).list()
+
+    def template_build(
+        self, *, db: Database, pve: Pve, body: dict[str, Any], **_kwargs: Any
+    ) -> tuple[int, dict[str, Any]]:
+        source = body.get("source")
+        if not isinstance(source, dict) or str(source.get("kind")) != "builtin":
+            raise ApiError(400, "source must be {'kind': 'builtin', ...}")
+        return 200, Templates(self.cfg, db, pve).build(
+            body.get("name"), source.get("template"))
+
     # -- updates -------------------------------------------------------
     def update_check(self, **_kwargs: Any) -> tuple[int, dict[str, Any]]:
         repo = str((self.cfg.get("update") or {}).get("repo")
@@ -1214,6 +1232,7 @@ ERROR_STATUS = {
     session_mod.SessionError: 400,
     update_mod.UpdateError: 400,
     ProvisionError: 400,
+    TemplateError: 400,
     VolumeError: 400,
     gpu_mod.GpuError: 400,
     ConfigError: 400,

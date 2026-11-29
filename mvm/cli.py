@@ -475,6 +475,19 @@ class ApiBackend:
             "POST", f"/v1/instances/{instance}/gpu-mode", {"mode": mode}, timeout=300
         )
 
+    # -- built-in templates ----------------------------------------------
+    def templates_list(self) -> dict[str, Any]:
+        return self._request("GET", "/v1/templates", timeout=120)
+
+    def template_build(self, template: str, name: str | None = None
+                       ) -> dict[str, Any]:
+        return self._request(
+            "POST", "/v1/templates/build",
+            {"name": name or f"mvm-{template}.tar.zst",
+             "source": {"kind": "builtin", "template": template}},
+            timeout=3600,
+        )
+
     # -- self update -----------------------------------------------------
     def update_check(self) -> dict[str, Any]:
         return self._request("GET", "/v1/update", timeout=120)
@@ -806,6 +819,18 @@ class DirectBackend:
         if not self.db.revoke_token(token_id):
             raise CliError(f"no live token with id {token_id}")
         return {"id": token_id, "revoked": True}
+
+    def templates_list(self) -> dict[str, Any]:
+        from .templates import Templates
+
+        return Templates(self.cfg, self.db, self.pve).list()
+
+    def template_build(self, template: str, name: str | None = None
+                       ) -> dict[str, Any]:
+        from .templates import Templates
+
+        return Templates(self.cfg, self.db, self.pve).build(
+            name or f"mvm-{template}.tar.zst", template)
 
 def require_root(what: str = "this command") -> None:
     if os.geteuid() != 0:
@@ -1889,6 +1914,29 @@ def _report_update(result: dict[str, Any], cfg: dict[str, Any], *,
         print("  mvm-api restarts in a moment")
 
 
+def cmd_template(cfg: dict[str, Any], args: argparse.Namespace) -> int:
+    backend = get_backend(cfg)
+    if args.template_action == "ls":
+        rows = backend.templates_list().get("templates") or []
+        if args.output == "json":
+            _emit_json({"templates": rows})
+        else:
+            _emit_table(
+                [{"name": row["name"], "path": row["path"],
+                  "size_bytes": row["size_bytes"]} for row in rows],
+                [("name", "NAME"), ("path", "PATH"),
+                 ("size_bytes", "SIZE-BYTES")],
+            )
+        return 0
+    result = backend.template_build(args.builtin, args.name)
+    if args.output == "json":
+        _emit_json(result)
+    else:
+        print(f"built {result['name']} ({result['size_bytes']} bytes)")
+        print(f"  path: {result['path']}")
+    return 0
+
+
 def _wait_for_version(cfg: dict[str, Any], expected: str,
                       timeout: float = 90.0) -> None:
     """Wait until the restarted API reports the version we just installed."""
@@ -2572,6 +2620,20 @@ def build_parser() -> argparse.ArgumentParser:
     operations.add_argument("-n", "--limit", type=int, default=50)
     operations.set_defaults(func=cmd_operations)
 
+
+    template = sub.add_parser("template", help="built-in LXC templates")
+    template_sub = template.add_subparsers(dest="template_action",
+                                           metavar="ACTION")
+    template_ls = template_sub.add_parser("ls", parents=[common],
+                                          help="templates in the cache")
+    template_ls.set_defaults(func=cmd_template)
+    template_build = template_sub.add_parser("build", parents=[common],
+                                             help="bake a builtin template")
+    template_build.add_argument("--builtin", required=True,
+                                help="directory under /opt/mvm/templates")
+    template_build.add_argument("--name", default=None,
+                                help="cache name (*.tar.zst)")
+    template_build.set_defaults(func=cmd_template)
 
     api = sub.add_parser("api", help="REST API")
     api_sub = api.add_subparsers(dest="api_action", metavar="ACTION")

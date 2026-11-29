@@ -483,6 +483,7 @@ def classify(method: str, path: str, params: dict[str, str]) -> tuple[str, str |
         "/v1/ip-pool",
         "/v1/providers",
         "/v1/operations",
+        "/v1/templates",
     }:
         return "read", None
     # ---- agent tokens (delegation) ----------------------------------
@@ -494,6 +495,9 @@ def classify(method: str, path: str, params: dict[str, str]) -> tuple[str, str |
     if path == "/v1/volumes" or path.startswith("/v1/volumes/"):
         if method in ("GET", "POST", "DELETE"):
             return "volumes", None
+    # ---- built-in templates (node-root action) -----------------------
+    if path == "/v1/templates/build" and method == "POST":
+        return "templates", None
     # ---- self-update (``mvm update``) --------------------------------
     if path == "/v1/update":
         if method == "GET":

@@ -1,6 +1,6 @@
 # mvm — managed virtual environment control plane
 
-`mvm` (v2.0.1) manages unprivileged LXC containers across a Proxmox VE cluster.
+`mvm` (v2.1.0) manages unprivileged LXC containers across a Proxmox VE cluster.
 
 An **instance** is an LXC container owned and tracked by mvm. Commands name the
 instance directly; `mvm exec`, `mvm enter` and `mvm logs` also accept a VMID when
@@ -135,7 +135,7 @@ with mvm.Database.open(cfg["db_path"]) as db:   # ~/.local/share/mvm/mvm.db
 Pin a revision if you want reproducibility:
 
 ```bash
-pip install "git+https://github.com/Fogrexon/mvm.git@v2.0.1"
+pip install "git+https://github.com/Fogrexon/mvm.git@v2.1.0"
 ```
 
 Anything that actually mutates the cluster still has to run on a node (it shells
@@ -295,6 +295,7 @@ important ones:
 | `api.socket_mode` | `0666` | `0666` = authorise per request, `0660` = group gate |
 | `storage.rootfs` | `local-lvm` | storage for instance rootfs |
 | `storage.templates` | `local` | storage holding the LXC template |
+| `template_cache_dir` | `/var/lib/vz/template/cache` | host directory for built template archives |
 | `template` | `local:vztmpl/mvm-base.tar.zst` | default LXC template |
 | `vmid_pool.start` / `.end` | `350` / `399` | VMID allocation range owned by mvm |
 | `instance_prefix` | `mvm-` | hostname prefix marking managed guests |
@@ -424,6 +425,8 @@ Responses are JSON; errors use a non-200 status and `{"error": "..."}`.
 | DELETE | `/v1/volumes/{name}` | remove (`?force=true`, `?keep_directory=true`) |
 | POST | `/v1/volumes/{name}/attach` | attach (`instance`, optional `mount_path`, `no_restart`) |
 | POST | `/v1/volumes/{name}/detach` | detach (`instance` optional, `no_restart`) |
+| GET | `/v1/templates` | built templates in the cache (name/path/size_bytes) |
+| POST | `/v1/templates/build` | bake a builtin (`{"name":...,"source":{"kind":"builtin","template":"desktop-light"}}`; operator or `templates` action) |
 | GET | `/v1/update` | current version, latest release, whether it is newer |
 | POST | `/v1/update` | install (admin token or a token with `update`; `{"version","rollback","no_restart"}`) |
 | GET | `/v1/sessions` | open sessions |
@@ -616,6 +619,8 @@ Options below are the long form; `--help` on any action shows the same list.
 | `dns ls` / `dns sync [INSTANCE]` | — |
 | `expose add INSTANCE PORT` | `--as PORT`, `--name LABEL` |
 | `expose ls` / `expose rm NAME` | — |
+| `template ls` | — (name/path/size_bytes in the cache) |
+| `template build --builtin NAME` | `--name FILE.tar.zst` (default `mvm-NAME.tar.zst`); runs on the API host, no sudo for the caller |
 | `update` | `--check`/`--dry-run`, `--version X.Y.Z`, `--rollback`, `--no-restart` |
 | `operations` | `--limit N` |
 | `api serve` | `--host`, `--port` (systemd runs this) |
@@ -746,7 +751,7 @@ mvm-remote DELETE /v1/instances/agent-t1
 | `create` (with `--spawn-profile` + `--max-children`) | profiles the operator did not allow |
 | `delete` **only its own children** (`delete-own`) | touching another token's children |
 | `volumes`: create/adopt/attach/detach/remove host volumes | attaching to a volume's target it does not own |
-| `templates`: build an LXC template from an OCI image | `reconcile --fix` (operator only) |
+| `templates`: build a builtin LXC template server-side (`mvm template build`) - node root | custom provision scripts; deleting cached templates (host admin only) |
 | `update`: install a release over `/opt/mvm` (`mvm update`) - node root | `reconcile --fix` (operator only) |
 | `tokens`: mint/revoke tokens **for instances it owns**, clamped to its own rights | minting for an instance it does not own, or granting more than it holds |
 | `expose`: publish a port for **its own** instance (instance-to-instance) | publishing another instance's port |
@@ -763,6 +768,9 @@ admin token does them from the host.
 
 `templates` and `update` are the two grants that reach node root rather than
 just Proxmox objects: building a template writes the template cache and runs
+`mvm template build` is executed by the root-run API, so an operator on the
+unix socket (uid auth) needs no sudo on the caller side; an agent token
+needs the `templates` action.
 `pct create`, and an update swaps `/opt/mvm/mvm` before `mvm-api` (running as
 root) restarts into it. Give them only to a instance that is already trusted with
 the node - the development container is the reference case - never to a

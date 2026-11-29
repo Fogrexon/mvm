@@ -59,6 +59,8 @@ _AUTH = {
     "POST /v1/exposures": "expose",
     "DELETE /v1/exposures/{name}": "expose",
     "POST /v1/update": "update",
+    "GET /v1/templates": "read",
+    "POST /v1/templates/build": "templates",
     "GET /v1/update": "read",
     "POST /v1/tokens": "tokens-admin",
     "DELETE /v1/tokens/{token_id}": "tokens-admin",

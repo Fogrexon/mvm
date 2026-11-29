@@ -4,6 +4,17 @@ All notable changes to mvm are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.1.0] - 2026-11-29
+
+### Added
+
+- `mvm template ls` / `mvm template build --builtin NAME`: server-side
+  template baking. The API (running as root) runs the whole
+  create-provision-cleanup-clone-export flow, so operators and `templates`
+  holders bake templates with no sudo and no `pct` knowledge. Build VMIDs are
+  reserved, concurrent builds are serialised, and failures always clean up
+  both guests. `GET /v1/templates` lists the cache (read permission).
+
 ## [2.0.1] - 2026-11-29
 
 ### Fixed

@@ -62,6 +62,8 @@ storage:
   templates: local
   backups: local          # any storage with content 'backup'
 template: local:vztmpl/mvm-base.tar.zst
+# Host directory where `mvm template build` writes baked archives.
+template_cache_dir: /var/lib/vz/template/cache
 template_name: mvm-base.tar.zst
 vmid_pool:
   start: 350
