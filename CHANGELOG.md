@@ -4,6 +4,16 @@ All notable changes to mvm are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.1.2] - 2026-11-29
+
+### Fixed
+
+- `mvm template build` pushed files into a container that was never started
+  (`can only push files to a running CT` on the first live bake). The bake
+  guest is now started explicitly, booted status and package-mirror DNS are
+  awaited with loud timeouts, and the smoke stub refuses push into a stopped
+  guest so the ordering cannot regress.
+
 ## [2.1.1] - 2026-11-29
 
 ### Fixed

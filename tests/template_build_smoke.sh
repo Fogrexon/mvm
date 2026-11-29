@@ -105,6 +105,7 @@ class StubPve:
         self.fail_provision = fail_provision
         self.delay = delay
         self.live = set()
+        self.running = set()
         self.active = 0
         self.max_active = 0
 
@@ -116,8 +117,16 @@ class StubPve:
         self.live.add(int(vmid))
         return "created"
 
+    def status(self, node, vmid):
+        return "running" if int(vmid) in self.running else "stopped"
+
     def run(self, argv, **kwargs):
         self.calls.append(list(argv))
+        if len(argv) > 1 and argv[1] == "push":
+            vmid = int(argv[2])
+            if vmid not in self.running:
+                raise RuntimeError(
+                    f"can only push files to a running CT (vmid {vmid} is stopped)")
         if len(argv) > 1 and argv[1] == "clone":
             vmid = int(argv[3])
             self.live.add(vmid)
@@ -132,6 +141,8 @@ class StubPve:
         try:
             if self.delay:
                 time.sleep(self.delay)
+            if "getent hosts deb.debian.org" in " ".join(command):
+                return {"success": True, "stdout": "", "stderr": "", "returncode": 0}
             if self.fail_provision and "provision.sh" in " ".join(command):
                 raise RuntimeError("provision failed")
             return {"success": True, "stdout": "", "stderr": "", "returncode": 0}
@@ -139,6 +150,7 @@ class StubPve:
             self.active -= 1
 
     def start(self, node, vmid):
+        self.running.add(int(vmid))
         return "started"
 
     def destroy(self, node, vmid, **kwargs):
@@ -157,6 +169,14 @@ except TemplateError as exc:
 else:
     check(False, "traversal name must be refused")
 check(not pve.created and not pve.calls, "no pct command ran for a bad name")
+
+# --- (a2) the bake guest is started before anything is pushed --------
+db, pve = StubDb(), StubPve()
+Templates(cfg, db, pve).build("mvm-desktop-light.tar.zst", "desktop-light")
+check(all(int(v) in pve.running for v in pve.created),
+      f"every created guest was started: running={sorted(pve.running)}")
+pushes = [c for c in pve.calls if len(c) > 1 and c[1] == "push"]
+check(bool(pushes), "provision files were pushed after the start")
 
 # --- (b) provision failure leaves no orphan -------------------------------
 db, pve = StubDb(), StubPve(fail_provision=True)

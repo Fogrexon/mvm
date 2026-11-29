@@ -71,6 +71,23 @@ class Templates:
         used.update(int(guest["vmid"]) for guest in guests)
         return used
 
+    def _wait_running(self, node: str, vmid: int, timeout: int) -> None:
+        """Wait until the guest reports running; fail loudly on timeout."""
+        import time as _time
+        deadline = _time.time() + timeout
+        while _time.time() < deadline:
+            if self.pve.status(node, vmid) == "running":
+                return
+            _time.sleep(2)
+        raise TemplateError(
+            500, f"bake container {vmid} did not boot within {timeout}s")
+
+    def _wait_network(self, node: str, vmid: int, timeout: int) -> None:
+        """Wait until the guest resolves package mirrors (provision runs apt)."""
+        self.pve.exec(node, vmid, ["sh", "-c",
+            "until getent hosts deb.debian.org >/dev/null 2>&1; do sleep 3; done",
+            ], timeout=timeout)
+
     def _reserve(self, label: str) -> int:
         pool = self.cfg["vmid_pool"]
         used = self._used_vmids()
@@ -119,6 +136,11 @@ class Templates:
                 ]
                 self.pve.create(node, bake, self.cfg["template"], options)
                 created.append(bake)
+                # pct push/exec need a running guest; a fresh create is not
+                # up yet, so start it here and wait instead of assuming.
+                self.pve.start(node, bake)
+                self._wait_running(node, bake, timeout=120)
+                self._wait_network(node, bake, timeout=300)
                 self.pve.run([
                     PCT, "push", str(bake), str(source) + "/", "/opt/mvm-template/",
                 ])
