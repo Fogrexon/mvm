@@ -2614,7 +2614,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         ProviderError,
         ProvisionError,
         VolumeError,
-        SpaceError,
         DbError,
         PveError,
         ConfigError,

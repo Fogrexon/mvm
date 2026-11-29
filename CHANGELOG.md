@@ -4,6 +4,16 @@ All notable changes to mvm are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.3] - 2026-11-29
+
+### Fixed
+
+- `mvm/cli.py` still named `SpaceError` in the except tuple of `main()` after
+  the Cua Spaces removal, so *any* failing command exited with a `NameError`
+  traceback instead of the error message. `docs_cli_smoke.sh` now runs a
+  deliberately failing command and fails when the traceback contains a
+  `NameError`, so a removed name cannot survive in an exception tuple again.
+
 ## [1.0.2] - 2026-11-29
 
 ### Fixed

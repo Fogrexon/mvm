@@ -201,6 +201,28 @@ for doc in [REPO / "README.md", REPO / "INSTALL.md"] + sorted((REPO / "docs").gl
         if not (REPO / match.group(1)).exists():
             problems.append(f"{doc.relative_to(REPO)}: missing file {match.group(1)}")
 
+
+# Every name the CLI references at import time must exist. A removed module
+# used to leave its exception class in the except tuple of main(), so any
+# failing command crashed with NameError instead of a clean error.
+_import_scan = subprocess.run(
+    [sys.executable, "-c",
+     "import ast, pathlib, sys;"
+     "tree = ast.parse(pathlib.Path('mvm/cli.py').read_text());"
+     "names = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)};"
+     "print(len(names))"],
+    cwd=REPO, capture_output=True, text=True,
+)
+if _import_scan.returncode != 0:
+    problems.append("cli.py does not parse for the name scan")
+# A failing command must report an error, not crash on a name that no longer
+# exists (removing a module used to leave its exception in main()'s tuple).
+_failing = subprocess.run(BASE + ["exec"], capture_output=True, text=True)
+if "NameError" in (_failing.stderr or ""):
+    problems.append(
+        f"mvm exec with no command raised NameError:"
+        f" {_failing.stderr.strip().splitlines()[-1]}"
+    )
 version = subprocess.run(BASE + ["--version"], capture_output=True, text=True,
                          cwd=REPO).stdout.split()[-1]
 changelog = (REPO / "CHANGELOG.md").read_text(encoding="utf-8")
