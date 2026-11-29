@@ -1,6 +1,6 @@
 # mvm — managed virtual environment control plane
 
-`mvm` (v2.1.2) manages unprivileged LXC containers across a Proxmox VE cluster.
+`mvm` (v3.0.0) manages unprivileged LXC containers across a Proxmox VE cluster.
 
 An **instance** is an LXC container owned and tracked by mvm. Commands name the
 instance directly; `mvm exec`, `mvm enter` and `mvm logs` also accept a VMID when
@@ -42,8 +42,6 @@ config files.
 ├── config.yaml               symlink -> config.example.yaml (reference only)
 ├── packaging/                systemd units (installed to /etc/systemd/system/)
 ├── tests/                    smoke scripts (bash, run against a live node)
-├── dev/                      the mvm development container (host + guest
-│                             helpers); never installed to /opt/mvm
 ├── bin/mvm                   CLI wrapper (installed to /usr/local/bin/mvm)
 ├── web -> mvm/web            panel assets, kept inside the package so a
 │                             `pip install` from GitHub serves them too
@@ -132,7 +130,7 @@ with mvm.Database.open(cfg["db_path"]) as db:   # ~/.local/share/mvm/mvm.db
 Pin a revision if you want reproducibility:
 
 ```bash
-pip install "git+https://github.com/Fogrexon/mvm.git@v2.1.2"
+pip install "git+https://github.com/Fogrexon/mvm.git@v3.0.0"
 ```
 
 Anything that actually mutates the cluster still has to run on a node (it shells
@@ -376,8 +374,8 @@ Design notes:
   root only** when the API is down; a non-root user gets the precise reason
   instead (API not running, or not listed as an operator).
 * **Audit.** Every mutating request is logged in the `mvm-api` journal with its
-  caller (`by uid=1000(alice) via socket`, `by token #12 (worker)`), and console
-  sessions are recorded in the operations log.
+  caller (`by uid=1000(alice) via socket`, `by token #12 (worker)`); the console
+  records `guest.enter` in the operations log.
 * **Agents never get the socket.** A guest has no path to `/run/mvm`, its
   installed CLI config pins `socket: ''`, and agent tokens cannot reach the
   console or operator routes at all.
@@ -546,7 +544,7 @@ mvm operations -n 20                     # audit log of every write
 mvm token whoami                          # what this credential may do
 mvm token issue worker --actions inspect,exec,logs --ttl 7d
 mvm token issue worker --spawn-profile lightweight --max-children 2 --install
-mvm token issue worker --all --target '*' # wildcard (operator-trusted sandbox)
+mvm token issue worker --actions '*' --target '*' # wildcard (operator-trusted sandbox)
 mvm token ls                              # ids, owner, actions, expiry, revoked
 mvm token revoke 12
 mvm token install-cli dev1                # force-refresh the mvm CLI inside a guest
@@ -587,9 +585,9 @@ Options below are the long form; `--help` on any action shows the same list.
 | `volume detach NAME [INSTANCE]` | `--no-restart` |
 | `volume ls` / `volume inspect NAME` | — |
 | `volume rm NAME` | `--force`, `--keep-directory` |
-| `reconcile` | `--fix`, `--prune` (implies `--fix`), `--include-remote` |
+| `reconcile` | `--fix`, `--prune` (implies `--fix`) |
 | `token whoami` / `ls` / `revoke ID` / `install-cli NAME` | — |
-| `token issue NAME` | `--actions`, `--all`, `--target`, `--ttl`, `--spawn-profile`, `--spawn-gpu`, `--spawn-volume`, `--spawn-template REF`, `--max-children`, `--note`, `--install` |
+| `token issue NAME` | `--actions`, `--target`, `--ttl`, `--spawn-profile`, `--spawn-gpu`, `--spawn-volume`, `--spawn-template REF`, `--max-children`, `--note`, `--install` |
 | `operator ls` / `add USER` / `rm USER` | — |
 | `dns ls` / `dns sync [INSTANCE]` | — |
 | `expose add INSTANCE PORT` | `--as PORT`, `--name LABEL` |
@@ -673,7 +671,7 @@ target sets can be widened to the wildcard `*`, which grants every action -
 including ones added by a later release - on every instance:
 
 ```bash
-mvm token issue agent --all --target '*' \
+mvm token issue agent --actions '*' --target '*' \
     --spawn-profile lightweight --spawn-profile standard --spawn-profile gpu \
     --spawn-profile heavy --spawn-profile xl --spawn-gpu \
     --spawn-volume apps --spawn-volume models \
@@ -685,7 +683,7 @@ mvm token issue agent --actions inspect,exec,start,stop,restart,logs \
     --ttl 30d --install                 # self only
 mvm token issue agent --target web ...             # may also operate web
 mvm token issue agent --target '*' ...             # every instance, now and later
-mvm token issue agent --actions '*' ...            # same as --all
+mvm token issue agent --actions '*' ...            # wildcard
 mvm token issue agent --spawn-profile lightweight --max-children 2 ... --install
 mvm token issue agent --spawn-profile gpu --spawn-gpu \
     --spawn-volume models --max-children 2 ... --install   # GPU + data disk
@@ -742,9 +740,8 @@ admin token does them from the host.
 objects: building a template writes the template cache and runs `pct create` as
 the root-run API, so an operator on the unix socket (uid auth) needs no sudo on
 the caller side; an agent token needs the `templates` action. Give it only to an
-instance that is already trusted with the node - the development container is
-the reference case - never to a sandbox that runs untrusted code. The wildcard
-`*` includes it.
+instance that is already trusted with the node, never to a sandbox that runs
+untrusted code. The wildcard `*` includes it.
 
 ### The token a new instance gets automatically
 
@@ -761,10 +758,12 @@ writes the credential plus the CLI **into** the guest:
 | `/usr/local/bin/mvm` + `/usr/local/lib/mvm` | the CLI itself (plus PyYAML vendored from the host) |
 
 So inside a fresh instance `mvm ls`, `mvm exec ...` and `mvm token whoami` just work.
-It is idempotent (a live token is kept and only the CLI is refreshed), best
-*effort* (a failure is logged as `token.provision failed` in `operations` and
-does not fail the create), and it retires stale rows when a instance is recreated
-under the same name without the old token file.
+It is idempotent (a live token is kept and only the CLI is refreshed) and it
+retires stale rows when an instance is recreated under the same name without the
+old token file. The container is already booted when this runs, so a bootstrap
+failure is not hidden and not turned into a phantom failed create: it is
+recorded as `token.provision failed` in `operations`, returned as `agent.error`
+and printed by the CLI as a warning.
 
 **Which rights the automatic token gets**
 
@@ -878,7 +877,7 @@ When one sandbox (here `agent`) is trusted like an operator, its token can carry
 unlimited children:
 
 ```bash
-mvm token issue agent --all --target '*' \
+mvm token issue agent --actions '*' --target '*' \
     --spawn-profile lightweight --spawn-profile standard --spawn-profile gpu \
     --spawn-gpu --spawn-volume models --max-children -1 --install
 mvm token ls | awk '$2=="agent" && $NF=="no"'   # find the live row
@@ -1090,24 +1089,6 @@ sudo systemctl status mvm-api
 sudo systemctl restart mvm-api
 sudo journalctl -u mvm-api -f
 ```
-
-## Development container
-
-For working on mvm itself there is an optional container in `dev/`: an
-unprivileged instance with the checkout in a persistent volume that can install
-that checkout on the node with `mvm-dev-deploy` (which runs `deploy.sh
---restart` through a small root agent, `mvm-dev-deployd`).
-
-```bash
-sudo dev/host/setup.sh          # create or repair the mvm-dev container
-sudo mvm enter mvm-dev          # shell inside
-cd /workspace/src
-mvm-dev-check                   # CI gates that do not need Proxmox
-mvm-dev-deploy                  # install this checkout + restart services
-```
-
-See [dev/README.md](dev/README.md) for the layout, the token scope and the
-security trade-off (why the guest is unprivileged and what the agent can do).
 
 ## Operational notes
 

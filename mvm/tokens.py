@@ -9,11 +9,10 @@ An **agent token** is issued for one instance and carries:
 
 * a set of **actions** (``inspect``, ``exec``, ``start``, ``stop``,
   ``restart``; plus ``create`` when the token may spawn children,
-  ``delete`` for the children it created, ``volumes`` for host volume
-  ``templates`` to turn an OCI image into an LXC template and ``update`` to
-  install a release over ``/opt/mvm`` - both act as node root - and ``tokens``
-  to mint/revoke tokens for the instances it owns), or the
-  wildcard ``*`` which grants every action, including ones added later,
+  ``delete`` for the children it created, ``volumes`` for host volumes and
+  ``templates`` to turn an OCI image into an LXC template - it acts as node
+  root - and ``tokens`` to mint/revoke tokens for the instances it owns), or
+  the wildcard ``*`` which grants every action, including ones added later,
 * the **instance** it belongs to,
 * optionally a **spawn** allowance: which profiles it may create, how many
   children it may own, and the resource caps it must stay under,
@@ -52,17 +51,19 @@ KNOWN_ACTIONS = (
     "delete",
     # Host volumes (``mvm volume ...``): create/adopt/inspect/attach/detach/rm.
     "volumes",
-    # Build an LXC template from an OCI image (``mvm space image-build``).
+    # Build an LXC template from an OCI image (``mvm template build``).
     # Needs node root: crane, the template cache and ``pct create --template``.
     "templates",
-    # Install a release over ``/opt/mvm`` (``mvm update``).  The API runs as
-    # root, so this is node root in effect: only an operator-trusted sandbox.
-    "update",
     # Mint/revoke tokens for instances this token owns (delegation).
     "tokens",
     # Publish an internal port for an instance this token owns (mvm expose).
     "expose",
 )
+
+# Actions that older releases could store in api_tokens.  They no longer name a
+# route, and a token that still carries one is refused instead of silently
+# keeping (or losing) a grant nobody can revoke.
+RETIRED_ACTIONS = frozenset({"update"})
 
 # ``*`` grants every action, including actions added in a later release.  It is
 # meant for a single operator-trusted sandbox, not for every guest.
@@ -165,6 +166,13 @@ class Principal:
         self.actions = {
             part for part in str(self.token.get("actions") or "").split(",") if part
         }
+        retired = self.actions & RETIRED_ACTIONS
+        if retired:
+            raise TokenError(
+                f"token #{self.token_id} carries the removed action(s)"
+                f" {', '.join(sorted(retired))}; revoke it and issue a new token",
+                status=403, code="action_forbidden",
+            )
         self.targets = {
             part for part in str(self.token.get("targets") or "").split(",") if part
         }
@@ -477,11 +485,9 @@ def classify(method: str, path: str, params: dict[str, str]) -> tuple[str, str |
     # Nothing here mutates state, so any live token may look.
     if method == "GET" and path in {
         "/v1/nodes",
-        "/v1/cpu",
         "/v1/gpus",
         "/v1/profiles",
         "/v1/ip-pool",
-        "/v1/providers",
         "/v1/operations",
         "/v1/templates",
     }:
@@ -498,12 +504,6 @@ def classify(method: str, path: str, params: dict[str, str]) -> tuple[str, str |
     # ---- built-in templates (node-root action) -----------------------
     if path == "/v1/templates/build" and method == "POST":
         return "templates", None
-    # ---- self-update (``mvm update``) --------------------------------
-    if path == "/v1/update":
-        if method == "GET":
-            return "read", None     # a version check mutates nothing
-        if method == "POST":
-            return "update", None
     # ---- reconcile (read-only; --fix is filtered in authorize) ---------
     if method == "POST" and path == "/v1/reconcile":
         return "read", None
@@ -551,7 +551,7 @@ def authorize(
     if method == "POST" and path == "/v1/reconcile":
         # A read-only reconcile is just a report; repairing the database from
         # live Proxmox state (``--fix``) stays with the operator.
-        if body.get("fix") or body.get("include_remote"):
+        if body.get("fix"):
             raise TokenError(
                 "reconcile --fix is admin-only", status=403,
                 code="action_forbidden",

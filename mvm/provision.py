@@ -878,12 +878,19 @@ class Provisioner:
         return plan
 
     def _provision_agent(self, name: str) -> dict[str, Any] | None:
-        """Best-effort agent bootstrap; never turns a good create into a failure."""
+        """Bootstrap agent access; a failure is reported, not swallowed.
+
+        The container is already created and running here, so rolling it back
+        over an agent hiccup would be worse than leaving it usable and telling
+        the caller: the error is recorded in ``operations`` and returned in
+        the result as ``agent.error`` (the CLI prints it as a warning).
+        """
         try:
             return agent_mod.provision(self.cfg, self.db, name, pve=self.pve)
-        except Exception as exc:  # noqa: BLE001 - reported, not fatal
-            self.db.record_op("token.provision", name, "failed", str(exc)[:300])
-            return None
+        except Exception as exc:  # noqa: BLE001 - reported to the caller
+            message = str(exc)[:300]
+            self.db.record_op("token.provision", name, "failed", message)
+            return {"error": message}
 
     # -- destroy -------------------------------------------------------
     def plan_destroy(self, name: str, *, force: bool = False) -> dict[str, Any]:
@@ -1038,9 +1045,16 @@ class Provisioner:
         return inst
 
     def refresh_guest_cli(self) -> dict[str, Any]:
-        """Bring the bundled CLI in every running guest up to this version."""
+        """Bring the bundled CLI in every running guest up to this version.
+
+        ``skipped`` lists guests this node cannot reach (not local, not
+        running).  A guest that *should* have been refreshed but failed is
+        reported in ``failed`` so reconcile exits non-zero instead of hiding
+        a broken upgrade behind an empty ``updated`` list.
+        """
         updated: list[dict[str, Any]] = []
         skipped: list[dict[str, str]] = []
+        failed: list[dict[str, str]] = []
         for inst in self.db.list_instances():
             name = str(inst.get("name") or "")
             node = str(inst.get("node") or self.pve.local_node)
@@ -1054,11 +1068,11 @@ class Provisioner:
             if result is None:
                 continue
             if result.get("error"):
-                skipped.append({"name": name, "reason": str(result["error"])})
+                failed.append({"name": name, "error": str(result["error"])})
             else:
                 updated.append({"name": name, "was": result.get("was"),
                                 "now": result.get("version") or __version__})
-        return {"updated": updated, "skipped": skipped,
+        return {"updated": updated, "skipped": skipped, "failed": failed,
                 "version": __version__}
 
     def guest_names(self) -> dict[str, str]:

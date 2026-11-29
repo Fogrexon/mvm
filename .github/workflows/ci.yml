@@ -93,23 +93,14 @@ jobs:
           fi
           echo "units ok"
 
-      - name: Operator socket (uid auth, console fd passing, provider relay)
+      - name: Operator socket (uid auth, console fd passing)
         run: sh tests/socket_smoke.sh
-
-      - name: Federation smoke test
-        run: sh tests/providers_smoke.sh
 
       - name: GPU lease drift (running pod, missing lease)
         run: sh tests/gpu_lease_smoke.sh
 
       - name: Create path (vmid reservation -> instance row -> state)
         run: sh tests/create_smoke.sh
-
-      - name: Self-update (release parsing, checksum, swap, rollback)
-        run: sh tests/update_smoke.sh
-
-      - name: Persistent sessions (pty, detach, re-attach, exit codes)
-        run: sh tests/session_smoke.sh
 
       - name: Pod-to-pod names and internal ports
         run: sh tests/net_smoke.sh

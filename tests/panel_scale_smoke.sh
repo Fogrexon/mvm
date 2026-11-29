@@ -230,7 +230,7 @@ try {
     state.value = 'all';
     state.dispatchEvent(new Event('change', { bubbles: true }));
     const group = document.querySelector('#instance-group');
-    group.value = 'provider';
+    group.value = 'node';
     group.dispatchEvent(new Event('change', { bubbles: true }));
   })()`);
 
@@ -239,7 +239,7 @@ try {
     headers: [...document.querySelectorAll('.pf-table-group-row')].map((r) => r.textContent.replace(/\\s+/g, ' ').trim()),
     rows: document.querySelectorAll('.pf-table-row').length,
   }))()`);
-  check("group-by provider shows counts", grouping.headers.length >= 1 && /total/.test(grouping.headers[0]) && grouping.rows > 0, JSON.stringify(grouping));
+  check("group-by node shows counts", grouping.headers.length >= 1 && /total/.test(grouping.headers[0]) && grouping.rows > 0, JSON.stringify(grouping));
 
   await browser.eval(`(() => {
     const group = document.querySelector('#instance-group');

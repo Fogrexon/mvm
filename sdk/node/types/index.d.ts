@@ -36,14 +36,6 @@ export interface Operation {
   id: unknown; time: string | null; action: string | null; target: string | null;
   status: string | null; detail: string | null; extra: Extra; [key: string]: unknown;
 }
-export interface UpdateInfo {
-  current: string | null; latest: string | null; available: boolean | null;
-  extra: Extra; [key: string]: unknown;
-}
-export interface Session {
-  id: string | null; name: string | null; state: string | null;
-  created_at: string | null; extra: Extra; [key: string]: unknown;
-}
 export interface VolumeAttachment { name: string; path: string; }
 
 export interface RequestOptions {
@@ -51,13 +43,11 @@ export interface RequestOptions {
   timeout?: number; idempotent?: boolean; retry?: boolean | null;
 }
 export interface ClientOptions {
-  /** HTTP base URL. Exactly one of base_url / socket / provider is required. */
+  /** HTTP base URL. Exactly one of base_url / socket is required. */
   base_url?: string; baseUrl?: string;
   token?: string;
   /** Unix socket path; authentication is by peer uid, no token needed. */
   socket?: string;
-  /** Federation provider name; requests go through /v1/providers/<name>/forward. */
-  provider?: string;
   timeout?: number; min_api_version?: string; minApiVersion?: string;
   check?: boolean; retry?: boolean | null; retries?: number;
 }
@@ -85,7 +75,7 @@ export interface HealthResource {
 }
 
 export declare class InstancesResource {
-  list(options?: { provider?: string }): Promise<Instance[]>;
+  list(): Promise<Instance[]>;
   get(name: string): Promise<Instance>;
   create(name: string, profile?: string, options?: {
     template?: string; volumes?: Array<VolumeAttachment | string | Json>;
@@ -131,24 +121,12 @@ export declare class ExposesResource {
 export declare class OperationsResource {
   list(limit?: number): Promise<Operation[]>;
 }
-export declare class UpdateResource {
-  check(): Promise<UpdateInfo>;
-  apply(options?: { no_restart?: boolean }): Promise<Json>;
-}
 export declare class NamesResource {
   list(): Promise<Json>; sync(name?: string | null): Promise<Json>;
 }
-export declare class SessionsResource {
-  list(): never; create(...args: unknown[]): never;
-  delete(...args: unknown[]): never; attach(...args: unknown[]): never;
-}
 export declare class NodesResource { list(): Promise<Json>; }
 export declare class GpusResource { list(): Promise<Json>; }
-export declare class CpuResource {
-  sample(node?: string | null, options?: { history?: boolean }): Promise<Json>;
-}
 export declare class ProfilesResource { list(): Promise<Json>; }
-export declare class ProvidersResource { list(): Promise<Json[]>; }
 export declare class IpPoolResource { report(): Promise<Json>; }
 export declare class GuestsResource { list(): Promise<Json>; }
 
@@ -162,15 +140,11 @@ export declare class MvmClient {
   volumes: VolumesResource;
   nodes: NodesResource;
   gpus: GpusResource;
-  cpu: CpuResource;
   profiles: ProfilesResource;
   tokens: TokensResource;
   exposes: ExposesResource;
   names: NamesResource;
-  sessions: SessionsResource;
   operations: OperationsResource;
-  update: UpdateResource;
-  providers: ProvidersResource;
   ip_pool: IpPoolResource;
   ipPool: IpPoolResource;
   guests: GuestsResource;
@@ -180,7 +154,7 @@ export declare class MvmClient {
     client_timeout?: number; clientTimeout?: number;
   }): Promise<ExecResult>;
   logs(guest: string, options?: { lines?: number }): Promise<Json>;
-  reconcile(options?: { fix?: boolean; include_remote?: boolean }): Promise<Json>;
+  reconcile(options?: { fix?: boolean }): Promise<Json>;
   prune(body?: Json): Promise<Json>;
   request(method: string, path: string, options?: RequestOptions): Promise<unknown>;
 }

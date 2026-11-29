@@ -24,9 +24,6 @@ api:
   # the listening port from this range.
   expose:
     range: [17000, 17999]
-  # `mvm session` (and `mvm enter`) register here: one socket + state file per
-  # open shell.  tmpfs on purpose - a session does not survive a reboot.
-  session_dir: /run/mvm/sessions
   # Agent access inside guests: scoped token + the mvm CLI, written in on
   # create/start. False disables the bootstrap entirely.
   auto_agent: true
@@ -52,11 +49,6 @@ api:
     allowed_volumes: []
     # Template refs an agent token may pick; empty = none may.
     allowed_templates: []
-# `mvm update` installs the wheel published by this repository's release
-# workflow (verified against its SHA256SUMS). A token is needed because the
-# repository is private: MVM_GITHUB_TOKEN, /etc/mvm/github.token, or `gh auth`.
-update:
-  repo: Fogrexon/mvm
 storage:
   rootfs: local-lvm
   templates: local
@@ -186,14 +178,3 @@ profiles:
     gpu: false
     unprivileged: true
     features: nesting=1,keyctl=1
-# ---------------------------------------------------------------- federation
-# Other mvm installations this instance may drive over HTTP. Omit the whole
-# block for local-only operation. `local` is implicit and must not have a url.
-# Each remote needs its own token file, mode 0600 (never reuse the local one).
-#
-# providers:
-#   - name: vps1
-#     url: https://vps1.example.ts.net:8787
-#     token_file: /etc/mvm/providers/vps1.token
-#     verify_tls: true      # false only for self-signed certs
-#     timeout: 10           # seconds per request

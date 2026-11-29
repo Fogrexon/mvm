@@ -56,7 +56,7 @@ echo
 echo "[3] assets and content types"
 for asset in css/base.css css/components.css css/views.css js/app.js js/api.js js/ui.js \
              js/views/overview.js js/views/instances.js js/views/volumes.js \
-             js/views/create.js js/views/guests.js favicon.svg; do
+             js/views/create.js favicon.svg; do
   code="$(status_of "${BASE}/${asset}")"
   ctype="$(content_type_of "${BASE}/${asset}")"
   if [ "$code" != "200" ]; then
@@ -135,14 +135,12 @@ else
 fi
 
 echo
-echo "[8] optional endpoints"
+echo "[8] removed endpoints"
 code="$(status_of "${BASE}/api/providers")"
-if [ "$code" = "200" ]; then
-  pass "/api/providers is available (multi-provider UI)"
-elif [ "$code" = "404" ]; then
-  skip "/api/providers not deployed yet (UI falls back to one local chip)"
+if [ "$code" = "404" ]; then
+  pass "/api/providers is gone (federation removed)"
 else
-  fail "/api/providers -> 200 or 404" "got ${code}"
+  fail "/api/providers -> 404" "got ${code}"
 fi
 
 echo

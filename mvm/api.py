@@ -910,10 +910,18 @@ class Api:
             for label, action in (("names", provisioner.sync_names),
                                   ("guest_cli", provisioner.refresh_guest_cli)):
                 try:
-                    report[label] = action()
+                    result = action()
                 except Exception as exc:  # noqa: BLE001 - reported, not swallowed
                     report[label] = {"error": str(exc)}
                     errors.append({"action": label, "error": str(exc)})
+                    continue
+                report[label] = result
+                if isinstance(result, dict):
+                    for failure in result.get("failed") or []:
+                        errors.append({
+                            "action": f"{label}:{failure.get('name', '?')}",
+                            "error": str(failure.get("error") or failure),
+                        })
         if self._bool(body.get("prune"), False):
             report["prune"] = provisioner.prune_orphans(dry_run=False)
         report["errors"] = errors

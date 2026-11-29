@@ -50,31 +50,7 @@ def free_port():
         return s.getsockname()[1]
 
 
-# -- a stub remote provider (only answers its own bearer token) ---------------
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer  # noqa: E402
-
-REMOTE_TOKEN = "remote-provider-token-0123456789"
-
-
-class Remote(BaseHTTPRequestHandler):
-    protocol_version = "HTTP/1.1"
-
-    def log_message(self, *args):
-        pass
-
-    def do_GET(self):  # noqa: N802
-        ok = self.headers.get("Authorization") == f"Bearer {REMOTE_TOKEN}"
-        status, payload = (200, {"instances": [{"name": "far", "vmid": 360}]}) if ok \
-            else (401, {"error": "bad token"})
-        raw = json.dumps(payload).encode()
-        self.send_response(status)
-        self.send_header("Content-Length", str(len(raw)))
-        self.end_headers()
-        self.wfile.write(raw)
-
-
-remote = ThreadingHTTPServer(("127.0.0.1", 0), Remote)
-threading.Thread(target=remote.serve_forever, daemon=True).start()
 
 me = pwd.getpwuid(os.getuid())
 tmp = tempfile.mkdtemp(prefix="mvm-sock-")
@@ -92,14 +68,7 @@ with open(cfg_path, "w") as fh:
         f"  socket_operators_file: {tmp}/operators\n"
         "  socket_groups: []\n"
         "  socket_mode: '0666'\n"
-        "providers:\n"
-        "  - name: far\n"
-        f"    url: http://127.0.0.1:{remote.server_address[1]}\n"
-        f"    token_file: {tmp}/far.token\n"
     )
-with open(os.path.join(tmp, "far.token"), "w") as fh:
-    fh.write(REMOTE_TOKEN + "\n")
-os.chmod(os.path.join(tmp, "far.token"), 0o600)
 os.environ.pop("MVM_SOCKET", None)
 cfg = load_config(cfg_path)
 
@@ -229,7 +198,7 @@ except CliError as exc:
           "missing socket and token gives a clear error")
 
 # -- agent tokens cannot reach operator-only routes ---------------------------
-for method, path in (("POST", "/v1/providers/vps1/forward"), ("POST", "/v1/console")):
+for method, path in (("POST", "/v1/console"), ("GET", "/v1/operators")):
     try:
         tokens_mod.classify(method, path, {})
         check(False, f"{path} is not available to agent tokens")
@@ -237,16 +206,6 @@ for method, path in (("POST", "/v1/providers/vps1/forward"), ("POST", "/v1/conso
         check(True, f"{path} is not available to agent tokens")
 check(tokens_mod.classify("POST", "/v1/logs", {}) == ("logs", None),
       "/v1/logs needs the 'logs' action")
-
-# -- remote providers through the daemon (token stays unreadable to us) -------
-from mvm.cli import ForwardedRemoteClient  # noqa: E402
-from mvm.providers import ProviderRegistry  # noqa: E402
-
-far = ProviderRegistry.from_config(cfg).get("far")
-# (In production the token is root-only and the daemon is root; here both run
-# as this user, so only the relay path itself is exercised.)
-rows = ForwardedRemoteClient(far, ApiBackend(cfg)).list_instances()
-check([r.get("name") for r in rows] == ["far"], "remote provider reached via the daemon")
 
 # -- console: terminal fds are handed over, exit code comes back ---------------
 child = subprocess.run(

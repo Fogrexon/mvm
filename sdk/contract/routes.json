@@ -15,12 +15,6 @@
       "auth": "operator-socket"
     },
     {
-      "method": "GET",
-      "path": "/v1/cpu",
-      "handler": "cpu",
-      "auth": "any"
-    },
-    {
       "method": "POST",
       "path": "/v1/exec",
       "handler": "exec_guest",
@@ -165,45 +159,9 @@
       "auth": "any"
     },
     {
-      "method": "GET",
-      "path": "/v1/providers",
-      "handler": "providers",
-      "auth": "any"
-    },
-    {
-      "method": "POST",
-      "path": "/v1/providers/{provider}/forward",
-      "handler": "provider_forward",
-      "auth": "any"
-    },
-    {
       "method": "POST",
       "path": "/v1/reconcile",
       "handler": "reconcile",
-      "auth": "operator-socket"
-    },
-    {
-      "method": "GET",
-      "path": "/v1/sessions",
-      "handler": "sessions_list",
-      "auth": "operator-socket"
-    },
-    {
-      "method": "POST",
-      "path": "/v1/sessions",
-      "handler": "session_create",
-      "auth": "operator-socket"
-    },
-    {
-      "method": "DELETE",
-      "path": "/v1/sessions/{session}",
-      "handler": "session_delete",
-      "auth": "operator-socket"
-    },
-    {
-      "method": "POST",
-      "path": "/v1/sessions/{session}/attach",
-      "handler": "session_attach",
       "auth": "operator-socket"
     },
     {
@@ -235,18 +193,6 @@
       "path": "/v1/tokens/{token_id}",
       "handler": "token_revoke",
       "auth": "tokens-admin"
-    },
-    {
-      "method": "GET",
-      "path": "/v1/update",
-      "handler": "update_check",
-      "auth": "read"
-    },
-    {
-      "method": "POST",
-      "path": "/v1/update",
-      "handler": "update_apply",
-      "auth": "update"
     },
     {
       "method": "GET",

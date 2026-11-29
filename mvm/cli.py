@@ -441,12 +441,11 @@ class ApiBackend:
         return self._request("POST", f"/v1/volumes/{name}/detach", body, timeout=600)
 
     # -- misc ----------------------------------------------------------
-    def reconcile(self, fix: bool, include_remote: bool = False,
-                  prune: bool = False) -> dict[str, Any]:
+    def reconcile(self, fix: bool, prune: bool = False) -> dict[str, Any]:
         return self._request(
             "POST",
             "/v1/reconcile",
-            {"fix": fix, "include_remote": include_remote, "prune": prune},
+            {"fix": fix, "prune": prune},
             timeout=600,
         )
 
@@ -935,6 +934,14 @@ def _volume_rows(volumes: list[dict[str, Any]]) -> list[dict[str, Any]]:
 # commands
 # ---------------------------------------------------------------------------
 
+def _warn_agent(result: dict[str, Any]) -> None:
+    """Surface a failed agent bootstrap without pretending the create failed."""
+    agent = result.get("agent")
+    if isinstance(agent, dict) and agent.get("error"):
+        print(f"mvm: warning: agent provisioning failed for"
+              f" {result.get('name')}: {agent['error']}", file=sys.stderr)
+
+
 def cmd_create(cfg: dict[str, Any], args: argparse.Namespace) -> int:
     backend = get_backend(cfg)
     gpu_id = args.gpu
@@ -973,6 +980,7 @@ def cmd_create(cfg: dict[str, Any], args: argparse.Namespace) -> int:
             print(f"  gpu: {result['gpu_id']} ({result.get('gpu_mode')})")
         for volume in result.get("volumes") or []:
             print(f"  volume: {volume['volume']} -> {volume['mount_path']}")
+        _warn_agent(result)
     return 0
 
 
@@ -1041,6 +1049,7 @@ def cmd_power(action: str):
                 f"{action}: {result.get('name')} vmid={result.get('vmid')}"
                 f" node={result.get('node')} state={result.get('state')}"
             )
+            _warn_agent(result)
         return 0
 
     return handler
@@ -1481,8 +1490,6 @@ def cmd_token(cfg: dict[str, Any], args: argparse.Namespace) -> int:
 
     if action == "issue":
         actions = args.actions
-        if args.all_actions:
-            actions = tokens_mod.WILDCARD
         if (args.spawn_profile or args.spawn_volume or args.spawn_gpu
                 or args.spawn_template) and not actions:
             actions = ",".join(list(tokens_mod.DEFAULT_ACTIONS) + ["create", "delete"])
@@ -2000,8 +2007,6 @@ def build_parser() -> argparse.ArgumentParser:
                              help="comma list (default: inspect,exec,start,stop,"
                                   "restart,logs). '*' means every action, including"
                                   " ones added later")
-    token_issue.add_argument("--all", dest="all_actions", action="store_true",
-                             help="shortcut for --actions '*' (operator-grade sandbox)")
     token_issue.add_argument("--target", action="append", default=[],
                              help="another existing instance this token may also"
                                   " operate (repeatable). '*' means every instance,"

@@ -10,9 +10,8 @@ from ._base import Resource
 
 
 class InstancesResource(Resource):
-    def list(self, *, provider: str | None = None) -> list[Instance]:
-        params = {"provider": provider} if provider else None
-        payload = self._get("/v1/instances", params=params)
+    def list(self) -> list[Instance]:
+        payload = self._get("/v1/instances")
         return [Instance.from_dict(row) for row in payload["instances"]]
 
     def get(self, name: str) -> Instance:

@@ -16,15 +16,14 @@ npm i github:Fogrexon/mvm#sdk/node
 
 ## 接続方式
 
-3 方式を同じ表面で扱う（一度に 1 つだけ指定）。
+2 方式を同じ表面で扱う（一度に 1 つだけ指定）。
 
 ```python
 MvmClient(base_url="http://192.168.11.9:8787", token=os.environ["MVM_TOKEN"])
 MvmClient(socket="/run/mvm/mvm.sock")            # トークン不要・peer uid 認証
-MvmClient(provider="vps1", token=os.environ["MVM_TOKEN"])  # /forward 経由
 ```
 
-Node は `base_url` / `socket` / `provider`（camelCase の `baseUrl` も可）。JS のコンストラクタは待てないため、生成時の health チェックは `await client.ready` で完了を待つ（`check: false` でスキップ）。
+Node は `base_url` / `socket`（camelCase の `baseUrl` も可）。JS のコンストラクタは待てないため、生成時の health チェックは `await client.ready` で完了を待つ（`check: false` でスキップ）。
 
 ## Python の例
 
@@ -75,7 +74,7 @@ await mvm.instances.destroy(inst.name);
 - **リトライ**: `GET` と `start` / `stop` / `restart` は冪等なので既定で最大 3 回（指数バックオフ）。`exec` / `create` / `destroy` は既定でリトライしない。`retry=` で上書き可。
 - **`size_hint` は持たない**: 0.8.0 で API から削除済み。ボリューム作成・adopt に渡さない。
 - **`stdin_b64` は加算的**: 0.8.0 で追加。`exec(..., stdin=b"...")` が自動で base64 化する。省略時は 0.7.1 と同一挙動。
-- **operator socket 専用**: `sessions` / `console` / `operators` は HTTP クライアントから使わない。`sessions.*` は `MvmUnsupportedError` を投げる。routes.json に無いルートは SDK にも無い。
+- **operator socket 専用**: `console` / `operators` は HTTP クライアントから使わない。routes.json に無いルートは SDK にも無い。
 
 ## 契約が変わったらどうするか
 
@@ -85,14 +84,13 @@ await mvm.instances.destroy(inst.name);
 2. `python3 scripts/gen-contract.py` で `routes.json` を再生成し、差分を PR 本文に書く。
 3. 両 SDK に必要な resource メソッドを追加する（routes.json に無いルートは SDK にも無い）。
 4. `sdk/contract/conformance/*.json` にケースを足す（要求と期待値だけを書き、言語固有のコードは書かない）。両 SDK のランナーが同じファイルを読む。
-5. `tests/sdk_smoke.sh` を走らせる。`gen-contract.py --check` が古い `routes.json` を検出して失敗させる。CI と `mvm-dev-check` から毎回実行される。
+5. `tests/sdk_smoke.sh` を走らせる。`gen-contract.py --check` が古い `routes.json` を検出して失敗させる。CI から毎回実行される。
 
 実 API に対する疎通確認では、読み取り系だけを使う。Pod を作る検証は同一ターン内で destroy すること。
 
 ## テスト
 
 ```
-cd /workspace/src
 sh tests/sdk_smoke.sh
 ```
 

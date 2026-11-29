@@ -37,11 +37,11 @@ def check(cond, what):
     print(f"ok {CHECKS:02d} - {what}")
 
 
-check(except_exception <= 32,
-      f"except Exception: {except_exception} <= 32")
-check(except_pass_only <= 66,
-      f"except handlers whose body is only pass: {except_pass_only} <= 66")
-check(check_false <= 9, f"check=False call sites: {check_false} <= 9")
+check(except_exception <= 20,
+      f"except Exception: {except_exception} <= 20")
+check(except_pass_only <= 35,
+      f"except handlers whose body is only pass: {except_pass_only} <= 35")
+check(check_false <= 5, f"check=False call sites: {check_false} <= 5")
 
 doc = REPO / "docs/design-principles.md"
 check(doc.exists(), "docs/design-principles.md exists")

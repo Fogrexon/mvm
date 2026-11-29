@@ -205,8 +205,8 @@ mvm exec demo -- hostname
 mvm destroy demo
 ```
 
-`mvm enter` / `mvm exec` work on **any** container on the node, including ones
-you made by hand with `pct create` — pass either the mvm name, the PVE hostname,
+`mvm enter` / `mvm exec` work on **mvm-managed instances** only; containers made
+by hand with `pct create` are out of scope. Pass the mvm name, the PVE hostname,
 or the VMID.
 
 ---

@@ -174,7 +174,6 @@ if [ "$RSYNC" = 1 ]; then
         --exclude=/.git/ --exclude=/__pycache__/ --exclude='*.pyc' \
         --exclude=/build/ --exclude=/dist/ --exclude='*.egg-info/' \
         --exclude='*.bak-*' --exclude=/tests/ --exclude=/.github/ \
-        --exclude=/dev/ \
         "$HERE"/ "$MVM_HOME"/
 else
     run_sh_copy() {
@@ -184,17 +183,15 @@ else
             ( cd "$HERE" && tar -cf - \
                 --exclude=.git --exclude=__pycache__ --exclude=build \
                 --exclude=dist --exclude='*.egg-info' --exclude='*.bak-*' \
-                --exclude=config.yaml --exclude=tests --exclude=.github \
-                --exclude=dev . ) \
+                --exclude=config.yaml --exclude=tests --exclude=.github . ) \
                 | tar -xf - -C "$MVM_HOME"
         fi
     }
     run_sh_copy
 fi
-# Never keep the checkout's ownership: the source can live on a volume (the
-# dev container's /workspace is owned by that container's root, i.e. a mapped
-# uid on this host), and a non-root-owned /opt/mvm is writable by an
-# unprivileged guest - which would let any pod rewrite the control plane.
+# Never keep the checkout's ownership: the source can live on a volume whose
+# owner is a mapped container uid, and a non-root-owned /opt/mvm is writable by
+# an unprivileged guest - which would let any pod rewrite the control plane.
 run chown -R 0:0 "$MVM_HOME"
 run chmod -R go-w "$MVM_HOME"
 # Compatibility path for the panel: /opt/mvm/web.
@@ -225,12 +222,10 @@ info "$BIN_DIR/mvm, $BIN_DIR/mvm-panel"
 # ------------------------------------------------------------------- state --
 step "Preparing $MVM_ETC and $MVM_STATE"
 if [ "$DRY_RUN" = 1 ]; then
-    printf '    %s+ install -d -m 0755 %s %s/providers %s/providers 0700%s\n' \
-        "$DIM" "$MVM_ETC" "$MVM_ETC" "$MVM_STATE" "$OFF"
+    printf '    %s+ install -d -m 0755 %s%s\n' "$DIM" "$MVM_ETC" "$OFF"
     printf '    %s+ install -d -m 0700 %s%s\n' "$DIM" "$MVM_STATE" "$OFF"
 else
     install -d -m 0755 "$MVM_ETC"
-    install -d -m 0750 "$MVM_ETC/providers"
     install -d -m 0700 "$MVM_STATE"
 fi
 
@@ -287,14 +282,9 @@ else
     fi
 fi
 # Secrets are never group- or world-readable, whatever an older install left.
-for secret in "$MVM_ETC/token" "$MVM_ETC"/providers/*.token; do
-    [ -e "$secret" ] || continue
-    run chown root:root "$secret"
-    run chmod 0600 "$secret"
-done
-if [ -d "$MVM_ETC/providers" ]; then
-    run chown root:root "$MVM_ETC/providers"
-    run chmod 0750 "$MVM_ETC/providers"
+if [ -e "$MVM_ETC/token" ]; then
+    run chown root:root "$MVM_ETC/token"
+    run chmod 0600 "$MVM_ETC/token"
 fi
 
 # ------------------------------------------------------------------- units --
@@ -410,13 +400,17 @@ else
     # Refresh the ones that lag behind this version, so an upgrade reaches the
     # guests without anyone entering them.
     if [ "$RESTART" = 1 ]; then
-        if out=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 5 \
-                 --unix-socket /run/mvm/mvm.sock http://mvm/v1/health 2>/dev/null); then
-            if [ "$out" = "200" ]; then
-                if refreshed=$(curl -sS --max-time 300 --unix-socket /run/mvm/mvm.sock \
+        health=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 5 \
+                 --unix-socket /run/mvm/mvm.sock http://mvm/v1/health 2>/dev/null) \
+            || health=000
+        if [ "$health" != "200" ]; then
+            warn "guest CLI refresh skipped: mvm-api is not healthy (HTTP $health)"
+        elif ! refreshed=$(curl -sS --max-time 300 --unix-socket /run/mvm/mvm.sock \
                         -X POST -H 'Content-Type: application/json' -d '{"fix":true}' \
                         http://mvm/v1/reconcile 2>/dev/null); then
-                    summary=$(printf '%s' "$refreshed" | python3 -c '
+            die "could not refresh the in-guest CLI (mvm reconcile --fix failed)"
+        else
+            summary=$(printf '%s' "$refreshed" | python3 -c '
 import json
 import sys
 
@@ -428,15 +422,23 @@ print(", ".join(
     for r in rows
 ))
 ' 2>/dev/null) || summary=""
-                    if [ -n "$summary" ]; then
-                        info "guest CLI refreshed: $summary"
-                    else
-                        info "guest CLI: every running pod already has $(mvm --version | awk '{print $2}')"
-                    fi
-                else
-                    warn "could not refresh the in-guest CLI (mvm reconcile --fix)"
-                fi
+            if [ -n "$summary" ]; then
+                info "guest CLI refreshed: $summary"
+            else
+                info "guest CLI: every running pod already has $(mvm --version | awk '{print $2}')"
             fi
+            failures=$(printf '%s' "$refreshed" | python3 -c '
+import json
+import sys
+
+data = json.load(sys.stdin)
+cli = data.get("guest_cli") or {}
+print("; ".join(
+    "{0}: {1}".format(r.get("name"), r.get("error"))
+    for r in cli.get("failed") or []
+))
+' 2>/dev/null) || failures=""
+            [ -z "$failures" ] || die "guest CLI refresh failed: $failures"
         fi
     fi
 fi

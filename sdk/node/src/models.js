@@ -8,8 +8,6 @@ export const FIELDS = {
   token: ['id', 'instance', 'actions', 'targets', 'expires_at', 'note'],
   exposure: ['name', 'instance', 'guest_port', 'listen_port', 'address', 'listening'],
   operation: ['id', 'time', 'action', 'target', 'status', 'detail'],
-  update: ['current', 'latest', 'available'],
-  session: ['id', 'name', 'state', 'created_at'],
 };
 
 export function fromDict(data, known = []) {

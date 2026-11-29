@@ -16,7 +16,6 @@ from .errors import (
     MvmVersionError,
 )
 from .models import (
-    CpuSample,
     ExecResult,
     Exposure,
     Gpu,
@@ -26,10 +25,7 @@ from .models import (
     Node,
     Operation,
     Profile,
-    Provider,
-    Session,
     Token,
-    UpdateInfo,
     Volume,
     VolumeAttachment,
 )
@@ -42,7 +38,7 @@ __all__ = [
     "MvmTransportError",
     "MvmVersionError",
     "MvmUnsupportedError",
-    "CpuSample", "ExecResult", "Exposure", "Gpu", "Health", "Instance",
-    "NameEntry", "Node", "Operation", "Profile", "Provider", "Session",
-    "Token", "UpdateInfo", "Volume", "VolumeAttachment",
+    "ExecResult", "Exposure", "Gpu", "Health", "Instance",
+    "NameEntry", "Node", "Operation", "Profile", "Token", "Volume",
+    "VolumeAttachment",
 ]

@@ -26,7 +26,7 @@ BASE = [sys.executable, "-m", "mvm"]
 
 # Global options every command accepts (argparse parent parsers).
 GLOBAL_FLAGS = {"--help", "-h", "--version", "--config", "-o", "--output",
-                "--mode", "--provider"}
+                "--mode"}
 VALUE_RE = __import__("re").compile(r"^-?\d+$")   # a negative number is a value
 SKIP_COMMANDS = {"mvm-remote"}   # the in-guest curl wrapper, not this CLI
 

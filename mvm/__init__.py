@@ -38,7 +38,7 @@ from .config import (
 )
 from .db import Database, DbError
 
-__version__ = "2.1.2"
+__version__ = "3.0.0"
 
 __all__ = [
     "__version__",
@@ -63,7 +63,6 @@ _SUBMODULES = frozenset(
         "api",
         "cli",
         "config",
-        "cpu",
         "db",
         "dns",
         "expose",
@@ -71,10 +70,8 @@ _SUBMODULES = frozenset(
         "panel",
         "profiles",
         "provision",
-        "providers",
         "pve",
         "reconcile",
-        "session",
         "tokens",
         "volumes",
     }

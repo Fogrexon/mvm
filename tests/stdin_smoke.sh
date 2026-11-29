@@ -176,7 +176,7 @@ token_path.write_text("smoke-token\n", encoding="utf-8")
 token_path.chmod(0o600)
 cfg = {"api": {"host": "127.0.0.1", "port": server.server_address[1],
                "socket": ""}, "token_file": str(token_path)}
-cli_mod.backend_for = lambda cfg, name: cli_mod.ApiBackend(cfg)
+cli_mod.get_backend = lambda cfg, **kwargs: cli_mod.ApiBackend(cfg)
 
 
 def run_cli(argv, stdin_bytes=None):
@@ -191,7 +191,7 @@ def run_cli(argv, stdin_bytes=None):
             rc = cli_mod.cmd_exec(
                 cfg, argparse.Namespace(guest="pod", command=argv, timeout=30,
                                         stdin=stdin_bytes is not None,
-                                        tty=False, provider=None, output="text"))
+                                        output="text"))
     finally:
         sys.stdin = saved_stdin
     return rc, out.getvalue(), err.getvalue()
@@ -214,8 +214,8 @@ try:
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
         rc = cli_mod.cmd_exec(
             cfg, argparse.Namespace(guest="pod", command=["--stdin", "md5sum"],
-                                    timeout=30, stdin=False, tty=False,
-                                    provider=None, output="text"))
+                                    timeout=30, stdin=False,
+                                    output="text"))
 finally:
     sys.stdin = saved_stdin
 check(rc == 0 and out.getvalue().split()[0] == expected,

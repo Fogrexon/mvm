@@ -19,7 +19,7 @@ browser ──HTTP──▶ mvm/panel.py (127.0.0.1:8790, root)
 | `web/index.html` | SPA shell, nav, inline icon sprite |
 | `web/css/base.css` | tokens, background layers, topbar, footer, layout |
 | `web/css/components.css` | glass panels, buttons, chips, rings, toasts, modals, fields |
-| `web/css/views.css` | overview / instances / volumes / create / spaces layouts + breakpoints |
+| `web/css/views.css` | overview / instances / volumes / create layouts + breakpoints |
 | `web/js/app.js` | hash router, poll loop, chrome (status, sync) |
 | `web/js/api.js` | same-origin fetch client (`<base>/api/...`) |
 | `web/js/store.js` | shared state + refresh hook |
@@ -81,7 +81,7 @@ reads 60 s.
 
 ### API endpoints the UI uses
 
-`GET /v1/health`, `/v1/nodes`, `/v1/gpus`, `/v1/guests`, `/v1/instances`,
+`GET /v1/health`, `/v1/nodes`, `/v1/gpus`, `/v1/instances`,
 `/v1/volumes`, `/v1/volumes/{name}`, `/v1/operations?limit=N`, `/v1/profiles`;
 `POST /v1/instances` (with `dry_run`), `POST
 /v1/instances/{name}/start|stop|restart`, `DELETE /v1/instances/{name}`,
@@ -153,7 +153,7 @@ regardless of prefix.
   placement/vmid/`pct create` plan before anything is executed.
 
 Polling: one interval per active view (~2.5 s). Endpoints declare an `every`
-multiplier so Proxmox-backed calls (nodes, guests, gpus) run every 2–4 ticks.
+multiplier so Proxmox-backed calls (nodes, gpus) run every 2–4 ticks.
 Overlapping ticks are skipped, the interval stops while the tab is hidden, and
 DOM is keyed-reconciled so focus/scroll/animations survive a refresh. Numbers and
 rings tween; `prefers-reduced-motion` disables animation and the starfield.

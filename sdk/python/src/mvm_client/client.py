@@ -15,7 +15,6 @@ from typing import Any
 from .errors import MvmError, MvmTransportError, MvmVersionError
 from .models import ExecResult
 from .resources import (
-    CpuResource,
     GuestsResource,
     ExposesResource,
     GpusResource,
@@ -26,10 +25,7 @@ from .resources import (
     NodesResource,
     OperationsResource,
     ProfilesResource,
-    ProvidersResource,
-    SessionsResource,
     TokensResource,
-    UpdateResource,
     VolumesResource,
 )
 
@@ -58,9 +54,8 @@ def _version(value: str | None) -> tuple[int, ...]:
 class MvmClient:
     """A dependency-free client for the mvm REST API.
 
-    Exactly one connection mode is used: ``base_url`` (HTTP + bearer token),
-    ``socket`` (unix socket, uid authentication, no token), or ``provider``
-    (HTTP via ``/v1/providers/<name>/forward``).
+    Exactly one connection mode is used: ``base_url`` (HTTP + bearer token) or
+    ``socket`` (unix socket, uid authentication, no token).
     """
 
     def __init__(
@@ -69,20 +64,18 @@ class MvmClient:
         base_url: str | None = None,
         token: str | None = None,
         socket: str | None = None,  # noqa: A002 - part of the public surface
-        provider: str | None = None,
         timeout: float = 30.0,
         min_api_version: str | None = None,
         check: bool = True,
         retry: bool | None = None,
         retries: int = 3,
     ) -> None:
-        modes = [bool(base_url), bool(socket), bool(provider)]
+        modes = [bool(base_url), bool(socket)]
         if sum(modes) != 1:
-            raise ValueError("pass exactly one of base_url, socket or provider")
+            raise ValueError("pass exactly one of base_url or socket")
         self.base_url = base_url.rstrip("/") if base_url else None
         self.token = token
         self.socket_path = socket
-        self.provider = provider
         self.timeout = float(timeout)
         self.retry_default = retry
         self.retries = max(1, int(retries))
@@ -93,15 +86,11 @@ class MvmClient:
         self.volumes = VolumesResource(self)
         self.nodes = NodesResource(self)
         self.gpus = GpusResource(self)
-        self.cpu = CpuResource(self)
         self.profiles = ProfilesResource(self)
         self.tokens = TokensResource(self)
         self.exposes = ExposesResource(self)
         self.names = NamesResource(self)
-        self.sessions = SessionsResource(self)
         self.operations = OperationsResource(self)
-        self.update = UpdateResource(self)
-        self.providers = ProvidersResource(self)
         self.ip_pool = IpPoolResource(self)
         self.guests = GuestsResource(self)
 
@@ -138,9 +127,8 @@ class MvmClient:
         return self.request("POST", "/v1/logs",
                             body={"guest": guest, "lines": lines})
 
-    def reconcile(self, *, fix: bool = False, include_remote: bool = False) -> dict[str, Any]:
-        return self.request("POST", "/v1/reconcile",
-                            body={"fix": fix, "include_remote": include_remote})
+    def reconcile(self, *, fix: bool = False) -> dict[str, Any]:
+        return self.request("POST", "/v1/reconcile", body={"fix": fix})
 
     def prune(self, body: dict[str, Any] | None = None) -> dict[str, Any]:
         return self.request("POST", "/v1/prune", body=body or {})
@@ -161,13 +149,6 @@ class MvmClient:
         if do_retry is None:
             do_retry = idempotent or method == "GET"
         attempts = self.retries if do_retry else 1
-
-        forwarded = False
-        if self.provider:
-            target = path + ("?" + urllib.parse.urlencode(params) if params else "")
-            body = {"method": method, "path": target, "body": body or {}}
-            method, path, params = "POST", f"/v1/providers/{urllib.parse.quote(self.provider, safe='')}/forward", None
-            forwarded = True
 
         query = urllib.parse.urlencode(params) if params else ""
         full_path = path + ("?" + query if query else "")
@@ -196,12 +177,6 @@ class MvmClient:
             if status >= 400:
                 raise MvmError.from_response(status, payload,
                                              method=method, path=path)
-            if forwarded:
-                if not isinstance(payload, dict) or "payload" not in payload:
-                    raise MvmError(200, "bad_forward",
-                                   "provider forward response has no payload",
-                                   payload, method=method, path=path)
-                return payload["payload"]
             return payload
         raise AssertionError("unreachable")  # pragma: no cover
 

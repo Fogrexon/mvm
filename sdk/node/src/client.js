@@ -4,10 +4,9 @@ import http from 'node:http';
 import { MvmError, MvmTransportError, MvmVersionError } from './errors.js';
 import { fromDict, FIELDS } from './models.js';
 import {
-  CpuResource, ExposesResource, GpusResource, GuestsResource, HealthResource,
+  ExposesResource, GpusResource, GuestsResource, HealthResource,
   InstancesResource, IpPoolResource, NamesResource, NodesResource,
-  OperationsResource, ProfilesResource, ProvidersResource, SessionsResource,
-  TokensResource, UpdateResource, VolumesResource,
+  OperationsResource, ProfilesResource, TokensResource, VolumesResource,
 } from './resources/index.js';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -42,15 +41,14 @@ export class MvmClient {
   constructor(options = {}) {
     const baseUrl = options.base_url ?? options.baseUrl ?? null;
     const minApiVersion = options.min_api_version ?? options.minApiVersion ?? null;
-    const { token = null, socket = null, provider = null,
+    const { token = null, socket = null,
       timeout = 30, check = true, retry = null, retries = 3 } = options;
-    const modes = [Boolean(baseUrl), Boolean(socket), Boolean(provider)];
+    const modes = [Boolean(baseUrl), Boolean(socket)];
     if (modes.filter(Boolean).length !== 1)
-      throw new Error('pass exactly one of base_url, socket or provider');
+      throw new Error('pass exactly one of base_url or socket');
     this.baseUrl = baseUrl ? baseUrl.replace(/\/+$/, '') : null;
     this.token = token;
     this.socketPath = socket;
-    this.provider = provider;
     this.timeout = Number(timeout);
     this.retryDefault = retry;
     this.retries = Math.max(1, Number(retries));
@@ -62,15 +60,11 @@ export class MvmClient {
     this.volumes = new VolumesResource(this);
     this.nodes = new NodesResource(this);
     this.gpus = new GpusResource(this);
-    this.cpu = new CpuResource(this);
     this.profiles = new ProfilesResource(this);
     this.tokens = new TokensResource(this);
     this.exposes = new ExposesResource(this);
     this.names = new NamesResource(this);
-    this.sessions = new SessionsResource(this);
     this.operations = new OperationsResource(this);
-    this.update = new UpdateResource(this);
-    this.providers = new ProvidersResource(this);
     this.ip_pool = new IpPoolResource(this);
     this.ipPool = this.ip_pool; // camelCase alias
     this.guests = new GuestsResource(this);
@@ -111,7 +105,7 @@ export class MvmClient {
 
   reconcile(options = {}) {
     return this.request('POST', '/v1/reconcile', {
-      body: { fix: Boolean(options.fix), include_remote: Boolean(options.includeRemote) },
+      body: { fix: Boolean(options.fix) },
     });
   }
 
@@ -126,18 +120,9 @@ export class MvmClient {
     if (doRetry === null || doRetry === undefined)
       doRetry = idempotent || method === 'GET';
     const attempts = doRetry ? this.retries : 1;
-    let actualMethod = method;
-    let actualPath = path;
-    let actualBody = body;
-    let forwarded = false;
-    if (this.provider) {
-      const query = params ? '?' + new URLSearchParams(params).toString() : '';
-      actualBody = { method, path: path + query, body: body ?? {} };
-      actualPath = `/v1/providers/${encodeURIComponent(this.provider)}/forward`;
-      actualMethod = 'POST';
-      params = undefined;
-      forwarded = true;
-    }
+    const actualMethod = method;
+    const actualPath = path;
+    const actualBody = body;
     const query = params ? '?' + new URLSearchParams(params).toString() : '';
     const fullPath = actualPath + query;
     const raw = actualBody === undefined ? null : JSON.stringify(actualBody);
@@ -175,12 +160,6 @@ export class MvmClient {
       }
       if (response.status >= 400)
         throw MvmError.fromResponse(response.status, payload, actualMethod, actualPath);
-      if (forwarded) {
-        if (!payload || typeof payload !== 'object' || !('payload' in payload))
-          throw new MvmError(200, 'bad_forward',
-            'provider forward response has no payload', payload);
-        return payload.payload;
-      }
       return payload;
     }
     throw new Error('unreachable');

@@ -1,9 +1,9 @@
 #!/bin/sh
 # SDK smoke: contract freshness + both SDKs against the real in-process API.
 #
-# mvm-dev-check already globs tests/*_smoke.sh, so adding this file is enough
-# to hook it into the gate.  Node is optional: when it is missing (or older
-# than 20), the Node half is skipped with an explicit message.
+# The repository gate globs tests/*_smoke.sh, so adding this file is enough to
+# hook it in.  Node is optional: when it is missing (or older than 20), the Node
+# half is skipped with an explicit message.
 set -eu
 
 REPO=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)

@@ -59,7 +59,7 @@ compares an md5 list of every file on both sides.
 Doing it by hand is the same four steps; the script is the reference for the
 exact `authorized_keys` / `systemctl start ssh` / `md5sum` sequence.
 
-### Measured (2026-11-28, mvm-dev → mvm-dev-p0t, lightweight, same bridge)
+### Measured (2026-11-28, lightweight instance → child, same bridge)
 
 | case | result |
 | --- | --- |

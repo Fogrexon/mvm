@@ -4,9 +4,8 @@ import { fromDict, execResult, FIELDS } from '../models.js';
 const instance = (data) => fromDict(data, FIELDS.instance);
 
 export class InstancesResource extends Resource {
-  async list(options = {}) {
-    const payload = await this.client.request('GET', '/v1/instances',
-      { params: options.provider ? { provider: options.provider } : undefined });
+  async list() {
+    const payload = await this.client.request('GET', '/v1/instances');
     return payload.instances.map(instance);
   }
 

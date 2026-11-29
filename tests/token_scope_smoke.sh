@@ -1,9 +1,9 @@
 #!/bin/sh
-# Smoke test for the two node-root actions an operator-trusted pod may carry:
-# `templates` (OCI image -> LXC template) and `update` (install a release).
+# Smoke test for the remaining node-root action an operator-trusted pod may
+# carry: `templates` (OCI image -> LXC template).
 #
-# Covers default deny for a plain pod token, that neither action implies the
-# other, and that delegation cannot hand out either without holding it.
+# Covers default deny for a plain pod token, that a retired action cannot be
+# granted or delegated, and that the read-only route set matches the API.
 #
 #   ./tests/token_scope_smoke.sh
 set -eu
@@ -39,7 +39,7 @@ class FakeDb:
 def agent(*actions):
     return tokens.Principal(
         admin=False,
-        token={"id": 7, "instance": "mvm-dev", "actions": ",".join(actions)},
+        token={"id": 7, "instance": "agent", "actions": ",".join(actions)},
     )
 
 
@@ -70,43 +70,48 @@ check("templates" in tokens.KNOWN_ACTIONS,
       "the templates grant remains after the Cua Spaces removal")
 check("spaces" not in tokens.KNOWN_ACTIONS,
       "the removed spaces grant is gone")
-check(tokens.classify("GET", "/v1/update", {}) == ("read", None),
-      "GET /v1/update is a version check")
-check(tokens.classify("POST", "/v1/update", {}) == ("update", None),
-      "POST /v1/update needs 'update'")
+check("update" not in tokens.KNOWN_ACTIONS,
+      "the removed self-update grant is gone")
+try:
+    tokens.normalise_actions("update")
+    check(False, "a retired action cannot be issued")
+except tokens.TokenError:
+    check(True, "a retired action cannot be issued")
+try:
+    agent("inspect", "update")
+    check(False, "a stored token with a retired action is refused")
+except tokens.TokenError as exc:
+    check("update" in str(exc), "a stored token with a retired action is refused")
 
-# --- what the development container is issued --------------------------
-dev = agent("inspect", "exec", "start", "stop", "restart", "logs", "create",
-            "delete", "tokens", "templates", "update")
-check(allowed(dev, "GET", "/v1/update"),
-      "the dev token may check for a release")
-check(allowed(dev, "POST", "/v1/update", {"no_restart": True}),
-      "the dev token may install a release")
+# --- the read-only route set matches the API ---------------------------
+for path in ("/v1/nodes", "/v1/gpus", "/v1/profiles", "/v1/ip-pool",
+             "/v1/operations", "/v1/templates"):
+    check(tokens.classify("GET", path, {}) == ("read", None),
+          f"GET {path} is a read")
+for path in ("/v1/cpu", "/v1/providers", "/v1/update"):
+    try:
+        tokens.classify("GET", path, {})
+        check(False, f"removed route GET {path} is not classified")
+    except tokens.TokenError:
+        check(True, f"removed route GET {path} is not classified")
 
 # --- default deny for a plain pod token --------------------------------
 plain = agent(*tokens.DEFAULT_ACTIONS)
-check(not allowed(plain, "POST", "/v1/update", {}),
-      "a default token cannot install a release")
-check(allowed(plain, "GET", "/v1/update"),
-      "a default token can still check the version")
-
-# --- neither grant implies the other -----------------------------------
-templates = agent("inspect", "templates")
-check(not allowed(templates, "POST", "/v1/update", {}),
-      "'templates' does not carry 'update'")
-updater = agent("inspect", "update")
-check(not delegates(updater, "templates"),
-      "'update' cannot delegate 'templates'")
+check(allowed(plain, "GET", "/v1/nodes"),
+      "a default token may read cluster-wide state")
+check(not allowed(plain, "POST", "/v1/templates/build", {}),
+      "a default token cannot build a template")
 
 # --- delegation never escalates ---------------------------------------
 issuer = agent("inspect", "tokens", "templates")
 check(delegates(issuer, "templates"),
       "a 'templates' token may delegate 'templates'")
 check(not delegates(issuer, "update"),
-      "a token without 'update' cannot delegate it")
-check(delegates(dev, "update"), "the dev token may delegate 'update'")
+      "a token cannot delegate a retired action")
 check(not delegates(agent("inspect", "tokens"), "templates"),
       "a plain token cannot delegate 'templates'")
+check(not delegates(plain, "*"),
+      "a plain token cannot delegate the wildcard")
 
 print(f"\n{CHECKS} checks passed")
 PY

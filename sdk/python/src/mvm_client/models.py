@@ -152,14 +152,6 @@ class Profile(Model):
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class CpuSample(Model):
-    node: str | None = None
-    cores: Any = None
-    history: Any = None
-    extra: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
 class Token(Model):
     id: int | None = None
     instance: str | None = None
@@ -197,32 +189,4 @@ class NameEntry(Model):
     name: str | None = None
     vmid: int | None = None
     address: str | None = None
-    extra: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class UpdateInfo(Model):
-    current: str | None = None
-    latest: str | None = None
-    available: bool | None = None
-    extra: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class Session(Model):
-    id: str | None = None
-    name: str | None = None
-    state: str | None = None
-    created_at: str | None = None
-    extra: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class Provider(Model):
-    name: str | None = None
-    kind: str | None = None
-    reachable: bool | None = None
-    version: str | None = None
-    url: str | None = None
-    error: str | None = None
     extra: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)

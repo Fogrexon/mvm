@@ -4,6 +4,48 @@ All notable changes to mvm are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.0.0] - 2026-11-29
+
+### Removed
+
+- BREAKING: federation. The `providers` config block, `/v1/providers` and
+  `/v1/providers/{provider}/forward`, the provider token files under
+  `/etc/mvm/providers`, provider-aware CLI/SDK transports and all provider
+  views in the panel are gone. mvm talks to the local API only.
+- BREAKING: self-update. `mvm update`, `/v1/update`, the `update` token action
+  and the `update.repo` config key are gone. Install releases with the normal
+  `deploy.sh` upgrade path or a wheel over `/opt/mvm`.
+- BREAKING: persistent sessions. `mvm session` (`new`/`ls`/`attach`/`kill`),
+  `/v1/sessions`, the session holder/directory and its config key are gone.
+  `mvm enter` is now a one-shot console again: it runs `pct enter` on the
+  caller's terminal and returns its exit code; nothing survives a disconnect.
+  `mvm exec -t/--tty` (which used the session machinery) is also gone; use
+  `mvm enter` for a terminal and `mvm exec` for command output.
+- BREAKING: the CPU sampler. `/v1/cpu`, `mvm/cpu.py`, the sample models and the
+  panel's separate CPU view are gone. Per-node CPU figures stay in
+  `/v1/nodes` and the overview rings.
+- BREAKING: the `dev/` development container. `mvm-dev`, `mvm-dev-check`,
+  `mvm-dev-deploy` and the root-side `mvm-dev-deployd` are deleted along with
+  their deploy/CI/documentation hooks. `deploy.sh` no longer excludes or
+  mentions `dev/`.
+- BREAKING: `mvm token issue --all`. Use `--actions '*'` (the same wildcard).
+- BREAKING: the `--provider` (`exec`) and `--include-remote` (`reconcile`)
+  options, and the corresponding SDK arguments.
+
+### Migration
+
+- A stored agent token that still carries the `update` action is now refused
+  loudly (`action_forbidden`) instead of silently keeping a grant with no
+  route. Revoke it (`mvm token revoke ID`) and issue a new token.
+- `mvm enter` no longer re-attaches to a detached shell. Run it again for a
+  fresh console; use `mvm exec` for non-interactive commands.
+- Replace `mvm token issue ... --all` with `mvm token issue ... --actions '*'`.
+- Remove `session_dir`, `update:` and `providers:` from `/etc/mvm/config.yaml`;
+  they are ignored. Existing `mvm update` installs should switch to
+  `deploy.sh`. Existing `/etc/mvm/providers/` tokens can be deleted.
+- The panel no longer has provider or CPU views; `/v1/cpu`,
+  `/v1/providers` and `/v1/sessions` now return 404.
+
 ## [2.1.2] - 2026-11-29
 
 ### Fixed
