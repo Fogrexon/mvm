@@ -52,12 +52,6 @@
             </a>
           </li>
           <li>
-            <a class="nav-link" href="#/cpu" data-route="cpu">
-              <svg class="icon" aria-hidden="true"><use href="#i-cpu"></use></svg>
-              <span>CPU cores</span>
-            </a>
-          </li>
-          <li>
             <a class="nav-link" href="#/instances" data-route="instances">
               <svg class="icon" aria-hidden="true"><use href="#i-terminal"></use></svg>
               <span>Instances</span>
@@ -120,63 +114,6 @@
               </section>
             </aside>
           </div>
-        </section>
-
-        <!-- --------------------------------------------------------------- cpu -->
-        <section class="view" id="view-cpu" data-view="cpu" aria-labelledby="h-cpu" hidden>
-          <div class="view-head">
-            <div class="view-head-copy">
-              <p class="eyebrow">host</p>
-              <h1 id="h-cpu">CPU cores</h1>
-              <p class="lede">Every core of this node, sampled once a second: busy split by user/system/irq/iowait, current clock, and the thread each core last ran.</p>
-            </div>
-            <div class="view-head-actions">
-              <p class="fleet-badge" data-slot="cpu-summary" aria-live="polite"></p>
-            </div>
-          </div>
-
-          <div class="metrics" data-slot="cpu-metrics" aria-label="CPU summary"></div>
-
-          <section class="panel cpu-wall-panel" aria-labelledby="h-core-wall">
-            <header class="panel-head">
-              <h2 id="h-core-wall" class="panel-title">Core wall</h2>
-              <div class="cpu-wall-meta">
-                <span class="cpu-legend" aria-hidden="true">
-                  <span><i class="cpu-legend-user"></i>user</span>
-                  <span><i class="cpu-legend-system"></i>system</span>
-                  <span><i class="cpu-legend-irq"></i>irq</span>
-                  <span><i class="cpu-legend-iowait"></i>iowait</span>
-                </span>
-                <span class="panel-hint" data-slot="cpu-hint"></span>
-              </div>
-            </header>
-            <div class="core-wall" data-slot="core-wall"></div>
-          </section>
-
-          <div class="cpu-grid">
-            <section class="panel" aria-labelledby="h-cpu-heat">
-              <header class="panel-head">
-                <h2 id="h-cpu-heat" class="panel-title">Heatmap</h2>
-                <span class="panel-hint">one row per core · last 5 minutes</span>
-              </header>
-              <canvas class="cpu-heatmap" data-slot="cpu-heatmap" role="img" aria-label="Per-core utilisation heatmap"></canvas>
-            </section>
-            <section class="panel" aria-labelledby="h-cpu-procs">
-              <header class="panel-head">
-                <h2 id="h-cpu-procs" class="panel-title">Busy threads</h2>
-                <span class="panel-hint">last sample</span>
-              </header>
-              <ol class="cpu-procs" data-slot="cpu-procs"></ol>
-            </section>
-          </div>
-
-          <section class="panel cpu-total-panel" aria-labelledby="h-cpu-total">
-            <header class="panel-head">
-              <h2 id="h-cpu-total" class="panel-title">Aggregate</h2>
-              <span class="panel-hint">total busy · dashed line is iowait</span>
-            </header>
-            <canvas class="cpu-total" data-slot="cpu-total" role="img" aria-label="Aggregate utilisation history"></canvas>
-          </section>
         </section>
 
         <!-- --------------------------------------------------------- instances -->
