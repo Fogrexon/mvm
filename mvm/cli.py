@@ -498,56 +498,6 @@ class ApiBackend:
             timeout=3600,
         )
 
-    # -- persistent sessions -------------------------------------------
-    def sessions(self) -> list[dict[str, Any]]:
-        return self._request("GET", "/v1/sessions")["sessions"]
-
-    def session_create(self, instance: str, command: str = "",
-                       rows: int = 24, cols: int = 80) -> dict[str, Any]:
-        return self._request(
-            "POST", "/v1/sessions",
-            {"instance": instance, "command": command, "rows": rows, "cols": cols},
-            timeout=60,
-        )
-
-    def session_kill(self, name: str) -> dict[str, Any]:
-        return self._request("DELETE", f"/v1/sessions/{name}")
-
-    def session_attach(self, name: str, *, dry_run: bool = False) -> int:
-        """Hijack the operator socket and run the raw terminal relay."""
-        from .session import attach
-
-        if self._choose_transport() != "unix":
-            raise CliError(
-                "attaching to a session needs the local operator socket"
-                f" ({self.socket_path or 'api.socket is disabled'})"
-            )
-        if dry_run:
-            state = self._request("GET", "/v1/sessions")["sessions"]
-            match = [row for row in state if str(row.get("id")) == name]
-            print(f"would attach to session {name}"
-                  f" ({match[0]['instance'] if match else 'unknown'})")
-            return 0
-        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        try:
-            sock.settimeout(30)
-            sock.connect(self.socket_path)
-            sock.sendall(
-                f"POST /v1/sessions/{name}/attach HTTP/1.1\r\nHost: localhost\r\n"
-                "Content-Type: application/json\r\nContent-Length: 0\r\n"
-                "Connection: close\r\n\r\n".encode("ascii")
-            )
-            status, payload, leftover = _read_http_response(sock)
-            if status != 200:
-                message = payload.get("error") if isinstance(payload, dict) else payload
-                raise ApiClientError(status, str(message))
-            sock.settimeout(None)
-            return attach(sock, initial=leftover)
-        except OSError as exc:
-            raise CliError(f"session attach: {exc}") from exc
-        finally:
-            sock.close()
-
     # -- pod-to-pod names and internal ports ---------------------------
     def names(self) -> dict[str, Any]:
         return self._request("GET", "/v1/names")
@@ -1110,11 +1060,7 @@ def cmd_destroy(cfg: dict[str, Any], args: argparse.Namespace) -> int:
 
 def cmd_enter(cfg: dict[str, Any], args: argparse.Namespace) -> int:
     backend = get_backend(cfg)
-    if args.dry_run:
-        return backend.console(args.guest, dry_run=True)
-    # A shell that survives a closed terminal, a dropped connection and an
-    # mvm-api restart: the session holder owns the pty, this CLI only attaches.
-    return _attach_or_start(cfg, backend, args.guest, "", reuse=True)
+    return backend.console(args.guest, dry_run=args.dry_run)
 
 
 def cmd_exec(cfg: dict[str, Any], args: argparse.Namespace) -> int:
@@ -1127,14 +1073,8 @@ def cmd_exec(cfg: dict[str, Any], args: argparse.Namespace) -> int:
         stdin_flag = True
     if not command:
         raise CliError("exec needs a command, e.g. mvm exec NAME -- uname -a")
-    if getattr(args, "tty", False):
-        backend = get_backend(cfg)
-        return _attach_or_start(cfg, backend, args.guest, " ".join(command),
-                               reuse=False)
     stdin = None
     if stdin_flag:
-        if getattr(args, "tty", False):
-            raise CliError("--stdin and --tty cannot be used together")
         stdin = sys.stdin.buffer.read()
     backend = get_backend(cfg)
     if stdin is None:
@@ -1680,47 +1620,6 @@ def cmd_operator(cfg: dict[str, Any], args: argparse.Namespace) -> int:
     return 0
 
 
-def _attach_or_start(cfg: dict[str, Any], backend: Any, instance: str,
-                    command: str, *, reuse: bool) -> int:
-    """Attach to a live session of this instance, or start one and attach.
-
-    ``reuse`` (``mvm enter``) rejoins the shell you detached from; without it
-    (``mvm exec --tty``) a fresh session is created every time.
-    """
-    if reuse:
-        try:
-            rows = backend.sessions()
-        except (CliError, ApiClientError):
-            rows = []
-        live = [row for row in rows
-                if str(row.get("instance")) == instance
-                and str(row.get("command") or "shell") == "shell"]
-        if live:
-            age = int((__import__("time").time() - float(live[0].get("started_at") or 0)))
-            print(f"mvm: re-attaching to the running session of {instance}"
-                  f" ({age // 60}m old); Ctrl-P Ctrl-Q detaches"
-                  if age > 2 else "", file=sys.stderr)
-            return backend.session_attach(str(live[0]["id"]))
-    size = _terminal_size()
-    state = backend.session_create(instance, command,
-                                   rows=size[0], cols=size[1])
-    return backend.session_attach(str(state["id"]))
-
-
-def _terminal_size(default: tuple[int, int] = (24, 80)) -> tuple[int, int]:
-    try:
-        import fcntl
-        import struct
-        import termios
-
-        if os.isatty(0):
-            rows, cols = struct.unpack(
-                "HHHH", fcntl.ioctl(0, termios.TIOCGWINSZ, b"\0" * 8))[:2]
-            if rows and cols:
-                return int(rows), int(cols)
-    except (ImportError, OSError):
-        pass
-    return default
 
 
 def cmd_template(cfg: dict[str, Any], args: argparse.Namespace) -> int:
@@ -1746,54 +1645,6 @@ def cmd_template(cfg: dict[str, Any], args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_session(cfg: dict[str, Any], args: argparse.Namespace) -> int:
-    """Persistent instance sessions: new / ls / attach / kill."""
-    backend = get_backend(cfg)
-    action = args.session_action or "ls"
-
-    if action == "new":
-        command = " ".join(args.command or [])
-        result = backend.session_create(args.instance, command)
-        if args.output == "json":
-            _emit_json(result)
-            return 0
-        print(f"session {result['id']} on {result['instance']}"
-              f" ({result.get('command') or 'shell'})")
-        if args.attach:
-            return backend.session_attach(str(result["id"]))
-        print(f"  attach with: mvm session attach {result['id']}")
-        return 0
-
-    if action in {"attach", "a"}:
-        return backend.session_attach(args.session, dry_run=args.dry_run)
-
-    if action in {"kill", "rm"}:
-        result = backend.session_kill(args.session)
-        print(f"killed session {result.get('id')} ({result.get('instance')})")
-        return 0
-
-    rows = backend.sessions()
-    if args.output == "json":
-        _emit_json(rows)
-        return 0
-    if not rows:
-        print("(no sessions)  start one with: mvm session new INSTANCE")
-        return 0
-    _emit_table(
-        [
-            {
-                "id": row.get("id"),
-                "instance": row.get("instance"),
-                "command": row.get("command") or "shell",
-                "age": f"{int((__import__('time').time() - float(row.get('started_at') or 0)) // 60)}m",
-                "size": f"{row.get('rows')}x{row.get('cols')}",
-            }
-            for row in rows
-        ],
-        [("id", "ID"), ("instance", "INSTANCE"), ("command", "COMMAND"),
-         ("age", "AGE"), ("size", "SIZE")],
-    )
-    return 0
 
 
 def cmd_dns(cfg: dict[str, Any], args: argparse.Namespace) -> int:
@@ -2047,9 +1898,6 @@ def build_parser() -> argparse.ArgumentParser:
         "--stdin", action="store_true",
         help="pipe this process's stdin bytes into the guest command"
     )
-    execute.add_argument(
-        "-t", "--tty", action="store_true",
-        help="allocate a terminal (runs as a session; Ctrl-P Ctrl-Q detaches)")
     execute.add_argument("command", nargs=argparse.REMAINDER)
     execute.set_defaults(func=cmd_exec)
 
@@ -2210,31 +2058,6 @@ def build_parser() -> argparse.ArgumentParser:
     operator_rm.add_argument("user")
     operator_rm.set_defaults(func=cmd_operator)
 
-    session = sub.add_parser(
-        "session", help="persistent instance shells (detach, re-attach, survive a restart)")
-    session_sub = session.add_subparsers(dest="session_action", metavar="ACTION")
-    session_new = session_sub.add_parser(
-        "new", parents=[common],
-        help="start a shell or command that outlives the client")
-    session_new.add_argument("instance")
-    session_new.add_argument("--attach", action="store_true",
-                             help="attach right away")
-    session_new.add_argument("command", nargs=argparse.REMAINDER,
-                             help="command to run (default: a login shell)")
-    session_new.set_defaults(func=cmd_session)
-    session_ls = session_sub.add_parser("ls", parents=[common], aliases=["list"],
-                                        help="live sessions")
-    session_ls.set_defaults(func=cmd_session)
-    session_attach = session_sub.add_parser(
-        "attach", parents=[common], aliases=["a"],
-        help="join a session (Ctrl-P Ctrl-Q detaches)")
-    session_attach.add_argument("session")
-    session_attach.add_argument("--dry-run", action="store_true")
-    session_attach.set_defaults(func=cmd_session)
-    session_kill = session_sub.add_parser("kill", parents=[common],
-                                          aliases=["rm"], help="end a session")
-    session_kill.add_argument("session")
-    session_kill.set_defaults(func=cmd_session)
 
     dns = sub.add_parser("dns", help="instance-to-instance names (/etc/hosts block)")
     dns_sub = dns.add_subparsers(dest="dns_action", metavar="ACTION")

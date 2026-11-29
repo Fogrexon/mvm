@@ -61,9 +61,6 @@ DEFAULTS: dict[str, Any] = {
         "agent_host": "",
         # Published (internal) ports are allocated from this range.
         "expose": {"range": [17000, 17999]},
-        # Where session holders register (a socket + a state file each).  On
-        # tmpfs on purpose: sessions do not survive a reboot.
-        "session_dir": "/run/mvm/sessions",
         # Default actions handed to a token issued without --actions.
         "agent_actions": ["inspect", "exec", "start", "stop", "restart", "logs"],
         # Bootstrap agent access on create/start: a scoped self token plus the
