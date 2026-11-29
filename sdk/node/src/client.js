@@ -1,12 +1,13 @@
 /** Transport, authentication, retry and the public client surface. */
 
 import http from 'node:http';
-import { MvmError, MvmTransportError, MvmVersionError } from './errors.js';
+import { MvmError, MvmTransportError, MvmVersionError, MvmUnsupportedError } from './errors.js';
 import { fromDict, FIELDS } from './models.js';
 import {
-  ExposesResource, GpusResource, GuestsResource, HealthResource,
+  ExposesResource, GpusResource, HealthResource,
   InstancesResource, IpPoolResource, NamesResource, NodesResource,
-  OperationsResource, ProfilesResource, TokensResource, VolumesResource,
+  OperationsResource, OperatorsResource, ProfilesResource, TemplatesResource,
+  TokensResource, VolumesResource,
 } from './resources/index.js';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -67,7 +68,8 @@ export class MvmClient {
     this.operations = new OperationsResource(this);
     this.ip_pool = new IpPoolResource(this);
     this.ipPool = this.ip_pool; // camelCase alias
-    this.guests = new GuestsResource(this);
+    this.operators = new OperatorsResource(this);
+    this.templates = new TemplatesResource(this);
 
     // A JS constructor cannot await, so the one health call is started here
     // and every regular request waits for it.  `await client.ready` exposes
@@ -103,13 +105,22 @@ export class MvmClient {
       { body: { guest, lines: options.lines ?? 100 } });
   }
 
+  /**
+   * The interactive console is served only on the unix socket, which needs the
+   * caller's terminal and passed file descriptors; a plain HTTP client cannot
+   * use it.  Fail loudly instead of sending POST /v1/console over the wire.
+   */
+  console() {
+    throw new MvmUnsupportedError(
+      'the interactive console needs the local unix socket and a terminal;'
+      + ' use POST /v1/exec (client.exec) for non-interactive commands');
+  }
+
   reconcile(options = {}) {
     return this.request('POST', '/v1/reconcile', {
       body: { fix: Boolean(options.fix) },
     });
   }
-
-  prune(body = {}) { return this.request('POST', '/v1/prune', { body }); }
 
   async request(method, path, {
     body = undefined, params = undefined, timeout = undefined,
@@ -155,6 +166,11 @@ export class MvmClient {
       try {
         payload = response.data ? JSON.parse(response.data) : {};
       } catch (exc) {
+        // A failing status from a proxy may not be JSON; keep the HTTP status
+        // instead of reporting a local parse failure.
+        if (response.status >= 400)
+          throw MvmError.fromResponse(response.status, response.data.slice(0, 512),
+            actualMethod, actualPath);
         throw new MvmError(0, 'invalid_json', `invalid JSON response: ${exc}`,
           { raw: response.data.slice(0, 512) });
       }

@@ -10,12 +10,11 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any
+from typing import Any, NoReturn
 
-from .errors import MvmError, MvmTransportError, MvmVersionError
+from .errors import MvmError, MvmTransportError, MvmUnsupportedError, MvmVersionError
 from .models import ExecResult
 from .resources import (
-    GuestsResource,
     ExposesResource,
     GpusResource,
     HealthResource,
@@ -24,7 +23,9 @@ from .resources import (
     NamesResource,
     NodesResource,
     OperationsResource,
+    OperatorsResource,
     ProfilesResource,
+    TemplatesResource,
     TokensResource,
     VolumesResource,
 )
@@ -92,7 +93,8 @@ class MvmClient:
         self.names = NamesResource(self)
         self.operations = OperationsResource(self)
         self.ip_pool = IpPoolResource(self)
-        self.guests = GuestsResource(self)
+        self.templates = TemplatesResource(self)
+        self.operators = OperatorsResource(self)
 
         if check:
             # One health request at construction.  check=False skips it for
@@ -127,11 +129,25 @@ class MvmClient:
         return self.request("POST", "/v1/logs",
                             body={"guest": guest, "lines": lines})
 
-    def reconcile(self, *, fix: bool = False) -> dict[str, Any]:
-        return self.request("POST", "/v1/reconcile", body={"fix": fix})
+    def reconcile(self, *, fix: bool = False, prune: bool = False) -> dict[str, Any]:
+        """Report drift; ``fix=True`` repairs it and ``prune=True`` removes orphans."""
+        return self.request("POST", "/v1/reconcile",
+                            body={"fix": fix, "prune": prune})
 
-    def prune(self, body: dict[str, Any] | None = None) -> dict[str, Any]:
-        return self.request("POST", "/v1/prune", body=body or {})
+    def console(self, guest: str | None = None) -> NoReturn:
+        """Not available over HTTP: the console needs terminal file descriptors.
+
+        ``POST /v1/console`` is served only by the local unix-socket handler,
+        which passes the caller's stdin/stdout/stderr to ``pct enter`` with
+        ``SCM_RIGHTS``.  A request/response SDK cannot carry that, so this
+        always raises :class:`MvmUnsupportedError`; use :meth:`exec` instead.
+        ``guest`` is accepted so callers can pass the instance they meant.
+        """
+        raise MvmUnsupportedError(
+            "the interactive console is only served on the local unix socket"
+            " (it needs the caller's terminal descriptors); use exec() for"
+            " non-interactive commands"
+        )
 
     def request(
         self,

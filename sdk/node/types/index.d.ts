@@ -36,6 +36,10 @@ export interface Operation {
   id: unknown; time: string | null; action: string | null; target: string | null;
   status: string | null; detail: string | null; extra: Extra; [key: string]: unknown;
 }
+export interface Template {
+  name: string | null; path: string | null; size_bytes: number | null;
+  extra: Extra; [key: string]: unknown;
+}
 export interface VolumeAttachment { name: string; path: string; }
 
 export interface RequestOptions {
@@ -65,9 +69,12 @@ export declare class MvmTransportError extends MvmError {
   cause: unknown;
 }
 export declare class MvmVersionError extends MvmError {
+  constructor(message: string, options?: { required?: string | null; actual?: string | null });
   required: string | null; actual: string | null;
 }
-export declare class MvmUnsupportedError extends MvmError {}
+export declare class MvmUnsupportedError extends MvmError {
+  constructor(message: string, code?: string);
+}
 
 export interface HealthResource {
   (): Promise<Health>;
@@ -92,7 +99,7 @@ export declare class InstancesResource {
     client_timeout?: number; clientTimeout?: number;
   }): Promise<ExecResult>;
   logs(name: string, options?: { lines?: number }): Promise<Json>;
-  destroy(name: string, options?: { force?: boolean; dry_run?: boolean }): Promise<Json>;
+  destroy(name: string, options?: { force?: boolean; dry_run?: boolean; dryRun?: boolean }): Promise<Json>;
   agent(name: string): Promise<Json>;
   gpu_mode(name: string, mode: string): Promise<Json>;
 }
@@ -101,11 +108,13 @@ export declare class VolumesResource {
   get(name: string): Promise<Volume>;
   create(name: string): Promise<Volume>;
   adopt(source: string, options?: { name?: string }): Promise<Volume>;
-  remove(name: string, options?: { force?: boolean; keep_directory?: boolean }): Promise<Json>;
+  remove(name: string, options?: { force?: boolean; keep_directory?: boolean; keepDirectory?: boolean }): Promise<Json>;
   attach(name: string, instance: string, path?: string, options?: {
-    shared?: boolean; no_restart?: boolean;
+    shared?: boolean; no_restart?: boolean; noRestart?: boolean;
   }): Promise<Json>;
-  detach(name: string, instance?: string | null, options?: { no_restart?: boolean }): Promise<Json>;
+  detach(name: string, instance?: string | null, options?: {
+    no_restart?: boolean; noRestart?: boolean;
+  }): Promise<Json>;
 }
 export declare class TokensResource {
   list(): Promise<Token[]>;
@@ -128,7 +137,16 @@ export declare class NodesResource { list(): Promise<Json>; }
 export declare class GpusResource { list(): Promise<Json>; }
 export declare class ProfilesResource { list(): Promise<Json>; }
 export declare class IpPoolResource { report(): Promise<Json>; }
-export declare class GuestsResource { list(): Promise<Json>; }
+export declare class TemplatesResource {
+  list(): Promise<Template[]>;
+  /** Bake a builtin template; `name` defaults to `mvm-<template>.tar.zst`. */
+  build(template: string, name?: string | null): Promise<Template>;
+}
+export declare class OperatorsResource {
+  list(): Promise<Json>;
+  add(user: string): Promise<Json>;
+  remove(user: string): Promise<Json>;
+}
 
 export declare class MvmClient {
   constructor(options: ClientOptions);
@@ -147,15 +165,18 @@ export declare class MvmClient {
   operations: OperationsResource;
   ip_pool: IpPoolResource;
   ipPool: IpPoolResource;
-  guests: GuestsResource;
+  operators: OperatorsResource;
+  templates: TemplatesResource;
   whoami(): Promise<Json>;
   exec(guest: string, command: string[], options?: {
-    timeout?: number; stdin?: Uint8Array | string; retry?: boolean | null;
+    timeout?: number; stdin?: Uint8Array | string; stdinB64?: string;
+    retry?: boolean | null;
     client_timeout?: number; clientTimeout?: number;
   }): Promise<ExecResult>;
   logs(guest: string, options?: { lines?: number }): Promise<Json>;
+  /** Always throws MvmUnsupportedError: the console needs the unix socket. */
+  console(): never;
   reconcile(options?: { fix?: boolean }): Promise<Json>;
-  prune(body?: Json): Promise<Json>;
   request(method: string, path: string, options?: RequestOptions): Promise<unknown>;
 }
 

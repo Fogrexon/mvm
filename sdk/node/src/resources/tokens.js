@@ -10,7 +10,7 @@ export class TokensResource extends Resource {
   issue(options = {}) {
     const body = { instance: options.instance, max_children: options.max_children ?? 0 };
     for (const key of ['actions', 'ttl', 'targets', 'exec_targets',
-      'spawn_profiles', 'spawn_gpu', 'spawn_volumes', 'spawn_templates', 'note']) {
+      'spawn_profiles', 'spawn_gpu', 'spawn_volumes', 'spawn_templates', 'note', 'install']) {
       if (options[key] !== undefined && options[key] !== null) body[key] = options[key];
     }
     return this.client.request('POST', '/v1/tokens', { body });

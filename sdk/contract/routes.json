@@ -90,7 +90,7 @@
       "method": "POST",
       "path": "/v1/instances/{name}/gpu-mode",
       "handler": "instance_gpu_mode",
-      "auth": "create"
+      "auth": "inspect"
     },
     {
       "method": "POST",
@@ -162,7 +162,7 @@
       "method": "POST",
       "path": "/v1/reconcile",
       "handler": "reconcile",
-      "auth": "operator-socket"
+      "auth": "read"
     },
     {
       "method": "GET",
@@ -180,19 +180,19 @@
       "method": "GET",
       "path": "/v1/tokens",
       "handler": "tokens_list",
-      "auth": "any"
+      "auth": "tokens"
     },
     {
       "method": "POST",
       "path": "/v1/tokens",
       "handler": "token_create",
-      "auth": "tokens-admin"
+      "auth": "tokens"
     },
     {
       "method": "DELETE",
       "path": "/v1/tokens/{token_id}",
       "handler": "token_revoke",
-      "auth": "tokens-admin"
+      "auth": "tokens"
     },
     {
       "method": "GET",

@@ -17,13 +17,15 @@ class TokensResource(Resource):
               targets: Any = None, exec_targets: Any = None,
               spawn_profiles: Any = None, spawn_gpu: Any = None,
               spawn_volumes: Any = None, spawn_templates: Any = None,
-              max_children: int = 0, note: str = "") -> dict[str, Any]:
+              max_children: int = 0, note: str = "",
+              install: bool = False) -> dict[str, Any]:
         body: dict[str, Any] = {"instance": instance, "max_children": max_children}
         for key, value in (
             ("actions", actions), ("ttl", ttl), ("targets", targets),
             ("exec_targets", exec_targets), ("spawn_profiles", spawn_profiles),
             ("spawn_gpu", spawn_gpu), ("spawn_volumes", spawn_volumes),
             ("spawn_templates", spawn_templates), ("note", note),
+            ("install", install or None),
         ):
             if value is not None:
                 body[key] = value

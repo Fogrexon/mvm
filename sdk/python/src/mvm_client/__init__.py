@@ -25,6 +25,7 @@ from .models import (
     Node,
     Operation,
     Profile,
+    Template,
     Token,
     Volume,
     VolumeAttachment,
@@ -39,6 +40,6 @@ __all__ = [
     "MvmVersionError",
     "MvmUnsupportedError",
     "ExecResult", "Exposure", "Gpu", "Health", "Instance",
-    "NameEntry", "Node", "Operation", "Profile", "Token", "Volume",
-    "VolumeAttachment",
+    "NameEntry", "Node", "Operation", "Profile", "Template", "Token",
+    "Volume", "VolumeAttachment",
 ]

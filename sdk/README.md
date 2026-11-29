@@ -74,7 +74,11 @@ await mvm.instances.destroy(inst.name);
 - **リトライ**: `GET` と `start` / `stop` / `restart` は冪等なので既定で最大 3 回（指数バックオフ）。`exec` / `create` / `destroy` は既定でリトライしない。`retry=` で上書き可。
 - **`size_hint` は持たない**: 0.8.0 で API から削除済み。ボリューム作成・adopt に渡さない。
 - **`stdin_b64` は加算的**: 0.8.0 で追加。`exec(..., stdin=b"...")` が自動で base64 化する。省略時は 0.7.1 と同一挙動。
-- **operator socket 専用**: `console` / `operators` は HTTP クライアントから使わない。routes.json に無いルートは SDK にも無い。
+- **operator socket 専用**: `console()` は HTTP では使えない（terminal fd 受け渡しのため socket 専用）。SDK から呼ぶと `MvmUnsupportedError` / `MvmUnsupportedError` が即座に返る。
+- **operators**: `operators.list/add/remove`（admin トークンか socket）。`console` と違い HTTP でも使える。
+- **templates**: `templates.list()` / `templates.build(template, name?)`（要 `templates` action）。bake は長いので既定タイムアウト 3600 秒、 per-call `timeout` で上書き可。
+- **削除済み**: `guests`・`prune`・`providers`・`sessions`・`update`・`cpu` のラッパーは無い。routes.json に無いルートは SDK にも無い。
+- **tokens.issue(..., install=True)**: 発行と同時に稼働中ゲストへ書き込む（要 `install` 対応 API）。
 
 ## 契約が変わったらどうするか
 

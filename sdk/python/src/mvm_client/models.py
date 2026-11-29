@@ -190,3 +190,15 @@ class NameEntry(Model):
     vmid: int | None = None
     address: str | None = None
     extra: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Template(Model):
+    """A baked template in the host cache (``templates.list`` / ``build``)."""
+
+    name: str | None = None
+    path: str | None = None
+    size_bytes: int | None = None
+    bake_vmid: int | None = None
+    clone_vmid: int | None = None
+    extra: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
