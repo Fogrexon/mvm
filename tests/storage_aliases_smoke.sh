@@ -68,7 +68,7 @@ check(by_name["other"]["active"] is False and by_name["other"]["total"] == 0,
       "inactive/zero storage is kept with its flags")
 check(by_name["backup-a"]["total"] == 100 and by_name["backup-a"]["used"] == 40,
       "existing numeric fields are unchanged")
-check(any(f"/nodes/node1/storage/{name}" in path for name in CONFIG
+check(any(f"/storage/{name}" in path for name in CONFIG
           for path in pve.calls),
       "the decision used Proxmox storage configuration, not usage numbers")
 

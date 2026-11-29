@@ -4,6 +4,16 @@ All notable changes to mvm are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.1] - 2026-11-29
+
+### Fixed
+
+- `/v1/nodes` storage `path` was always empty because the config was read
+  from the per-node status endpoint (`GET /nodes/{node}/storage/{name}`),
+  which carries no `path`. It now reads the cluster definition
+  (`GET /storage/{name}`). Same-filesystem definitions stay separate rows
+  with their real paths instead of looking like duplicate numbers.
+
 ## [2.0.0] - 2026-11-29
 
 ### Added

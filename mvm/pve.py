@@ -721,12 +721,13 @@ class Pve:
                         "used_fraction": float(item.get("used_fraction") or 0.0),
                     }
                 )
-            # Fold only when Proxmox says the two names point at the same
-            # storage definition. Usage numbers are never evidence.
+            # Fold only when the cluster storage definitions say the two
+            # names point at the same host path (`GET /storage/{name}`).
+            # Usage numbers are never evidence.
             groups: dict[tuple[Any, ...], list[str]] = {}
             for row in rows:
                 name = str(row["storage"])
-                config = self.pvesh_get(f"/nodes/{node}/storage/{name}")
+                config = self.pvesh_get(f"/storage/{name}")
                 row["path"] = (str(config.get("path") or "")
                                if isinstance(config, dict) else "")
                 if not isinstance(config, dict) or not config.get("path"):
