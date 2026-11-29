@@ -729,12 +729,12 @@ class Pve:
                 config = self.pvesh_get(f"/nodes/{node}/storage/{name}")
                 if not isinstance(config, dict) or not config.get("path"):
                     continue
-                content = config.get("content") or row["content"]
-                key = (
-                    str(row["type"]),
-                    str(config["path"]),
-                    tuple(sorted(str(content).split(","))),
-                )
+                # Same type and same host path = the same storage backend
+                # wearing two names. The allowed content list may differ (one
+                # definition can be restricted to backups only) and that does
+                # not make it a different device, so content is not part of the
+                # identity key.
+                key = (str(row["type"]), str(config["path"]))
                 groups.setdefault(key, []).append(name)
             folded: dict[str, list[str]] = {}
             for names in groups.values():

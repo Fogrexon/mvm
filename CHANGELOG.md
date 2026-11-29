@@ -4,6 +4,17 @@ All notable changes to mvm are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.2] - 2026-11-29
+
+### Fixed
+
+- `/v1/nodes` folded two storage definitions into one row only when their
+  allowed content lists also matched. The content list is a per-definition
+  restriction (a backup-only view of the same device), not part of the
+  device's identity, so a directory storage and its backup-only alias stayed
+  as two rows with identical numbers. The identity key is now type + host
+  path.
+
 ## [1.0.1] - 2026-11-29
 
 ### Fixed
