@@ -73,9 +73,16 @@ cfg = {"template": "local:vztmpl/mvm-base.tar.zst",
 
 
 class StubDb:
-    def __init__(self):
+    def __init__(self, instances=()):
         self.next_vmid = 360
         self.reserved = {}
+        self.instances = set(int(v) for v in instances)
+
+    def list_instances(self):
+        return [{"vmid": v} for v in sorted(self.instances)]
+
+    def list_reserved_vmids(self):
+        return set(self.reserved)
 
     def reserve_vmid(self, vmid, name):
         if vmid in self.reserved:
@@ -90,7 +97,8 @@ class StubDb:
 class StubPve:
     local_node = "node1"
 
-    def __init__(self, *, fail_provision=False, delay=0.0):
+    def __init__(self, *, fail_provision=False, delay=0.0, guests=()):
+        self.guests = set(int(v) for v in guests)
         self.created = []
         self.destroyed = []
         self.calls = []
@@ -99,6 +107,9 @@ class StubPve:
         self.live = set()
         self.active = 0
         self.max_active = 0
+
+    def cluster_guests(self):
+        return [{"vmid": v} for v in sorted(self.guests)]
 
     def create(self, node, vmid, template, options):
         self.created.append(int(vmid))
@@ -178,5 +189,31 @@ for thread in threads:
     thread.join()
 check(not errors, f"both builds completed: {errors}")
 check(pve.max_active == 1, f"builds were serialized (max_active={pve.max_active})")
+# --- (d) VMIDs used by instances or Proxmox guests are skipped -----------
+db, pve = StubDb(instances=[360]), StubPve(guests=[361])
+chosen = Templates(cfg, db, pve)._reserve("probe")
+check(chosen == 362, f"_reserve skips a DB instance and a live guest: {chosen}")
+db.release_vmid(chosen)
+
+db, pve = StubDb(instances=[360]), StubPve(guests=[361])
+result = Templates(cfg, db, pve).build("mvm-used.tar.zst", "desktop-light")
+check((result["bake_vmid"], result["clone_vmid"]) == (362, 363),
+      f"build allocates only free VMIDs: {result['bake_vmid']},"
+      f" {result['clone_vmid']}")
+check(not db.reserved, "build leaves no VMID reservation behind")
+
+class FailCreatePve(StubPve):
+    def create(self, node, vmid, template, options):
+        raise RuntimeError("pct create failed")
+
+db = StubDb(instances=[360])
+try:
+    Templates(cfg, db, FailCreatePve()).build("mvm-fail.tar.zst", "browser")
+except RuntimeError as exc:
+    check("pct create failed" in str(exc), f"create failure reaches caller: {exc}")
+else:
+    check(False, "create failure must abort the build")
+check(not db.reserved, "a failed create releases its VMID reservation")
+
 print(f"\n{CHECKS} checks passed")
 PY

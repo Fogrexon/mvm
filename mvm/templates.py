@@ -13,7 +13,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from .pve import PCT
+from .pve import PCT, PveError
 
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]*\.tar\.zst$")
 BUILTIN_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
@@ -56,9 +56,27 @@ class Templates:
                     })
         return {"templates": rows}
 
+    def _used_vmids(self) -> set[int]:
+        # Same rule as Provisioner.used_vmids(): a VMID is taken when an mvm
+        # instance, a reservation, or a live Proxmox guest uses it.  Kept here
+        # (rather than importing Provisioner) so a bake never triggers that
+        # class's state-migration side effects.
+        used = {int(row["vmid"]) for row in self.db.list_instances()}
+        used |= {int(vmid) for vmid in self.db.list_reserved_vmids()}
+        try:
+            guests = self.pve.cluster_guests()
+        except PveError as exc:
+            raise TemplateError(
+                502, f"cannot list Proxmox guests: {exc}") from exc
+        used.update(int(guest["vmid"]) for guest in guests)
+        return used
+
     def _reserve(self, label: str) -> int:
         pool = self.cfg["vmid_pool"]
+        used = self._used_vmids()
         for vmid in range(int(pool["start"]), int(pool["end"]) + 1):
+            if vmid in used:
+                continue
             if self.db.reserve_vmid(vmid, label):
                 return vmid
         raise TemplateError(500, "no free VMID in the pool for a template build")

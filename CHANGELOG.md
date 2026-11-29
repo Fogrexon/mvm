@@ -4,6 +4,16 @@ All notable changes to mvm are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.1.1] - 2026-11-29
+
+### Fixed
+
+- `mvm template build` picked a VMID already owned by an instance
+  (`CT 352 already exists` on the first live bake). The reservation now
+  skips DB instances, reservations, and live Proxmox guests under the same
+  rule as instance creation, and a guest-list failure is a 502 instead of a
+  guess.
+
 ## [2.1.0] - 2026-11-29
 
 ### Added
