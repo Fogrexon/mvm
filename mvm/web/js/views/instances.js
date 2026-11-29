@@ -568,11 +568,8 @@ export const instancesView = {
 
   /* -- banners ------------------------------------------------------------ */
   renderBanners(model) {
-    const unreachable = (Array.isArray(state.providers) ? state.providers : []).filter(
-      (provider) => provider.reachable === false,
-    );
     const error = state.errors.instances || "";
-    const signature = `${model.demo}|${demoCount()}|${error}|${unreachable.map((provider) => provider.name).join(",")}`;
+    const signature = `${model.demo}|${demoCount()}|${error}`;
     if (signature === this.bannerSignature) return;
     this.bannerSignature = signature;
     if (!this.bannerSlot) return;
@@ -613,24 +610,6 @@ export const instancesView = {
             { class: "pf-button pf-m-secondary pf-m-small", type: "button", dataset: { bannerAction: "retry" } },
             [icon("refresh"), el("span", { text: "Retry" })],
           ),
-        ]),
-      );
-    }
-    if (unreachable.length) {
-      const names = unreachable.map((provider) => provider.name).join(", ");
-      banners.push(
-        el("div", { class: "pf-alert pf-m-warning", attrs: { role: "status" } }, [
-          el("span", { class: "pf-alert-icon" }, [icon("alert")]),
-          el("div", { class: "pf-alert-body" }, [
-            el("p", {
-              class: "pf-alert-title",
-              text: unreachable.length === 1 ? "Provider unreachable" : `${unreachable.length} providers unreachable`,
-            }),
-            el("p", {
-              class: "pf-alert-text",
-              text: `${names} — rows from these providers may be stale. Filter by “Problems” to isolate them.`,
-            }),
-          ]),
         ]),
       );
     }

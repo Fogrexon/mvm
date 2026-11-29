@@ -16,7 +16,6 @@ export const state = {
   volumes: null,
   operations: null,
   profiles: null,
-  providers: [],
   errors: {},
   lastSync: 0,
 };

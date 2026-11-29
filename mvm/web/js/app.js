@@ -11,14 +11,13 @@
  *   - per-endpoint in-flight guards coalesce: a slow request can never queue
  *     a second copy of itself;
  *   - the whole loop stops while `document.hidden`, and the manual refresh
- *     button forces a full refresh of the active view plus providers.
+ *     button forces a full refresh of the active view.
  */
 
 import * as api from "./api.js";
 import { state, setRefreshHandler, markError, clearError } from "./store.js";
-import { el, toast } from "./ui.js";
+import { toast } from "./ui.js";
 import { relTime, setText } from "./format.js";
-import { demoProviders, isDemo } from "./demo.js";
 import { overviewView } from "./views/overview.js";
 import { cpuView } from "./views/cpu.js";
 import { instancesView } from "./views/instances.js";
@@ -27,7 +26,6 @@ import { createView } from "./views/create.js";
 
 const FAST_MS = 2500;
 const DEFAULT_MAX_AGE = FAST_MS;
-const PROVIDERS_MAX_AGE = 30000;
 
 const VIEWS = {
   overview: overviewView,
@@ -56,11 +54,8 @@ let activeView = null;
 let pollTimer = 0;
 let inFlight = new Set();
 let lastLoaded = Object.create(null);
-let providersLoadedAt = 0;
-let providersInFlight = false;
 let refreshing = false;
 let lastErrorToast = 0;
-let lastProviderSignature = "";
 
 /* -- data ---------------------------------------------------------------- */
 async function loadOne(name) {
@@ -117,23 +112,6 @@ function maybeReportErrors() {
   });
 }
 
-async function loadProviders({ force = false } = {}) {
-  if (providersInFlight) return;
-  const now = Date.now();
-  if (!force && providersLoadedAt && now - providersLoadedAt < PROVIDERS_MAX_AGE) return;
-  providersInFlight = true;
-  try {
-    const list = await api.loadProviders();
-    state.providers = isDemo() ? demoProviders() : list;
-    lastProviderSignature = "";
-  } catch (_error) {
-    // api.loadProviders already degrades to a synthetic local provider.
-  } finally {
-    providersInFlight = false;
-    providersLoadedAt = Date.now();
-  }
-}
-
 /* -- polling ------------------------------------------------------------- */
 function stopPolling() {
   if (pollTimer) {
@@ -162,8 +140,6 @@ async function runTick(force = false) {
   const specs = (view && view.endpoints) || [];
   const names = dueNames(specs, force, Date.now());
 
-  void loadProviders({ force });
-
   if (!names.length) {
     updateChrome();
     return;
@@ -188,7 +164,6 @@ async function refreshAll() {
     const specs = (view && view.endpoints) || [];
     const names = dueNames(specs, true, Date.now());
     const results = await Promise.all(names.map((name) => loadOne(name)));
-    await loadProviders({ force: true });
     if (names.some((name, index) => results[index])) state.lastSync = Date.now();
     maybeReportErrors();
     if (activeView && typeof activeView.update === "function") activeView.update();
@@ -202,33 +177,6 @@ async function refreshAll() {
 }
 
 /* -- chrome -------------------------------------------------------------- */
-function renderProviders() {
-  const root = document.getElementById("providers");
-  if (!root) return;
-  const list = (Array.isArray(state.providers) ? state.providers : []).filter(Boolean);
-  const signature = list
-    .map((provider) => `${provider.name || ""}:${provider.kind || ""}:${provider.reachable}`)
-    .join("|");
-  if (signature === lastProviderSignature) return;
-  lastProviderSignature = signature;
-
-  root.replaceChildren(
-    ...list.slice(0, 4).map((provider) => {
-      const led = el("span", { class: "led" });
-      led.dataset.on = provider.reachable ? "true" : "false";
-      return el(
-        "span",
-        {
-          class: "pf-label provider-chip",
-          dataset: { kind: provider.kind || "local", reachable: String(Boolean(provider.reachable)) },
-          title: provider.url ? `${provider.name} · ${provider.url}` : `${provider.name} · ${provider.kind}`,
-        },
-        [led, el("span", { text: provider.name || "provider" })],
-      );
-    }),
-  );
-}
-
 function updateChrome() {
   const health = state.health;
   const errors = Object.keys(state.errors);
@@ -260,7 +208,6 @@ function updateChrome() {
     document.querySelector('[data-slot="sync"]'),
     state.lastSync ? `synced ${relTime(new Date(state.lastSync))}` : "waiting for first poll",
   );
-  renderProviders();
 }
 
 /* -- routing ------------------------------------------------------------- */
@@ -325,8 +272,6 @@ function boot() {
     if (document.hidden) stopPolling();
     else schedulePoll(true);
   });
-
-  void loadProviders({ force: true }).then(renderProviders);
 
   applyRoute(routeName(), { initial: true });
   updateChrome();

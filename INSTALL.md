@@ -300,37 +300,6 @@ mounts the UI under a path prefix if your proxy strips one. See
 
 ---
 
-## 9. Managing other mvm instances (optional)
-
-One `mvm` can drive other `mvm` installations over HTTP:
-
-```yaml
-# /etc/mvm/config.yaml
-providers:
-  - name: other
-    url: https://other-host.example:8787
-    token_file: /etc/mvm/providers/other.token   # mode 0600
-    verify_tls: true
-    timeout: 10
-```
-
-```bash
-sudo install -d -m 0755 /etc/mvm/providers
-# copy that host's /etc/mvm/token to /etc/mvm/providers/other.token (root, chmod 600)
-# provider tokens stay root-only: operators reach the provider through mvm-api
-sudo systemctl restart mvm-api
-mvm providers --probe
-mvm list --all
-mvm create work-01 --provider other --profile standard
-mvm exec work-01 --provider other -- hostname
-```
-
-The remote host only needs its own normal install plus a reachable API (bind it
-to a private address, or reach it through an SSH tunnel or a VPN). See
-[docs/providers.md](docs/providers.md).
-
----
-
 ## 10. Upgrading
 
 ```bash
@@ -375,7 +344,6 @@ deleting the database. Anything left over after that is reported by
 | `mvm gpu list` says a GPU is free, but a container is clearly using it | the lease was lost (guest started outside mvm, or a failed `start`): `mvm reconcile --fix` re-acquires it without a restart |
 | `mvm reconcile --prune` lists a container you want to keep | it is mvm-named, inside `vmid_pool` and absent from the database: either prune it explicitly, or rename it out of the `mvm-` prefix |
 | Panel shows "offline" | `mvm-api` is down or the token file is unreadable: `systemctl status mvm-api`, `ls -l /etc/mvm/token` |
-| Provider probe fails with `token file … is mode 06xx` | provider tokens must be `0600` |
 | `uid 1000(you) is not an mvm operator on this host` | an operator runs `mvm operator add you` (or `sudo mvm operator add you`); no re-login needed |
 | `permission denied on /run/mvm/mvm.sock` | `api.socket_mode: '0660'` is set and you are in none of `api.socket_groups`: use 0666, or add a group |
 | `/run/mvm/mvm.sock does not exist` | `mvm-api` is not running (or older than this release): `sudo systemctl restart mvm-api` |
@@ -404,7 +372,7 @@ journalctl -u mvm-panel -n 100
   proxy).
 - `mvm` refuses to destroy anything it does not own, and `reconcile --fix` never
   deletes Proxmox guests.
-- Never commit `/etc/mvm/token`, `/etc/mvm/providers/*.token` or your real
+- Never commit `/etc/mvm/token` or your real
   `config.yaml` — `.gitignore` already excludes `*.token`, `*.db` and
   `config.yaml`.
 
@@ -423,9 +391,8 @@ python -c 'import mvm; print(mvm.__version__)'
 Configuration and the SQLite registry resolve per-user when `/etc/mvm` is not
 available (`$XDG_CONFIG_HOME/mvm/config.yaml`, `$XDG_DATA_HOME/mvm/mvm.db`), so
 `import mvm` works on a laptop with no root and no setup. Operations that
-actually mutate infrastructure still have to run on a node — use
-`mvm.providers` from elsewhere.
+actually mutate infrastructure still have to run on a node.
 
 See [`docs/library.md`](docs/library.md) for the API: the public objects
-(`Database`, `Provisioner`, `Volumes`, `Pve`, `ProviderRegistry`), the lazy
+(`Database`, `Provisioner`, `Volumes`, `Pve`), the lazy
 submodule layout, and the embedded API/panel entry points.

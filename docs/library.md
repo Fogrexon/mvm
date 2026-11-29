@@ -120,7 +120,6 @@ with mvm.Database.open(cfg["db_path"]) as db:
 | `mvm.volumes` | `Volumes`: host directories bind-mounted into containers |
 | `mvm.gpu` / `mvm.cpu` | hardware inventory and leasing |
 | `mvm.tokens` | scoped API tokens |
-| `mvm.providers` | federation: drive other mvm instances over HTTP |
 | `mvm.reconcile` | drift detection between the DB and Proxmox |
 | `mvm.dns` | `Hosts`: the managed `/etc/hosts` block that names the instances |
 | `mvm.expose` | `Exposures`: bridge listeners that forward into a instance |
@@ -128,39 +127,6 @@ with mvm.Database.open(cfg["db_path"]) as db:
 **Submodules are imported lazily.** `import mvm` is cheap and side-effect free;
 `mvm.volumes` (or any other) is imported on first attribute access, so you pay
 only for what you use. Every name in `mvm.__all__` is available directly.
-
----
-
-## 5. Federation: use one host's library to drive another
-
-`mvm.providers` speaks the same REST API the CLI uses, so a laptop can drive a
-Proxmox node without `pct` on the laptop:
-
-```yaml
-# ~/.config/mvm/config.yaml
-providers:
-  - name: pve1
-    url: https://pve1.example.ts.net:8787
-    token_file: ~/.config/mvm/providers/pve1.token   # mode 0600
-    verify_tls: true
-    timeout: 10
-```
-
-```python
-import mvm
-
-cfg = mvm.load_config()
-registry = mvm.providers.ProviderRegistry.from_config(cfg)
-print(registry.names())                      # ['local', 'pve1']
-
-for provider in registry.remotes():
-    client = mvm.providers.RemoteClient(provider)   # HTTP client for one host
-    print(provider.name, client.health())
-    for row in client.list_instances():
-        print(provider.name, row["name"], row.get("node"))
-```
-
-The local provider is implicit and always present; it uses the direct backend.
 
 ---
 
@@ -198,4 +164,4 @@ building templates, GPU passthrough. The registry, configuration, token
 handling, name validation and the HTTP client are host-independent.
 
 A useful split for a tool that lives on a laptop: read the registry locally,
-call `mvm.providers` for anything that changes the cluster.
+and drive changes from a node (over `mvm exec`, or the REST API).

@@ -338,30 +338,6 @@ samp {
   min-width: 0;
 }
 
-.providers {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-
-.providers .pf-label {
-  border-color: rgba(255, 255, 255, 0.35);
-  color: #ffffff;
-  background: transparent;
-}
-
-@media (prefers-color-scheme: dark) {
-  .providers .pf-label {
-    border-color: var(--line);
-    color: var(--ink);
-  }
-}
-
-.provider-chip[data-reachable="false"] {
-  border-color: rgba(249, 166, 124, 0.7) !important;
-}
-
 .link-state {
   display: inline-flex;
   align-items: center;
@@ -781,10 +757,6 @@ kbd,
   }
 
   .brand-sub {
-    display: none;
-  }
-
-  .providers {
     display: none;
   }
 

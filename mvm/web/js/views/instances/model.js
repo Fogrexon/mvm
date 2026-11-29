@@ -8,14 +8,13 @@ import { state } from "../../store.js";
 import { demoInstances, demoVolumes, demoProfile, isDemo } from "../../demo.js";
 
 export const STATE_FILTERS = ["all", "running", "stopped", "problems"];
-export const GROUP_BYS = ["none", "provider", "node", "profile", "state"];
+export const GROUP_BYS = ["none", "node", "profile", "state"];
 export const SORT_KEYS = [
   "name",
   "state",
   "vmid",
   "profile",
   "node",
-  "provider",
   "gpu",
   "cores",
   "memory",
@@ -51,12 +50,6 @@ export function profileFor(name) {
   return isDemo() ? demoProfile(name) : null;
 }
 
-function providerFor(name) {
-  if (!name) return null;
-  const providers = Array.isArray(state.providers) ? state.providers : [];
-  return providers.find((provider) => provider.name === name) || null;
-}
-
 function mountsFor(instanceName, volumes) {
   const mounts = [];
   for (const volume of volumes) {
@@ -76,15 +69,12 @@ function mountsFor(instanceName, volumes) {
 
 /**
  * Why this instance counts as a "problem", using only data the panel actually
- * has: a broken state reported by the provisioner, or a provider that the
- * providers endpoint marks unreachable (its rows are probably stale).
+ * has: a broken state reported by the provisioner.
  */
 export function problemFor(instance) {
   const instanceState = String(instance.state || "").toLowerCase();
   if (BAD_STATES.has(instanceState)) return `state ${instanceState}`;
   if (!instanceState) return "state unknown";
-  const provider = providerFor(instance.provider);
-  if (provider && provider.reachable === false) return `provider ${provider.name} unreachable`;
   return null;
 }
 
@@ -105,7 +95,6 @@ function searchHaystack(instance) {
     instance.vmid,
     instance.profile,
     instance.node,
-    instance.provider,
     instance.gpu_id,
     instance.state,
     Array.isArray(instance.tags) ? instance.tags.join(" ") : "",
@@ -150,8 +139,6 @@ export function sortValue(entry, key) {
       return instance.profile || "";
     case "node":
       return instance.node || "";
-    case "provider":
-      return instance.provider || "";
     case "gpu":
       return instance.gpu_id || "\uffff";
     case "cores":
@@ -184,8 +171,6 @@ function compareEntries(a, b, key) {
 
 export function groupKeyFor(instance, groupBy) {
   switch (groupBy) {
-    case "provider":
-      return instance.provider || "local";
     case "node":
       return instance.node || "unknown node";
     case "profile":

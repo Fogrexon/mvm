@@ -153,7 +153,7 @@ entries = gpu_mod.describe(shared_cfg, FakePve(),
 check(entries[0]["available"] is False, "an exclusive holder is never available")
 
 # -- gpu_mode survives the CLI -> API body -----------------------------------
-from mvm.providers import build_create_body  # noqa: E402
+from mvm.cli import build_create_body  # noqa: E402
 
 body = build_create_body("pod-x", {"profile": "gpu", "gpu_id": GPU,
                                    "gpu_mode": "shared", "volumes": []})

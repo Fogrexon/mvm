@@ -8,7 +8,7 @@
  *
  * Guarantees while demo mode is active:
  *   - instance rows are generated locally and deterministically from their
- *     index (demo-001…, stable nodes/providers/profiles/vmids), so sorting,
+ *     index (demo-001…, stable nodes/profiles/vmids), so sorting,
  *     grouping, selection and the reconcile diff are reproducible;
  *   - no write endpoint is ever called — start/stop/restart/destroy are refused
  *     locally (see views/bulk.js + views/instances.js), only GETs still run;
@@ -30,12 +30,6 @@ const DEMO_PROFILES = {
 
 const PROFILE_CYCLE = ["standard", "lightweight", "heavy", "standard", "gpu", "standard"];
 const NODE_CYCLE = ["node-a", "node-b", "node-c"];
-
-const PROVIDERS = [
-  { name: "local", kind: "local", reachable: true, version: "9.0", nodes: 3, url: null, error: null, synthetic: true },
-  { name: "pve-core", kind: "proxmox", reachable: true, version: "8.3", nodes: 2, url: "https://pve-core.example:8006", error: null, synthetic: true },
-  { name: "pve-edge", kind: "proxmox", reachable: false, version: null, nodes: 1, url: "https://pve-edge.example:8006", error: "connection refused", synthetic: true },
-];
 
 /* Deterministic 32-bit hash so every synthetic field is reproducible. */
 function hash(index, salt) {
@@ -81,11 +75,6 @@ export function isDemo() {
   return demoCount() > 0;
 }
 
-/** Synthetic providers, used so grouping/problem detection has three distinct sources. */
-export function demoProviders() {
-  return PROVIDERS.map((provider) => ({ ...provider }));
-}
-
 export function demoProfile(name) {
   return Object.prototype.hasOwnProperty.call(DEMO_PROFILES, name) ? DEMO_PROFILES[name] : null;
 }
@@ -99,7 +88,6 @@ function buildFromCount(count) {
     const name = `demo-${String(number).padStart(3, "0")}`;
     const profileName = PROFILE_CYCLE[index % PROFILE_CYCLE.length];
     const node = NODE_CYCLE[index % NODE_CYCLE.length];
-    const provider = index % 7 === 5 ? "pve-edge" : index % 3 === 0 ? "pve-core" : "local";
     const slot = hash(index, 1);
 
     let state = "running";
@@ -112,7 +100,6 @@ function buildFromCount(count) {
       vmid: 9100 + number,
       profile: profileName,
       node,
-      provider,
       state,
       created_at: new Date(EPOCH - index * 5 * 3600 * 1000 - (slot % 3600) * 1000).toISOString(),
       gpu_id: null,

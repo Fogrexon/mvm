@@ -2,7 +2,7 @@ export { Resource } from './base.js';
 export { HealthResource } from './health.js';
 export { InstancesResource } from './instances.js';
 export { VolumesResource } from './volumes.js';
-export { NodesResource, GuestsResource, IpPoolResource, ProvidersResource } from './nodes.js';
+export { NodesResource, GuestsResource, IpPoolResource } from './nodes.js';
 export { GpusResource } from './gpus.js';
 export { CpuResource } from './cpu.js';
 export { ProfilesResource } from './profiles.js';

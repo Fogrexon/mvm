@@ -11,7 +11,3 @@ export class GuestsResource extends Resource {
 export class IpPoolResource extends Resource {
   report() { return this.client.request('GET', '/v1/ip-pool'); }
 }
-
-export class ProvidersResource extends Resource {
-  list() { return this.client.request('GET', '/v1/providers'); }
-}

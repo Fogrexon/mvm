@@ -12,7 +12,7 @@ import { el, icon, openMenu } from "../../ui.js";
 import { relTime, num } from "../../format.js";
 
 export const PER_PAGE_OPTIONS = [10, 20, 50, 100];
-export const TOTAL_COLUMNS = 13; // expand + check + 10 data columns + actions
+export const TOTAL_COLUMNS = 12; // expand + check + 9 data columns + actions
 
 const COLUMNS = [
   { key: "name", label: "Instance", cls: "col-name" },
@@ -20,7 +20,6 @@ const COLUMNS = [
   { key: "vmid", label: "VMID", cls: "col-vmid pf-m-num" },
   { key: "profile", label: "Profile", cls: "col-profile" },
   { key: "node", label: "Node", cls: "col-node" },
-  { key: "provider", label: "Provider", cls: "col-provider" },
   { key: "gpu", label: "GPU", cls: "col-gpu" },
   { key: "cores", label: "CPU / Mem", cls: "col-specs pf-m-num" },
   { key: "mounts", label: "Mounts", cls: "col-mounts pf-m-num" },
@@ -85,7 +84,6 @@ function buildRow() {
   refs.vmid = el("span", { class: "pf-table-mono" });
   refs.profile = el("span");
   refs.node = el("span");
-  refs.provider = el("span");
   refs.gpu = el("span", { class: "pf-table-mono" });
   refs.specs = el("span", { class: "pf-table-mono" });
   refs.mounts = el("span");
@@ -112,7 +110,6 @@ function buildRow() {
     cell("col-vmid", [refs.vmid], "VMID"),
     cell("col-profile", [refs.profile], "Profile"),
     cell("col-node", [refs.node], "Node"),
-    cell("col-provider", [refs.provider], "Provider"),
     cell("col-gpu", [refs.gpu], "GPU"),
     cell("col-specs", [refs.specs], "CPU / Mem"),
     cell("col-mounts", [refs.mounts], "Mounts"),
@@ -157,9 +154,6 @@ function paintRow(tr, entry, view) {
   setText(refs.vmid, instance.vmid === undefined || instance.vmid === null ? "—" : String(instance.vmid));
   setText(refs.profile, instance.profile || "—");
   setText(refs.node, instance.node || "—");
-  setText(refs.provider, instance.provider || "local");
-  refs.provider.title = entry.problem && String(entry.problem).startsWith("provider") ? entry.problem : instance.provider || "";
-  refs.provider.dataset.down = entry.problem && String(entry.problem).startsWith("provider") ? "true" : "false";
 
   setText(refs.gpu, instance.gpu_id || "—");
   refs.gpu.title = instance.gpu_id ? `${instance.gpu_id} · ${instance.gpu_mode || "exclusive"}` : "";
@@ -188,7 +182,6 @@ function buildDetailRow(entry, view) {
   const instance = entry.instance;
   const definitions = [
     ["State", instance.state || "unknown"],
-    ["Provider", instance.provider || "local"],
     ["Profile", instance.profile || "—"],
     ["CPU / memory / disk", `${entry.specs.cores ?? "—"} cores · ${entry.specs.memoryGb ?? "—"} GB · ${entry.specs.diskGb ?? "—"} GB`],
     ["GPU", instance.gpu_id ? `${instance.gpu_id} (${instance.gpu_mode || "exclusive"})` : "—"],

@@ -36,7 +36,6 @@ from typing import Any, Sequence
 from . import __version__, agent as agent_mod, gpu as gpu_mod, tokens as tokens_mod
 from .config import (
     ConfigError,
-    LOCAL_PROVIDER_NAME,
     default_config_path,
     load_config,
     read_operators,
@@ -47,14 +46,6 @@ from .config import (
 )
 from .db import Database, DbError
 from .provision import Provisioner, ProvisionError
-from .providers import (
-    ProviderError,
-    ProviderRegistry,
-    RemoteClient,
-    build_create_body,
-    local_status,
-    probe_all,
-)
 from .pve import Pve, PveError, shell_join
 from .reconcile import Reconciler
 from .volumes import VolumeError, Volumes
@@ -107,6 +98,30 @@ def _human_bytes(value: Any) -> str:
             return f"{number:.1f}{unit}" if unit != "B" else f"{int(number)}B"
         number /= 1024
     return f"{number:.1f}TiB"
+
+
+def build_create_body(name: str, kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Body for ``POST /v1/instances`` (built by the ``mode: api`` client)."""
+    options = dict(kwargs)
+    volumes: list[dict[str, str]] = []
+    for volume_name, mount_path in options.pop("volumes", None) or []:
+        volumes.append({"name": volume_name, "mount_path": mount_path})
+    gpu_id = options.pop("gpu_id", None) or options.get("gpu")
+    return {
+        "name": name,
+        "profile": options.get("profile"),
+        "template": options.get("template"),
+        "gpu": gpu_id or None,
+        "gpu_mode": options.get("gpu_mode"),
+        "cores": options.get("cores"),
+        "memory": options.get("memory"),
+        "ip": options.get("ip"),
+        "onboot": options.get("onboot"),
+        "tags": options.get("tags"),
+        "start": options.get("start", True),
+        "dry_run": options.get("dry_run", False),
+        "volumes": volumes,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -305,11 +320,6 @@ class ApiBackend:
 
     def profiles(self) -> list[dict[str, Any]]:
         return self._request("GET", "/v1/profiles")["profiles"]
-
-    # -- providers -----------------------------------------------------
-    def providers(self) -> list[dict[str, Any]]:
-        payload = self._request("GET", "/v1/providers", timeout=90)
-        return payload if isinstance(payload, list) else []
 
     # -- lifecycle -----------------------------------------------------
     def create(self, name: str, **kwargs: Any) -> dict[str, Any]:
@@ -573,17 +583,6 @@ class ApiBackend:
     def exposure_remove(self, name: str) -> dict[str, Any]:
         return self._request("DELETE", f"/v1/exposures/{name}")
 
-    def provider_forward(self, provider: str, method: str, path: str,
-                         body: Any = None, *, timeout: float | None = None) -> Any:
-        wait = int((timeout or 10) + 30)
-        result = self._request(
-            "POST",
-            f"/v1/providers/{provider}/forward",
-            {"method": method, "path": path, "body": body, "timeout": timeout},
-            timeout=wait,
-        )
-        return result.get("payload") if isinstance(result, dict) else result
-
     def token_list(self) -> list[dict[str, Any]]:
         return self._request("GET", "/v1/tokens")["tokens"]
 
@@ -678,13 +677,8 @@ class DirectBackend:
                       *, no_restart: bool) -> dict[str, Any]:
         return self.volumes.detach(name, instance, no_restart=no_restart)
 
-    def reconcile(self, fix: bool, include_remote: bool = False,
-                  prune: bool = False) -> dict[str, Any]:
+    def reconcile(self, fix: bool, prune: bool = False) -> dict[str, Any]:
         report = self.reconciler.run(fix=fix)
-        if include_remote:
-            from .providers import reconcile_remotes
-
-            report["remote"] = reconcile_remotes(self.cfg, fix=fix)
         if prune:
             report["prune"] = self.provisioner.prune_orphans(dry_run=False)
         return report
@@ -864,63 +858,6 @@ def get_backend(cfg: dict[str, Any], *, force_direct: bool = False) -> Any:
     return DirectBackend(cfg)
 
 
-def provider_registry(cfg: dict[str, Any]) -> ProviderRegistry:
-    """Parse the ``providers:`` block (strict provider-name resolution)."""
-    return ProviderRegistry.from_config(cfg)
-
-
-class ForwardedRemoteClient(RemoteClient):
-    """A remote provider reached through the local mvm-api.
-
-    Provider token files stay root-only; a local operator who cannot read them
-    asks the daemon (over the operator socket) to make the call on their
-    behalf.  The method surface is :class:`RemoteClient`'s - only the transport
-    differs.
-    """
-
-    def __init__(self, provider: Any, local: ApiBackend):
-        super().__init__(provider)
-        self.local = local
-
-    def request(self, method: str, path: str, body: Any = None, *,
-                timeout: float | None = None) -> Any:
-        try:
-            return self.local.provider_forward(
-                self.provider.name, method.upper(), path, body,
-                timeout=float(timeout or self.provider.timeout or 10),
-            )
-        except ApiClientError as exc:
-            # The daemon's message already names the provider.
-            raise ProviderError(str(exc)) from exc
-        except CliError as exc:
-            raise ProviderError(f"{self.provider.label()}: {exc}") from exc
-
-
-def remote_client(cfg: dict[str, Any], provider: Any) -> RemoteClient:
-    """Direct HTTP when we can read the provider token, else via mvm-api."""
-    path = str(provider.token_file or "")
-    if os.geteuid() == 0 or (path and os.access(path, os.R_OK)):
-        return RemoteClient(provider)
-    return ForwardedRemoteClient(provider, ApiBackend(cfg))
-
-
-def backend_for(cfg: dict[str, Any], provider_name: str | None = None) -> Any:
-    """Backend for one provider.
-
-    The local provider keeps the existing path (``get_backend``).  A remote
-    provider is always reached over HTTP (directly, or relayed by the local
-    API when its token is root-only); it never executes anything on the local
-    node.
-
-    Unknown provider names raise :class:`ProviderConfigError` - there is no
-    silent fallback to ``local``.
-    """
-    provider = provider_registry(cfg).get(provider_name)
-    if provider.is_local:
-        return get_backend(cfg)
-    return remote_client(cfg, provider)
-
-
 def _run_console(sock: socket.socket, leftover: bytes) -> int:
     """Second half of ``mvm enter``: pass our stdio, relay resizes, wait."""
     saved = None
@@ -1061,7 +998,7 @@ def _volume_rows(volumes: list[dict[str, Any]]) -> list[dict[str, Any]]:
 # ---------------------------------------------------------------------------
 
 def cmd_create(cfg: dict[str, Any], args: argparse.Namespace) -> int:
-    backend = backend_for(cfg, getattr(args, "provider", None))
+    backend = get_backend(cfg)
     gpu_id = args.gpu
     volumes: list[tuple[str, str]] = []
     for spec in args.volume or []:
@@ -1111,54 +1048,19 @@ LOCAL_ONLY_COLUMNS = [
     ("created_at", "CREATED"),
 ]
 
-FEDERATED_COLUMNS = [("provider", "PROVIDER"), *LOCAL_ONLY_COLUMNS]
-
 
 def cmd_list(cfg: dict[str, Any], args: argparse.Namespace) -> int:
-    provider_name = getattr(args, "provider", None)
-    want_all = bool(getattr(args, "all", False))
-    if want_all and provider_name:
-        raise CliError("--all and --provider are mutually exclusive")
-    if not want_all and not provider_name:
-        # Unchanged local-only behaviour (same columns, same fallback path).
-        backend = get_backend(cfg)
-        rows = _instance_rows(backend.list_instances())
-        if args.output == "json":
-            _emit_json(rows)
-        else:
-            _emit_table(rows, LOCAL_ONLY_COLUMNS)
-        return 0
-
-    registry = provider_registry(cfg)
-    names = [provider.name for provider in registry.all()] if want_all else [provider_name]
-    rows: list[dict[str, Any]] = []
-    failures: list[tuple[str, str]] = []
-    for name in names:
-        provider = registry.get(name)
-        try:
-            backend = (get_backend(cfg) if provider.is_local
-                       else remote_client(cfg, provider))
-            instances = backend.list_instances()
-        except (ProviderError, CliError, ApiClientError, PveError) as exc:
-            failures.append((name, str(exc)))
-            continue
-        for instance in instances:
-            row = _instance_rows([instance])[0]
-            row["provider"] = name
-            rows.append(row)
+    backend = get_backend(cfg)
+    rows = _instance_rows(backend.list_instances())
     if args.output == "json":
         _emit_json(rows)
     else:
-        _emit_table(rows, FEDERATED_COLUMNS)
-    for name, message in failures:
-        print(f"mvm: warning: provider {name}: {message}", file=sys.stderr)
-    if failures and not rows and not want_all:
-        return 1
+        _emit_table(rows, LOCAL_ONLY_COLUMNS)
     return 0
 
 
 def cmd_inspect(cfg: dict[str, Any], args: argparse.Namespace) -> int:
-    backend = backend_for(cfg, getattr(args, "provider", None))
+    backend = get_backend(cfg)
     data = backend.inspect(args.name)
     if args.output == "json":
         _emit_json(data)
@@ -1192,7 +1094,7 @@ def cmd_inspect(cfg: dict[str, Any], args: argparse.Namespace) -> int:
 
 def cmd_power(action: str):
     def handler(cfg: dict[str, Any], args: argparse.Namespace) -> int:
-        backend = backend_for(cfg, getattr(args, "provider", None))
+        backend = get_backend(cfg)
         result = backend.power(args.name, action)
         if args.output == "json":
             _emit_json(result)
@@ -1207,7 +1109,7 @@ def cmd_power(action: str):
 
 
 def cmd_destroy(cfg: dict[str, Any], args: argparse.Namespace) -> int:
-    backend = backend_for(cfg, getattr(args, "provider", None))
+    backend = get_backend(cfg)
     result = backend.destroy(args.name, dry_run=args.dry_run, force=args.force)
     if args.output == "json":
         _emit_json(result)
@@ -1219,14 +1121,6 @@ def cmd_destroy(cfg: dict[str, Any], args: argparse.Namespace) -> int:
 
 
 def cmd_enter(cfg: dict[str, Any], args: argparse.Namespace) -> int:
-    provider_name = getattr(args, "provider", None)
-    if provider_name and provider_name != LOCAL_PROVIDER_NAME:
-        provider = provider_registry(cfg).get(provider_name)
-        raise CliError(
-            f"interactive enter is local-only: {provider.label()} cannot hand you"
-            f" a console over HTTP. Try: mvm exec --provider {provider.name}"
-            f" {args.guest} -- <command>, or run `mvm enter` on the remote host."
-        )
     backend = get_backend(cfg)
     if args.dry_run:
         return backend.console(args.guest, dry_run=True)
@@ -1245,14 +1139,7 @@ def cmd_exec(cfg: dict[str, Any], args: argparse.Namespace) -> int:
         stdin_flag = True
     if not command:
         raise CliError("exec needs a command, e.g. mvm exec NAME -- uname -a")
-    provider_name = getattr(args, "provider", None)
     if getattr(args, "tty", False):
-        if provider_name and provider_name != LOCAL_PROVIDER_NAME:
-            provider = provider_registry(cfg).get(provider_name)
-            raise CliError(
-                f"--tty is local-only: {provider.label()} cannot allocate a"
-                " terminal. Use `mvm exec` without --tty for remote providers."
-            )
         backend = get_backend(cfg)
         return _attach_or_start(cfg, backend, args.guest, " ".join(command),
                                reuse=False)
@@ -1261,7 +1148,7 @@ def cmd_exec(cfg: dict[str, Any], args: argparse.Namespace) -> int:
         if getattr(args, "tty", False):
             raise CliError("--stdin and --tty cannot be used together")
         stdin = sys.stdin.buffer.read()
-    backend = backend_for(cfg, provider_name)
+    backend = get_backend(cfg)
     if stdin is None:
         result = backend.exec(args.guest, command, timeout=args.timeout)
     else:
@@ -1574,11 +1461,7 @@ def cmd_ip(cfg: dict[str, Any], args: argparse.Namespace) -> int:
 def cmd_reconcile(cfg: dict[str, Any], args: argparse.Namespace) -> int:
     backend = get_backend(cfg)
     prune = bool(getattr(args, "prune", False))
-    report = backend.reconcile(
-        fix=args.fix or prune,
-        include_remote=bool(getattr(args, "include_remote", False)),
-        prune=prune,
-    )
+    report = backend.reconcile(fix=args.fix or prune, prune=prune)
     if args.output == "json":
         _emit_json(report)
     else:
@@ -1621,22 +1504,6 @@ def cmd_reconcile(cfg: dict[str, Any], args: argparse.Namespace) -> int:
             print(f"\nFixed: {len(fixed)}")
             for row in fixed:
                 print(f"  - {json.dumps(row, default=str)}")
-        remote = report.get("remote")
-        if remote is not None:
-            print(f"\nRemote providers: {len(remote)}")
-            for name, entry in remote.items():
-                if not isinstance(entry, dict):
-                    continue
-                if entry.get("error"):
-                    print(f"  - {name}: error: {entry['error']}")
-                    continue
-                remote_counts = entry.get("counts") or {}
-                print(
-                    f"  - {name}: local_node={entry.get('local_node')}"
-                    f" drift={'yes' if entry.get('drift') else 'no'}"
-                    f" db_instances={remote_counts.get('db_instances')}"
-                    f" pve_guests={remote_counts.get('pve_guests')}"
-                )
         print(
             f"\nSummary: drift={'yes' if report.get('drift') else 'no'}"
             f" fixed={counts.get('fixed', 0)}"
@@ -2107,96 +1974,6 @@ def cmd_operations(cfg: dict[str, Any], args: argparse.Namespace) -> int:
     return 0
 
 
-def _probe_providers(cfg: dict[str, Any]) -> list[dict[str, Any]]:
-    """Probe every provider.
-
-    The local API is preferred (it probes as root and in parallel); when it is
-    unreachable or was started with a different config, probe from here.
-    """
-    registry = provider_registry(cfg)
-    expected = [(provider.name, provider.url) for provider in registry.all()]
-    if str(cfg.get("mode", "api")).lower() == "api":
-        try:
-            client = ApiBackend(cfg)
-            if client.ping():
-                statuses = client.providers()
-                actual = [
-                    (str(item.get("name")), str(item.get("url") or ""))
-                    for item in statuses
-                ]
-                # Only trust the API's view when it runs the same provider set
-                # (it is a long-running process; the config may have changed).
-                if actual == expected:
-                    return statuses
-        except (CliError, ApiClientError):
-            pass
-    return probe_all(cfg, local_probe=lambda: local_status(cfg))
-
-
-def cmd_providers(cfg: dict[str, Any], args: argparse.Namespace) -> int:
-    registry = provider_registry(cfg)
-    statuses: list[dict[str, Any]] = []
-    if args.probe:
-        statuses = _probe_providers(cfg)
-        rows = [
-            {
-                "name": status.get("name"),
-                "kind": status.get("kind"),
-                "url": status.get("url") or "-",
-                "reachable": "yes" if status.get("reachable") else "no",
-                "version": status.get("version") or "-",
-                "guests": "-" if status.get("guests") is None else status.get("guests"),
-            }
-            for status in statuses
-        ]
-    else:
-        rows = [
-            {
-                "name": provider.name,
-                "kind": provider.kind,
-                "url": provider.url or "-",
-                "reachable": "-",
-                "version": "-",
-                "guests": "-",
-            }
-            for provider in registry.all()
-        ]
-    if args.output == "json":
-        if args.probe:
-            _emit_json(statuses)
-        else:
-            _emit_json(
-                [
-                    {
-                        "name": provider.name,
-                        "kind": provider.kind,
-                        "url": provider.url or None,
-                        "timeout": provider.timeout,
-                    }
-                    for provider in registry.all()
-                ]
-            )
-        return 0
-    _emit_table(
-        rows,
-        [
-            ("name", "NAME"),
-            ("kind", "KIND"),
-            ("url", "URL"),
-            ("reachable", "REACHABLE"),
-            ("version", "VERSION"),
-            ("guests", "GUESTS"),
-        ],
-    )
-    if args.probe:
-        for status in statuses:
-            if not status.get("reachable") and status.get("error"):
-                print(f"  ! {status.get('name')}: {status['error']}")
-    else:
-        print("\n(use --probe to check reachability, version and instance counts)")
-    return 0
-
-
 def cmd_api_serve(cfg: dict[str, Any], args: argparse.Namespace) -> int:
     from .api import serve
 
@@ -2261,9 +2038,6 @@ def build_parser() -> argparse.ArgumentParser:
             " (internal)\n"
             "  mvm operator add alice   # let a local user run mvm without sudo\n"
             "  mvm reconcile --fix\n"
-            "  mvm providers --probe\n"
-            "  mvm list --all                  # every configured provider\n"
-            "  mvm create dev2 --profile lightweight --provider vps1\n"
         ),
     )
     parser.add_argument("--version", action="version", version=f"mvm {__version__}")
@@ -2306,39 +2080,23 @@ def build_parser() -> argparse.ArgumentParser:
     create.add_argument("--no-start", action="store_true", help="create but do not start")
     create.add_argument("--tags", default=None)
     create.add_argument("--dry-run", action="store_true", help="print the argv, do nothing")
-    create.add_argument("--provider", default=None, metavar="NAME",
-                        help="create on a configured remote provider (default: local)")
     create.set_defaults(func=cmd_create)
 
     for name in ("list", "ls"):
         listing = sub.add_parser(name, parents=[common], help="list mvm instances")
-        listing.add_argument("--all", action="store_true",
-                             help="list instances on every configured provider")
-        listing.add_argument("--provider", default=None, metavar="NAME",
-                             help="list instances of one provider (default: local)")
         listing.set_defaults(func=cmd_list)
 
     nodes = sub.add_parser("nodes", parents=[common], help="cluster nodes and capacity")
     nodes.set_defaults(func=cmd_nodes)
 
-    providers = sub.add_parser("providers", parents=[common],
-                               help="configured mvm providers (local + remotes)")
-    providers.add_argument("--probe", action="store_true",
-                           help="check reachability now (bounded per-provider timeout)")
-    providers.set_defaults(func=cmd_providers)
-
     inspect = sub.add_parser("inspect", parents=[common], aliases=["show"],
                              help="show one instance")
     inspect.add_argument("name")
-    inspect.add_argument("--provider", default=None, metavar="NAME",
-                         help="inspect on a configured provider (default: local)")
     inspect.set_defaults(func=cmd_inspect)
 
     for action in ("start", "stop", "restart"):
         power = sub.add_parser(action, parents=[common], help=f"{action} an instance")
         power.add_argument("name")
-        power.add_argument("--provider", default=None, metavar="NAME",
-                           help="act on a configured provider (default: local)")
         power.set_defaults(func=cmd_power(action))
 
     destroy = sub.add_parser("destroy", parents=[common], aliases=["rm"],
@@ -2346,8 +2104,6 @@ def build_parser() -> argparse.ArgumentParser:
     destroy.add_argument("name")
     destroy.add_argument("--force", action="store_true", help="purge backup/replication jobs")
     destroy.add_argument("--dry-run", action="store_true", help="print the argv, do nothing")
-    destroy.add_argument("--provider", default=None, metavar="NAME",
-                         help="destroy on a configured provider (default: local)")
     destroy.set_defaults(func=cmd_destroy)
 
     enter = sub.add_parser("enter", parents=[common],
@@ -2355,16 +2111,12 @@ def build_parser() -> argparse.ArgumentParser:
     enter.add_argument("guest", help="mvm instance name or VMID")
     enter.add_argument("--dry-run", action="store_true",
                        help="only resolve the guest and print the pct argv")
-    enter.add_argument("--provider", default=None, metavar="NAME",
-                       help="only 'local' is supported (see docs/providers.md)")
     enter.set_defaults(func=cmd_enter)
 
     shell = sub.add_parser("shell", parents=[common],
                            help="alias of enter (managed instances)")
     shell.add_argument("guest", help="mvm instance name or VMID")
     shell.add_argument("--dry-run", action="store_true")
-    shell.add_argument("--provider", default=None, metavar="NAME",
-                       help="only 'local' is supported (see docs/providers.md)")
     shell.set_defaults(func=cmd_enter)
 
     execute = sub.add_parser("exec", parents=[common],
@@ -2378,8 +2130,6 @@ def build_parser() -> argparse.ArgumentParser:
     execute.add_argument(
         "-t", "--tty", action="store_true",
         help="allocate a terminal (runs as a session; Ctrl-P Ctrl-Q detaches)")
-    execute.add_argument("--provider", default=None, metavar="NAME",
-                         help="run the command on a configured provider (default: local)")
     execute.add_argument("command", nargs=argparse.REMAINDER)
     execute.set_defaults(func=cmd_exec)
 
@@ -2468,9 +2218,6 @@ def build_parser() -> argparse.ArgumentParser:
     reconcile.add_argument("--prune", action="store_true",
                            help="also destroy in-pool mvm-named orphans"
                                 " (implies --fix)")
-    reconcile.add_argument("--include-remote", action="store_true",
-                           help="also collect reconcile reports from remote providers"
-                                " (never fan out by default)")
     reconcile.set_defaults(func=cmd_reconcile)
 
     token = sub.add_parser("token", help="scoped agent tokens for containers")
@@ -2676,7 +2423,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
     except (
         CliError,
-        ProviderError,
         ProvisionError,
         VolumeError,
         DbError,

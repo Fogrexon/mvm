@@ -25,13 +25,6 @@ Pod-to-pod networking: ``/v1/names`` (name -> address, the managed
 ``/etc/hosts`` block), ``/v1/names/sync`` and ``/v1/exposures`` (a listener on
 the bridge address that forwards into one pod).  Both are cluster-internal; the
 API never publishes anything to the outside world.
-
-Federation: ``GET /v1/providers`` reports the local provider plus every
-configured remote one (with per-provider timeouts - an unreachable remote is
-reported, never raised), and ``GET /v1/instances?provider=<name>`` reads one
-provider (``all`` aggregates, with per-provider errors).  This API never proxies
-mutations to another provider: a remote provider must not be able to make the
-local node act, so mutations always run on this host only.
 """
 
 from __future__ import annotations
@@ -66,7 +59,6 @@ from . import __version__, agent as agent_mod, cpu as cpu_mod, gpu as gpu_mod
 from . import tokens as tokens_mod
 from .config import (
     ConfigError,
-    LOCAL_PROVIDER_NAME,
     ensure_token_file,
     read_operators,
     read_token_file,
@@ -78,15 +70,6 @@ from .expose import ExposeError, Exposures
 from . import session as session_mod
 from . import update as update_mod
 from .provision import ProvisionError, Provisioner
-from .providers import (
-    ProviderConfigError,
-    ProviderError,
-    ProviderRegistry,
-    RemoteClient,
-    local_status,
-    probe_all,
-    reconcile_remotes,
-)
 from .pve import PCT, Pve, PveError
 from .reconcile import Reconciler
 from .templates import TemplateError, Templates
@@ -95,14 +78,6 @@ from .volumes import VolumeError, Volumes
 LOG = logging.getLogger("mvm.api")
 
 _REF = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}"
-
-
-def _query_provider(query: dict[str, list[str]]) -> str:
-    """``?provider=<name>`` from a parsed query string ('' when absent)."""
-    values = query.get("provider") or []
-    if not values:
-        return ""
-    return str(values[0]).strip()
 
 
 class ApiError(Exception):
@@ -156,7 +131,6 @@ class Api:
         routes.add("GET", r"/v1/tokens", self.tokens_list)
         routes.add("POST", r"/v1/tokens", self.token_create)
         routes.add("DELETE", r"/v1/tokens/(?P<token_id>\d+)", self.token_revoke)
-        routes.add("GET", r"/v1/providers", self.providers)
         routes.add("GET", r"/v1/nodes", self.nodes)
         routes.add("GET", r"/v1/cpu", self.cpu)
         routes.add("GET", r"/v1/gpus", self.gpus)
@@ -167,11 +141,6 @@ class Api:
         # Served by the unix-socket handler (it needs the caller's terminal);
         # over TCP it only explains why it is unavailable.
         routes.add("POST", r"/v1/console", self.console_unavailable)
-        routes.add(
-            "POST",
-            r"/v1/providers/(?P<provider>[a-z0-9][a-z0-9_-]{0,31})/forward",
-            self.provider_forward,
-        )
         routes.add("POST", r"/v1/instances", self.instance_create)
         routes.add("GET", r"/v1/instances", self.instances_list)
         routes.add("GET", rf"/v1/instances/(?P<name>{_REF})", self.instance_get)
@@ -296,7 +265,6 @@ class Api:
         if not matched:
             raise ApiError(404, f"no route for {method} {path}")
         func, params = matched
-        self._guard_provider_scope(method, path, query)
         with Database.open(str(self.cfg["db_path"])) as db:
             principal = self.peer_principal(peer)
             if principal is None:
@@ -350,29 +318,6 @@ class Api:
                                  f"token_id={principal.token_id}"
                                  f" parent={principal.instance}")
             return result
-
-    def _guard_provider_scope(
-        self, method: str, path: str, query: dict[str, list[str]]
-    ) -> None:
-        """Keep remote providers read-only through this API.
-
-        ``provider=`` is accepted for reads (``GET /v1/instances``) only.  A
-        mutation that names another provider is rejected instead of being
-        silently executed against the local node - a remote provider must never
-        be able to make the local node act, and this API does not proxy
-        mutations on someone else's behalf.
-        """
-        provider = _query_provider(query)
-        if not provider or provider == LOCAL_PROVIDER_NAME:
-            return
-        if method == "GET" and path == "/v1/instances":
-            return
-        raise ApiError(
-            400,
-            f"provider={provider!r} is only supported for GET /v1/instances;"
-            " mutations are never proxied through this API. Call the provider"
-            " directly (mvm --provider NAME ...) instead.",
-        )
 
     # -- helpers -------------------------------------------------------
     def _stdin_limit(self) -> int:
@@ -503,28 +448,6 @@ class Api:
                 "error": pve_error,
             },
         }
-
-    # -- providers -----------------------------------------------------
-    def providers(
-        self, *, db: Database, pve: Pve, **_kwargs: Any
-    ) -> tuple[int, list[dict[str, Any]]]:
-        """Configured providers with a live probe.
-
-        The payload is a JSON array (not an object) because the web panel reads
-        it as a list::
-
-            [{"name": "local", "kind": "local", "reachable": true,
-              "version": "0.3.0", "nodes": 1, "guests": 5, "error": null}, ...]
-
-        Remote entries also carry ``url``.  Probing is bounded per provider, so
-        an unreachable remote becomes ``reachable: false`` with a short error
-        instead of blocking or raising.
-        """
-
-        def local_probe() -> dict[str, Any]:
-            return local_status(self.cfg, db=db, pve=pve)
-
-        return 200, probe_all(self.cfg, local_probe=local_probe)
 
     def nodes(self, *, provisioner: Provisioner, **_kwargs: Any) -> tuple[int, dict[str, Any]]:
         return 200, provisioner.nodes_overview()
@@ -716,39 +639,6 @@ class Api:
                 LOG.info("console %s by %s", label, principal.actor())
         return info
 
-    def provider_forward(
-        self,
-        *,
-        params: dict[str, str],
-        body: dict[str, Any],
-        principal: Any = None,
-        **_kwargs: Any,
-    ) -> tuple[int, dict[str, Any]]:
-        """Relay one request to a remote provider with that provider's token.
-
-        Lets a local operator drive remote providers without being able to
-        read their token files (they stay root-only).  Operator only: agent
-        tokens cannot reach this route (``tokens.classify`` does not list it).
-        Nothing here acts on the local node.
-        """
-        if principal is None or not principal.admin:
-            raise ApiError(403, "forwarding to a provider is operator-only")
-        provider = ProviderRegistry.from_config(self.cfg).get(params["provider"])
-        if provider.is_local:
-            raise ApiError(400, "the local provider is not forwarded; call it directly")
-        method = str(body.get("method") or "GET").upper()
-        if method not in {"GET", "POST", "DELETE"}:
-            raise ApiError(400, f"unsupported method {method!r}")
-        path = str(self._require(body, "path"))
-        if not re.fullmatch(r"/v1/[A-Za-z0-9_./?=&%,:-]*", path) or ".." in path:
-            raise ApiError(400, f"invalid provider path {path!r}")
-        timeout = body.get("timeout")
-        payload = RemoteClient(provider).request(
-            method, path, body.get("body"),
-            timeout=float(timeout) if timeout not in (None, "") else None,
-        )
-        return 200, {"provider": provider.name, "payload": payload}
-
     def instance_gpu_mode(
         self, *, provisioner: Provisioner, params: dict[str, str],
         body: dict[str, Any], **_kwargs: Any,
@@ -843,49 +733,14 @@ class Api:
         self,
         *,
         provisioner: Provisioner,
-        query: dict[str, list[str]],
         principal: Any = None,
         **_kwargs: Any,
     ) -> tuple[int, dict[str, Any]]:
-        provider_name = _query_provider(query)
         scoped = principal is not None and not principal.admin
-
-        def visible(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-            if not scoped:
-                return rows
-            return [row for row in rows if principal.owns(row)]
-
-        if not provider_name:
-            # Unchanged local-only behaviour, filtered for agent tokens.
-            return 200, {"instances": visible(provisioner.list_instances())}
-        registry = ProviderRegistry.from_config(self.cfg)
-        if provider_name == "all":
-            instances: list[dict[str, Any]] = []
-            errors: list[dict[str, str]] = []
-            for provider in registry.all():
-                try:
-                    rows = (
-                        provisioner.list_instances()
-                        if provider.is_local
-                        else RemoteClient(provider).list_instances()
-                    )
-                except (ProviderError, PveError) as exc:
-                    errors.append({"provider": provider.name, "error": str(exc)})
-                    continue
-                for row in visible(rows):
-                    entry = dict(row)
-                    entry["provider"] = provider.name
-                    instances.append(entry)
-            return 200, {"instances": instances, "errors": errors}
-        provider = registry.get(provider_name)
-        rows = (
-            provisioner.list_instances()
-            if provider.is_local
-            else RemoteClient(provider).list_instances()
-        )
-        return 200, {
-            "instances": [dict(row, provider=provider.name) for row in visible(rows)]
-        }
+        rows = provisioner.list_instances()
+        if scoped:
+            rows = [row for row in rows if principal.owns(row)]
+        return 200, {"instances": rows}
 
     def instance_get(
         self, *, provisioner: Provisioner, params: dict[str, str], **_kwargs: Any
@@ -1199,12 +1054,6 @@ class Api:
                 except Exception as exc:  # noqa: BLE001 - reported, not swallowed
                     report[label] = {"error": str(exc)}
                     errors.append({"action": label, "error": str(exc)})
-        # Remote providers are ignored unless explicitly opted in, so the local
-        # reconcile keeps reporting exactly its own node by default.
-        if self._bool(body.get("include_remote"), False):
-            report["remote"] = reconcile_remotes(
-                self.cfg, fix=self._bool(body.get("fix"), False)
-            )
         if self._bool(body.get("prune"), False):
             report["prune"] = provisioner.prune_orphans(dry_run=False)
         report["errors"] = errors
@@ -1226,8 +1075,6 @@ class Api:
 ERROR_STATUS = {
     ValueError: 400,
     TypeError: 400,
-    # Specific first: ProviderConfigError is a ProviderError subclass.
-    ProviderConfigError: 400,
     ExposeError: 400,
     session_mod.SessionError: 400,
     update_mod.UpdateError: 400,
@@ -1238,7 +1085,6 @@ ERROR_STATUS = {
     ConfigError: 400,
     DbError: 500,
     PveError: 502,
-    ProviderError: 502,
 }
 
 

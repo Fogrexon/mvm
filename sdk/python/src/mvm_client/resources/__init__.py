@@ -7,7 +7,7 @@ from .gpus import GpusResource
 from .health import HealthResource
 from .instances import InstancesResource
 from .names import NamesResource
-from .nodes import GuestsResource, IpPoolResource, NodesResource, ProvidersResource
+from .nodes import GuestsResource, IpPoolResource, NodesResource
 from .operations import OperationsResource
 from .profiles import ProfilesResource
 from .sessions import SessionsResource
@@ -17,7 +17,7 @@ from .volumes import VolumesResource
 
 __all__ = [
     "Resource", "HealthResource", "InstancesResource", "VolumesResource",
-    "NodesResource", "GuestsResource", "IpPoolResource", "ProvidersResource",
+    "NodesResource", "GuestsResource", "IpPoolResource",
     "GpusResource", "CpuResource", "ProfilesResource", "TokensResource",
     "ExposesResource", "NamesResource", "SessionsResource",
     "OperationsResource", "UpdateResource",

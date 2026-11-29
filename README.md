@@ -16,10 +16,8 @@ shared secret** ([Access model](#access-model)). instances find each other by na
 (`mvm dns`, a managed `/etc/hosts` block) and a instance port can be published on the
 bridge for the other instances (`mvm expose`) — both **cluster-internal only**: mvm
 publishes nothing to the outside world, a gateway instance does that
-([Networking](#networking-and-exposure)). Two extras round it out: a
-**graphical web panel** (`mvm panel`, boat.dev-style mission control) and
-**federation** — one `mvm` can drive other `mvm` instances over HTTP to manage
-their containers ("instances") from a single place.
+([Networking](#networking-and-exposure)). It also ships a **graphical web
+panel** (`mvm panel`, boat.dev-style mission control).
 
 **Contents:** [Install](#install) · [Architecture](#architecture) ·
 [Security invariants](#security-invariants) · [Configuration](#configuration) ·
@@ -28,7 +26,7 @@ their containers ("instances") from a single place.
 [Address allocation](#address-allocation-dhcp-vs-static-pool) ·
 [Networking](#networking-and-exposure) ·
 [Reconciliation](#reconciliation-semantics) · [Service management](#service-management) ·
-[Web panel](#web-panel) · [Federation](#federation-manage-other-mvm-instances)
+[Web panel](#web-panel)
 
 The implementation is Python 3 standard library only; PyYAML is the single
 third-party dependency. It talks to Proxmox exclusively through `pct`, `pvesm`
@@ -62,7 +60,6 @@ config files.
     ├── expose.py             internal port publishing (bridge -> instance)
     ├── reconcile.py          cluster-wide DB ↔ Proxmox drift report and --fix
     ├── api.py                REST API (TCP + operator unix socket)
-    ├── providers.py          federation: remote mvm instances over HTTP
     ├── panel.py              web panel server (static + token-injecting proxy)
     └── cli.py                argparse CLI (api or direct backend)
 ```
@@ -86,7 +83,7 @@ Installed paths:
 ## Install
 
 Full step-by-step guide: **[INSTALL.md](INSTALL.md)** (requirements, config,
-building the base LXC template, first instance, volumes, panel, federation,
+building the base LXC template, first instance, volumes, panel,
 upgrading, uninstall, troubleshooting).
 
 ### On a Proxmox node (control plane)
@@ -139,8 +136,7 @@ pip install "git+https://github.com/Fogrexon/mvm.git@v2.1.2"
 ```
 
 Anything that actually mutates the cluster still has to run on a node (it shells
-out to `pct`/`pvesh`); use `mvm.providers` to drive a remote node over HTTP.
-See **[docs/library.md](docs/library.md)**.
+out to `pct`/`pvesh`). See **[docs/library.md](docs/library.md)**.
 
 ## Architecture
 
@@ -373,8 +369,7 @@ Design notes:
   without a token). Set `0660` if you prefer the filesystem to gate it too.
 * **Nothing needs `direct` mode any more.** Every command goes through the API:
   `logs` is `POST /v1/logs`, `token issue --install` / `token install-cli` are
-  done by the daemon, remote providers whose token files are root-only are
-  reached through `POST /v1/providers/NAME/forward`, and the interactive
+  done by the daemon, and the interactive
   console (`mvm enter`/`shell`) hands the caller's terminal to the daemon with
   `SCM_RIGHTS`, which runs `pct enter` on a pty it relays (resizes are relayed,
   exit codes come back). `--mode direct` remains as a break-glass path **for
@@ -385,7 +380,7 @@ Design notes:
   sessions are recorded in the operations log.
 * **Agents never get the socket.** A guest has no path to `/run/mvm`, its
   installed CLI config pins `socket: ''`, and agent tokens cannot reach the
-  console, provider-forward or operator routes at all.
+  console or operator routes at all.
 
 
 ## REST API
@@ -407,7 +402,6 @@ Responses are JSON; errors use a non-200 status and `{"error": "..."}`.
 | POST | `/v1/console` | interactive console - **unix socket only** (terminal fds via `SCM_RIGHTS`) |
 | POST | `/v1/instances/{name}/agent` | (re)install the in-guest CLI |
 | POST | `/v1/tokens` | issue a token (`"install": true` writes it into the running guest) |
-| POST | `/v1/providers/{name}/forward` | relay one request to a remote provider (operator only) |
 | GET | `/v1/operators` | who may use the operator socket |
 | POST | `/v1/operators` | add an operator (`{"user": "alice"}`) |
 | DELETE | `/v1/operators/{user}` | remove an operator |
@@ -489,7 +483,7 @@ to `mvm-api` over the operator socket, so root and the users listed in
 `/etc/mvm/operators` run every command - `enter`, `logs` and
 `token issue --install` included - without `sudo` (see
 [Access model](#access-model)). Inside a guest the same binary uses the scoped
-agent token, and `--provider NAME` reaches another mvm installation.
+agent token.
 
 Every command documents itself: `mvm <command> [<action>] --help`.
 
@@ -500,14 +494,12 @@ Global options:
 | `-o, --output {table,json}` | output format (default `table`) |
 | `--config PATH` | config file (default `/etc/mvm/config.yaml`, else `~/.config/mvm/config.yaml`) |
 | `--mode {api,direct}` | transport override for one call (`direct` = in-process, root only) |
-| `--provider NAME` | act on a federated provider instead of this node ([Federation](#federation-manage-other-mvm-instances)) |
 | `--version`, `--help` | version / help |
 
 ### Everyday use
 
 ```sh
 mvm ls                        # owned instances (aliases: list, instances)
-mvm ls --all                  # + every federated provider (PROVIDER column)
 mvm nodes                     # per-node capacity, guests, GPUs, placement flag
 mvm gpu list                  # GPU inventory and leases (LEASED_TO / AVAILABLE)
 mvm profile list              # lightweight / standard / heavy / gpu / xl
@@ -593,7 +585,7 @@ Options below are the long form; `--help` on any action shows the same list.
 | Command | Options |
 | --- | --- |
 | `create NAME` | `--profile`, `--volume NAME:PATH` (repeatable), `--gpu ID`, `--gpu-mode {exclusive,shared}`, `--cores`, `--memory MB`, `--ip CIDR`, `--tags`, `--template`, `--onboot`, `--no-start`, `--dry-run` |
-| `ls` / `list` / `instances` | `--all` (federated) |
+| `ls` / `list` / `instances` | — |
 | `inspect NAME` | — |
 | `start` / `stop` / `restart NAME` | — |
 | `destroy NAME` | `--dry-run`, `--force` (purge disks and options) |
@@ -605,7 +597,6 @@ Options below are the long form; `--help` on any action shows the same list.
 | `nodes` / `ip pool` / `profile list` | — |
 | `gpu list` | — (shows every holder: `LEASED_TO` is a list) |
 | `gpu mode INSTANCE {shared,exclusive}` | switch one instance's lease mode |
-| `providers` | `--probe` |
 | `volume create NAME` | — |
 | `volume adopt PATH` | `--name` |
 | `volume attach NAME [INSTANCE]` | `--path`, `--shared`, `--no-restart` |
@@ -1213,8 +1204,7 @@ mvm panel --port 8790 --prefix /mvm   # mount under a URL prefix behind a proxy
   (profile cards + dry-run plan preview).
 - No build step, no CDN, no fonts fetched: plain ES modules + CSS under
   `/opt/mvm/web/`. Respects `prefers-reduced-motion`.
-- Polls the API every ~2.5 s; a provider chip row shows the local and any
-  federated providers.
+- Polls the API every ~2.5 s.
 
 **Security**: the panel is unauthenticated by design *because* it holds the
 token. Keep it on loopback, or publish it only behind a proxy that adds
@@ -1223,43 +1213,3 @@ JSON-only
 guards stop browser CSRF, not someone who can reach the port.
 
 See `docs/panel.md` for the request flow, flags and endpoint list.
-
-## Federation: manage other mvm instances
-
-One `mvm` can talk to other `mvm` installations over HTTP and manage their
-containers from the same CLI/API:
-
-```yaml
-providers:
-  - name: local                      # implicit
-  - name: vps1
-    url: https://vps1.example.ts.net:8787
-    token_file: /etc/mvm/providers/vps1.token   # 0600, this provider's own token
-    verify_tls: true
-    timeout: 10
-```
-
-```bash
-mvm providers --probe                 # name, kind, url, reachable, version, guests
-mvm list --all                        # instances from every provider (PROVIDER column)
-mvm list --provider vps1
-mvm create work-01 --profile standard --provider vps1
-mvm exec work-01 --provider vps1 -- hostname
-mvm reconcile --include-remote        # remote providers are ignored unless asked
-```
-
-Design rules:
-
-- Tokens are **per provider** (`0600`), never reused, never logged or returned.
-- An unreachable provider is reported `reachable: false` with a short error and
-  is bounded by its `timeout` — it can never hang the CLI or the API.
-- The local node is never asked to act on a remote provider's behalf, and
-  aggregate mutations do not exist: `--provider` must name exactly one provider.
-- Volumes, GPU leases and profiles are **not** federated; only
-  instance lifecycle/inspection and `exec`.
-- Interactive `mvm enter --provider` is not possible (no TTY over HTTP) — use
-  `mvm exec --provider`, or ssh/`pct enter` on that host.
-
-`GET /v1/providers` exposes the same information as JSON for the web panel.
-
-See `docs/providers.md` for remote-host setup, TLS, and limitations.

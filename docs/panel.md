@@ -20,7 +20,7 @@ browser ──HTTP──▶ mvm/panel.py (127.0.0.1:8790, root)
 | `web/css/base.css` | tokens, background layers, topbar, footer, layout |
 | `web/css/components.css` | glass panels, buttons, chips, rings, toasts, modals, fields |
 | `web/css/views.css` | overview / instances / volumes / create / spaces layouts + breakpoints |
-| `web/js/app.js` | hash router, poll loop, chrome (status, providers, sync) |
+| `web/js/app.js` | hash router, poll loop, chrome (status, sync) |
 | `web/js/api.js` | same-origin fetch client (`<base>/api/...`) |
 | `web/js/store.js` | shared state + refresh hook |
 | `web/js/ui.js` | DOM helpers, toasts, modals, focus trap, clipboard |
@@ -82,15 +82,11 @@ reads 60 s.
 ### API endpoints the UI uses
 
 `GET /v1/health`, `/v1/nodes`, `/v1/gpus`, `/v1/guests`, `/v1/instances`,
-`/v1/volumes`, `/v1/volumes/{name}`, `/v1/operations?limit=N`, `/v1/profiles`,
-`GET /v1/providers`; `POST /v1/instances` (with `dry_run`), `POST
+`/v1/volumes`, `/v1/volumes/{name}`, `/v1/operations?limit=N`, `/v1/profiles`;
+`POST /v1/instances` (with `dry_run`), `POST
 /v1/instances/{name}/start|stop|restart`, `DELETE /v1/instances/{name}`,
 `POST /v1/volumes`, `POST /v1/volumes/adopt`, `POST
 /v1/volumes/{name}/attach|detach`.
-
-`GET /v1/providers` is optional: if it 404s, errors, or returns nothing, the UI
-silently falls back to one synthetic `local` provider chip. Both an array and
-`{"providers": [...]}` are accepted.
 
 ## Running
 
