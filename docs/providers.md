@@ -2,7 +2,7 @@
 
 `mvm` normally manages the Proxmox node it runs on. **Providers** add a
 federated view: other mvm control planes (a VPS, another homelab node) can be
-registered and their instances ("pods") listed and driven from the same CLI and
+registered and their instances ("instances") listed and driven from the same CLI and
 API.
 
 A provider is either
@@ -111,7 +111,6 @@ mvm providers --probe -o json # machine-readable / scriptable
 mvm list                      # unchanged: local instances only, no PROVIDER column
 mvm list --all                # every provider, PROVIDER column, one warning per
                               # unreachable provider (stderr)
-mvm pods --all                # alias of `mvm list --all`
 mvm list --provider vps1      # one provider only
 
 mvm create dev1 --profile standard --provider vps1

@@ -244,7 +244,7 @@ class Principal:
         """Files and commands only: ``exec_targets`` plus everything it owns.
 
         Reading/writing files inside a guest goes through ``exec``, so this is
-        the "may work inside other pods" grant.  It deliberately says nothing
+        the "may work inside other instances" grant.  It deliberately says nothing
         about stop/restart/delete, which stay with :meth:`owns`.
         """
         if not row or self.admin:
@@ -259,7 +259,7 @@ class Principal:
         """True when a token of this sandbox created ``row``.
 
         Ownership follows the sandbox, not one credential: rotating the agent
-        token (``mvm token issue --install``) must not orphan the pods the
+        token (``mvm token issue --install``) must not orphan the instances the
         previous token spawned.
         """
         if not row:
@@ -653,7 +653,7 @@ def _authorize_token_op(
 
     Minting is further clamped to the issuer's own rights by
     :func:`constrain_token_issue`; this function only answers "whose token is
-    it" so an agent can never hand out (or cut off) credentials for a pod that
+    it" so an agent can never hand out (or cut off) credentials for an instance that
     is not in its sandbox.
     """
     if method == "GET":
@@ -694,7 +694,7 @@ def _authorize_volume(
     * ``attach``: the instance receiving the volume must be owned.
     * ``detach``: every attachment that would be removed must be owned.
     * ``DELETE``: a volume still attached to an instance the token does not own
-      is refused, so an agent cannot yank data out from under another pod.
+      is refused, so an agent cannot yank data out from under another instance.
 
     Which *volume* may be used is not restricted here: the ``volumes`` action
     is the grant, exactly as ``exec`` is for running commands.

@@ -727,6 +727,8 @@ class Pve:
             for row in rows:
                 name = str(row["storage"])
                 config = self.pvesh_get(f"/nodes/{node}/storage/{name}")
+                row["path"] = (str(config.get("path") or "")
+                               if isinstance(config, dict) else "")
                 if not isinstance(config, dict) or not config.get("path"):
                     continue
                 # Same type and same host path = the same storage backend

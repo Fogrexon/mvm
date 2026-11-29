@@ -354,12 +354,12 @@ def _creator_grant(
 ) -> tuple[dict[str, Any], int]:
     """Token grants for a freshly created guest.
 
-    A pod the *operator* created gets ``api.agent_actions`` (default: inspect,
-    exec, start, stop, restart, logs).  A pod another token created inherits
+    An instance the *operator* created gets ``api.agent_actions`` (default: inspect,
+    exec, start, stop, restart, logs).  An instance another token created inherits
     that token's own rights, clamped by the same rules as an explicit
     delegation - so the child is at most as powerful as the token that spawned
     it, and never more.  Targets are deliberately *not* inherited: a child
-    starts with no say over the pods around it.
+    starts with no say over the instances around it.
     """
     api_cfg = cfg.get("api") or {}
     default_actions = api_cfg.get("agent_actions") or None

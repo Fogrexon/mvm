@@ -72,6 +72,12 @@ check(any(f"/nodes/node1/storage/{name}" in path for name in CONFIG
           for path in pve.calls),
       "the decision used Proxmox storage configuration, not usage numbers")
 
+check(all("path" in row for row in rows),
+      f"every storage row carries its path from Proxmox config: {rows[:1]}")
+check(by_name["backup-a"]["path"] == "/mnt/ssd/backups"
+      and by_name["other"]["path"] == "/mnt/other",
+      "distinct paths stay distinct even with identical usage numbers")
+
 # A config lookup that fails must not merge rows on equal numbers alone.
 class NoConfigPve(StubPve):
     def pvesh_get(self, path):

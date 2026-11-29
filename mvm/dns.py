@@ -1,6 +1,6 @@
-"""Pod-to-pod name resolution: a managed block in every guest's /etc/hosts.
+"""Instance-to-instance name resolution: a managed /etc/hosts block.
 
-Pods talk to each other over the bridge by address; remembering those addresses
+Instances talk to each other over the bridge by address; remembering those addresses
 is the annoying part (DHCP leases change when an instance is recreated).  mvm
 knows every managed instance's address, so it can hand each guest a small block:
 

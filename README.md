@@ -1,20 +1,25 @@
 # mvm — managed virtual environment control plane
 
-`mvm` (v1.0.3) manages unprivileged LXC containers across a Proxmox VE cluster.
+`mvm` (v2.0.0) manages unprivileged LXC containers across a Proxmox VE cluster.
+
+An **instance** is an LXC container owned and tracked by mvm. Commands name the
+instance directly; `mvm exec`, `mvm enter` and `mvm logs` also accept a VMID when
+it resolves to an mvm-managed instance. Containers mvm does not own are out of
+scope.
 It owns the full lifecycle (`create / start / stop / restart / destroy`), node
 placement, resource profiles, persistent volumes, GPU leases, reconciliation with
 live Proxmox state, a SQLite state database and a small REST API.
 It also gives you a keyless way into the containers it manages with
 `mvm enter` / `mvm exec` (no sshd, no guest keys).
 On a node, operators use the CLI over a unix socket: **no `sudo`, no group and no
-shared secret** ([Access model](#access-model)). Pods find each other by name
-(`mvm dns`, a managed `/etc/hosts` block) and a pod port can be published on the
-bridge for the other pods (`mvm expose`) — both **cluster-internal only**: mvm
-publishes nothing to the outside world, a gateway pod does that
+shared secret** ([Access model](#access-model)). instances find each other by name
+(`mvm dns`, a managed `/etc/hosts` block) and a instance port can be published on the
+bridge for the other instances (`mvm expose`) — both **cluster-internal only**: mvm
+publishes nothing to the outside world, a gateway instance does that
 ([Networking](#networking-and-exposure)). Two extras round it out: a
 **graphical web panel** (`mvm panel`, boat.dev-style mission control) and
 **federation** — one `mvm` can drive other `mvm` instances over HTTP to manage
-their containers ("pods") from a single place.
+their containers ("instances") from a single place.
 
 **Contents:** [Install](#install) · [Architecture](#architecture) ·
 [Security invariants](#security-invariants) · [Configuration](#configuration) ·
@@ -53,8 +58,8 @@ config files.
     ├── gpu.py                per-node GPU inventory + safe attach plans
     ├── volumes.py            persistent volumes, move/restart semantics
     ├── provision.py          placement, lifecycle, guest resolution
-    ├── dns.py                pod names: the managed /etc/hosts block
-    ├── expose.py             internal port publishing (bridge -> pod)
+    ├── dns.py                instance names: the managed /etc/hosts block
+    ├── expose.py             internal port publishing (bridge -> instance)
     ├── reconcile.py          cluster-wide DB ↔ Proxmox drift report and --fix
     ├── api.py                REST API (TCP + operator unix socket)
     ├── providers.py          federation: remote mvm instances over HTTP
@@ -130,7 +135,7 @@ with mvm.Database.open(cfg["db_path"]) as db:   # ~/.local/share/mvm/mvm.db
 Pin a revision if you want reproducibility:
 
 ```bash
-pip install "git+https://github.com/Fogrexon/mvm.git@v1.0.3"
+pip install "git+https://github.com/Fogrexon/mvm.git@v2.0.0"
 ```
 
 Anything that actually mutates the cluster still has to run on a node (it shells
@@ -242,9 +247,9 @@ of removed features are dropped. GPU lease ids are `<node>:<gpu-id>` (e.g.
    token never has to leave `root 0600`. See [Access model](#access-model).
 8. **GPU leases** are `exclusive` by default (one holder at a time, per node
    id) and follow the **running** state: `stop` releases this instance's lease
-   so a parked pod cannot block every other GPU pod, and `start` re-acquires it
+   so a parked instance cannot block every other GPU instance, and `start` re-acquires it
    (refusing with a clear error when an exclusive holder got there first).
-   `shared` mode lets several pods hold the same GPU: the hardware is then
+   `shared` mode lets several instances hold the same GPU: the hardware is then
    contended by them, which is the operator's decision (`gpu.mode: shared` as
    the default, or `create --gpu-mode shared` / `gpu mode NAME shared` per
    instance). An exclusive lease always wins: it blocks new holders, and asking
@@ -253,8 +258,8 @@ of removed features are dropped. GPU lease ids are `<node>:<gpu-id>` (e.g.
 
 9. **Nothing is exposed outside the cluster.** `mvm expose` binds the bridge
    address (`api.agent_host`) only, never `0.0.0.0`, and mvm never edits
-   firewall or NAT rules. Publishing to another machine is a gateway pod's job;
-   pods reach each other over the bridge
+   firewall or NAT rules. Publishing to another machine is a gateway instance's job;
+   instances reach each other over the bridge
    ([Networking](#networking-and-exposure)).
 
 ### PVE 9 device passthrough note
@@ -425,7 +430,7 @@ Responses are JSON; errors use a non-200 status and `{"error": "..."}`.
 | POST | `/v1/sessions` | start one (`{"instance","command"?,"rows","cols"}`) |
 | DELETE | `/v1/sessions/{id}` | kill it |
 | POST | `/v1/sessions/{id}/attach` | hijack the connection into the terminal stream (operator socket only) |
-| GET | `/v1/names` | pod name -> address (the `/etc/hosts` block) |
+| GET | `/v1/names` | instance name -> address (the `/etc/hosts` block) |
 | POST | `/v1/names/sync` | rewrite the block (`{"name": "..."}` for one guest) |
 | GET | `/v1/exposures` | published internal ports |
 | POST | `/v1/exposures` | publish (`{"name","instance","guest_port","listen_port"?}`) |
@@ -498,7 +503,7 @@ Global options:
 ### Everyday use
 
 ```sh
-mvm ls                        # owned instances (aliases: list, pods)
+mvm ls                        # owned instances (aliases: list, instances)
 mvm ls --all                  # + every federated provider (PROVIDER column)
 mvm nodes                     # per-node capacity, guests, GPUs, placement flag
 mvm gpu list                  # GPU inventory and leases (LEASED_TO / AVAILABLE)
@@ -536,9 +541,9 @@ mvm volume ls
 mvm volume inspect data
 mvm volume rm data --force
 
-mvm dns ls                               # pod name -> address
+mvm dns ls                               # instance name -> address
 mvm dns sync                             # rewrite the managed /etc/hosts block
-mvm expose add dsh-cast 7861             # publish on the bridge (pod-to-pod only)
+mvm expose add dsh-cast 7861             # publish on the bridge (instance-to-instance only)
 mvm expose add dsh-llm 8080 --as 18080
 mvm expose ls                            # PUBLISHED-AT -> ROUTES-TO, guest ip
 mvm expose rm dsh-cast-7861
@@ -585,7 +590,7 @@ Options below are the long form; `--help` on any action shows the same list.
 | Command | Options |
 | --- | --- |
 | `create NAME` | `--profile`, `--volume NAME:PATH` (repeatable), `--gpu ID`, `--gpu-mode {exclusive,shared}`, `--cores`, `--memory MB`, `--ip CIDR`, `--tags`, `--template`, `--onboot`, `--no-start`, `--dry-run` |
-| `ls` / `list` / `pods` | `--all` (federated) |
+| `ls` / `list` / `instances` | `--all` (federated) |
 | `inspect NAME` | — |
 | `start` / `stop` / `restart NAME` | — |
 | `destroy NAME` | `--dry-run`, `--force` (purge disks and options) |
@@ -620,12 +625,12 @@ Options below are the long form; `--help` on any action shows the same list.
 would run, including the selected node, placement score, skipped nodes with
 reasons and the GPU allowlist when applicable.
 
-`mvm exec POD -- CMD` runs one command and returns its text stdout/stderr, with
+`mvm exec instance -- CMD` runs one command and returns its text stdout/stderr, with
 no ssh and no guest key. `--stdin` reads this process's stdin **bytes** and
 passes them to the guest command:
 
 ```sh
-mvm exec POD --stdin -- md5sum < 1MB.bin
+mvm exec instance --stdin -- md5sum < 1MB.bin
 ```
 
 The payload is buffered in memory and sent as one base64 field in the exec
@@ -637,7 +642,7 @@ not guaranteed; byte-exact two-way transfer arrives with `mvm cp` in 0.8.1.
 ### GPU sharing
 
 A GPU is leased by an instance, not by a node, and the lease follows the
-running state. Two pods can hold the same GPU when the lease is `shared`:
+running state. Two instances can hold the same GPU when the lease is `shared`:
 
 ```bash
 mvm create llm1 --profile gpu --gpu amd-igpu0 --gpu-mode shared
@@ -649,7 +654,7 @@ mvm gpu mode cast1 exclusive  # refused while llm1 still shares it
 - `gpu.mode` (config) is the default for `create` without `--gpu-mode`;
   `gpu.allow_shared: false` pins everything to exclusive.
 - An **exclusive** holder blocks everyone; asking for exclusive while shared
-  holders exist is refused (a GPU cannot be un-shared from under a running pod).
+  holders exist is refused (a GPU cannot be un-shared from under a running instance).
 - `mvm gpu list` reports `AVAILABLE` for the *default* mode: a GPU held by
   shared leases shows `no` while `gpu.mode: exclusive`, because a plain
   `create` would be refused - pass `--gpu-mode shared` (or set the default).
@@ -657,7 +662,7 @@ mvm gpu mode cast1 exclusive  # refused while llm1 still shares it
   servers on one iGPU simply share VRAM/queueing. Use `shared` only where that
   is acceptable (an iGPU with a small model, or a GPU with MPS/MIG).
 - The devices are attached at container start, so a mode switch on a running
-  instance is a bookkeeping change - both pods already have `/dev/kfd` etc.
+  instance is a bookkeeping change - both instances already have `/dev/kfd` etc.
 
 ### Volume ergonomics details
 
@@ -744,7 +749,7 @@ mvm-remote DELETE /v1/instances/agent-t1
 | `templates`: build an LXC template from an OCI image | `reconcile --fix` (operator only) |
 | `update`: install a release over `/opt/mvm` (`mvm update`) - node root | `reconcile --fix` (operator only) |
 | `tokens`: mint/revoke tokens **for instances it owns**, clamped to its own rights | minting for an instance it does not own, or granting more than it holds |
-| `expose`: publish a port for **its own** instance (pod-to-pod) | publishing another pod's port |
+| `expose`: publish a port for **its own** instance (instance-to-instance) | publishing another instance's port |
 | read-only `nodes` / `gpus` / `cpu` / `profiles` / `guests` / `operations` / read-only `reconcile` | |
 | `--spawn-gpu` when `api.spawn.allow_gpu` is on | a GPU without the grant, or with the config gate off |
 | `--spawn-volume NAME` for names in `api.spawn.allowed_volumes` | any other volume, and any volume not granted to the token |
@@ -759,13 +764,13 @@ admin token does them from the host.
 `templates` and `update` are the two grants that reach node root rather than
 just Proxmox objects: building a template writes the template cache and runs
 `pct create`, and an update swaps `/opt/mvm/mvm` before `mvm-api` (running as
-root) restarts into it. Give them only to a pod that is already trusted with
+root) restarts into it. Give them only to a instance that is already trusted with
 the node - the development container is the reference case - never to a
 sandbox that runs untrusted code. The wildcard `*` includes both.
 
-### The token a new pod gets automatically
+### The token a new instance gets automatically
 
-Nobody has to hand a pod a key: when a container is created (and on every
+Nobody has to hand a instance a key: when a container is created (and on every
 `start`, if the guest has no token file yet) `mvm.agent.provision()` runs and
 writes the credential plus the CLI **into** the guest:
 
@@ -777,22 +782,22 @@ writes the credential plus the CLI **into** the guest:
 | `/etc/mvm/config.yaml` | API-mode config pointing at that token file |
 | `/usr/local/bin/mvm` + `/usr/local/lib/mvm` | the CLI itself (plus PyYAML vendored from the host) |
 
-So inside a fresh pod `mvm ls`, `mvm exec ...` and `mvm token whoami` just work.
+So inside a fresh instance `mvm ls`, `mvm exec ...` and `mvm token whoami` just work.
 It is idempotent (a live token is kept and only the CLI is refreshed), best
 *effort* (a failure is logged as `token.provision failed` in `operations` and
-does not fail the create), and it retires stale rows when a pod is recreated
+does not fail the create), and it retires stale rows when a instance is recreated
 under the same name without the old token file.
 
 **Which rights the automatic token gets**
 
-| Pod created by | Token |
+| instance created by | Token |
 | --- | --- |
 | the operator (admin token) | `api.agent_actions` - by default `inspect, exec, start, stop, restart, logs`; no `create`, no volumes, no targets |
 | another token (e.g. `mvm create agent-worker-1` from inside agent) | the *creating* token's rights, clamped exactly like an explicit delegation: same actions, same spawn profiles/GPU/volumes, `max_children` no higher, `ttl` no longer - and **no targets** (a child has no say over its neighbours) |
 
 `api.child_inherit: false` switches that second row to strict least privilege: a
-spawned pod gets `api.agent_actions` like an operator-created one, so nothing a
-pod spawns can itself spawn, mint tokens or move volumes unless you grant it
+spawned instance gets `api.agent_actions` like an operator-created one, so nothing a
+instance spawns can itself spawn, mint tokens or move volumes unless you grant it
 with `mvm token issue` afterwards. Either way the child can never exceed the
 token that created it, and `api_tokens.parent_token` records the issuer.
 
@@ -802,7 +807,7 @@ unless its creator had it.
 
 ### Keeping the in-guest CLI current
 
-A pod runs its own copy of mvm, so a host upgrade would otherwise leave agents
+A instance runs its own copy of mvm, so a host upgrade would otherwise leave agents
 with an old CLI (`mvm dns`, `mvm expose`, ... missing). The control plane keeps
 it in step:
 
@@ -810,16 +815,16 @@ it in step:
 - `reconcile --fix` (manual) reads that marker in every running
   guest and reinstalls only where it differs.
 - `./deploy.sh --restart` does the same at the end of an upgrade and prints
-  which pods were refreshed (`guest CLI refreshed: dsh: 0.5.0 -> 0.7.0`).
-- `mvm token install-cli POD` forces a refresh by hand.
+  which instances were refreshed (`guest CLI refreshed: dsh: 0.5.0 -> 0.7.0`).
+- `mvm token install-cli instance` forces a refresh by hand.
 
 The comparison is one `cat` per running guest, so the timer stays cheap.
 
-### Delegation: a pod can issue the key its child needs
+### Delegation: a instance can issue the key its child needs
 
 An agent token that carries the `tokens` action may mint and revoke tokens for
 the instances it owns - itself, its `--target`s and the children it created.
-The agent token has it through `*`, so a pod can bootstrap its own pods without
+The agent token has it through `*`, so a instance can bootstrap its own instances without
 the operator on the host:
 
 ```bash
@@ -873,7 +878,7 @@ existing token take the GPU:
 ```yaml
 api:
   spawn:
-    allowed_profiles: [lightweight, standard, gpu]  # `gpu` profile for GPU pods
+    allowed_profiles: [lightweight, standard, gpu]  # `gpu` profile for GPU instances
     allow_gpu: true                                # config gate
     allowed_volumes: [models]                      # volume names a token may attach
     allowed_templates: [mvm-desktop-light.tar.zst] # template refs a token may pick
@@ -997,7 +1002,7 @@ answering on the LAN, and it persists the address on the instance so
 ## Networking and exposure
 
 Every instance gets a bridged interface on `network.bridge` (`vmbr0`) and an
-address (DHCP, `--ip`, or the static pool). Pods talk to each other over that
+address (DHCP, `--ip`, or the static pool). instances talk to each other over that
 bridge; mvm adds two conveniences on top of it, both **inside** the cluster:
 
 ### Names (`/etc/hosts`)
@@ -1018,7 +1023,7 @@ bridge; mvm adds two conveniences on top of it, both **inside** the cluster:
 - The block is delimited, so everything else in `/etc/hosts` survives. A guest
   never names itself, and stopped guests are skipped.
 - Both `<name>` and `<name>.mvm` resolve, so `curl http://dsh-cast:7861` works
-  from any other pod.
+  from any other instance.
 
 No DNS server, resolver change or daemon is involved.
 
@@ -1034,24 +1039,24 @@ client ──framed stream over the operator socket──► mvm-api ──relay
                                                           pct enter/exec in the guest
 ```
 
-- `mvm enter POD` opens a session (or **re-attaches** to the one already
-  running for that pod). `Ctrl-P Ctrl-Q` detaches; the shell keeps running.
-- `mvm session new POD [-- CMD]`, `mvm session ls`, `mvm session attach ID`,
+- `mvm enter instance` opens a session (or **re-attaches** to the one already
+  running for that instance). `Ctrl-P Ctrl-Q` detaches; the shell keeps running.
+- `mvm session new instance [-- CMD]`, `mvm session ls`, `mvm session attach ID`,
   `mvm session kill ID`.
-- `mvm exec -t POD -- CMD` runs one command with a terminal.
+- `mvm exec -t instance -- CMD` runs one command with a terminal.
 - The holder is a separate process in its own systemd unit, so restarting or
   upgrading `mvm-api` does not kill your shell; closing the lid, losing the
   network or killing the CLI only detaches.
 - A 256 KiB scrollback is replayed on attach, several clients can share one
   session, and window size changes are forwarded to the pty.
-- Sessions end with the pod (`stop`/`destroy`), when the command exits (the exit
+- Sessions end with the instance (`stop`/`destroy`), when the command exits (the exit
   code comes back to the client), or with `mvm session kill`.
 
 ### Internal ports (`mvm expose`)
 
-A pod that serves something gets a stable address on the host's bridge
+A instance that serves something gets a stable address on the host's bridge
 interface; the listener re-resolves the guest address for every connection, so a
-recreated pod keeps its published port:
+recreated instance keeps its published port:
 
 ```bash
 mvm expose add dsh-cast 7861              # -> 10.0.0.9:17861 (auto from the range)
@@ -1061,8 +1066,8 @@ mvm expose rm dsh-cast-7861
 ```
 
 - The listener binds `api.agent_host` (the bridge IP) only - never `0.0.0.0` -
-  so it is reachable from pods, not from outside. For traffic leaving the
-  cluster use a gateway pod.
+  so it is reachable from instances, not from outside. For traffic leaving the
+  cluster use a gateway instance.
 - Ports are allocated from `api.expose.range` (default `17000-17999`).
 - Exposures are stored in the database and restored when `mvm-api` starts;
   `mvm destroy` removes an instance's exposures.
@@ -1072,9 +1077,9 @@ mvm expose rm dsh-cast-7861
 Typical layout:
 
 ```
-pod-a ──► dsh-cast:7861          (names, direct)
-pod-b ──► 10.0.0.9:17861         (mvm expose, stable across pod recreation)
-outside ──► gateway pod (Caddy) ──► pod addresses   (the only public thing)
+instance-a ──► dsh-cast:7861          (names, direct)
+instance-b ──► 10.0.0.9:17861         (mvm expose, stable across instance recreation)
+outside ──► gateway instance (Caddy) ──► instance addresses   (the only public thing)
 ```
 
 ## Reconciliation semantics
@@ -1137,7 +1142,7 @@ the `release` workflow builds and attaches the wheel.
 the `update` action (`mvm token issue NAME --actions update ...`), and the
 `GET` check is plain read-only introspection. Because installing is node root
 in effect (the API runs as root and restarts into the new code), grant it only
-to a pod that may already deploy.
+to a instance that may already deploy.
 
 ## Service management
 
@@ -1150,7 +1155,7 @@ sudo journalctl -u mvm-api -f
 ## Development container
 
 For working on mvm itself there is an optional container in `dev/`: an
-unprivileged pod with the checkout in a persistent volume that can install
+unprivileged instance with the checkout in a persistent volume that can install
 that checkout on the node with `mvm-dev-deploy` (which runs `deploy.sh
 --restart` through a small root agent, `mvm-dev-deployd`).
 

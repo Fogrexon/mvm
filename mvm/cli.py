@@ -1912,7 +1912,7 @@ def _wait_for_version(cfg: dict[str, Any], expected: str,
 
 
 def cmd_session(cfg: dict[str, Any], args: argparse.Namespace) -> int:
-    """Persistent pod sessions: new / ls / attach / kill."""
+    """Persistent instance sessions: new / ls / attach / kill."""
     backend = get_backend(cfg)
     action = args.session_action or "ls"
 
@@ -1942,7 +1942,7 @@ def cmd_session(cfg: dict[str, Any], args: argparse.Namespace) -> int:
         _emit_json(rows)
         return 0
     if not rows:
-        print("(no sessions)  start one with: mvm session new POD")
+        print("(no sessions)  start one with: mvm session new INSTANCE")
         return 0
     _emit_table(
         [
@@ -1962,7 +1962,7 @@ def cmd_session(cfg: dict[str, Any], args: argparse.Namespace) -> int:
 
 
 def cmd_dns(cfg: dict[str, Any], args: argparse.Namespace) -> int:
-    """Pod-to-pod names (`mvm dns ls|sync`)."""
+    """Instance-to-instance names (`mvm dns ls|sync`)."""
     backend = get_backend(cfg)
     action = args.dns_action or "ls"
     if action == "sync":
@@ -1993,7 +1993,7 @@ def cmd_dns(cfg: dict[str, Any], args: argparse.Namespace) -> int:
 
 
 def cmd_expose(cfg: dict[str, Any], args: argparse.Namespace) -> int:
-    """Publish a pod port on the bridge address (pod-to-pod only)."""
+    """Publish an instance port on the bridge (instance-to-instance only)."""
     backend = get_backend(cfg)
     action = args.expose_action or "ls"
     if action == "add":
@@ -2007,7 +2007,8 @@ def cmd_expose(cfg: dict[str, Any], args: argparse.Namespace) -> int:
         else:
             print(f"published {result['name']}: {result['url']} ->"
                   f" {result['instance']}:{result['guest_port']}")
-            print("  reachable from other pods on the bridge (not from outside)")
+            print("  reachable from other instances on the bridge"
+                  " (not from outside)")
         return 0
     if action in {"rm", "remove"}:
         result = backend.exposure_remove(args.name)
@@ -2203,11 +2204,13 @@ def build_parser() -> argparse.ArgumentParser:
             "  mvm create dev1 --profile gpu --gpu nvidia-gpu0 --dry-run\n"
             "  mvm create gpu2 --profile gpu --gpu amd-igpu0 --gpu-mode shared\n"
             "  mvm list\n"
-            "  mvm enter 301            # any container: mvm instance, PVE name or VMID\n"
+            "  mvm enter 301            # mvm instance name or VMID\n"
             "  mvm exec my-container -- hostname\n"
             "  mvm volume create data && mvm volume attach data dev1\n"
-            "  mvm dns sync             # name -> address in every pod's /etc/hosts\n"
-            "  mvm expose add dev1 8080 # publish a pod port on the bridge (internal)\n"
+            "  mvm dns sync             # name -> address in every instance's"
+            " /etc/hosts\n"
+            "  mvm expose add dev1 8080 # publish an instance port on the bridge"
+            " (internal)\n"
             "  mvm operator add alice   # let a local user run mvm without sudo\n"
             "  mvm reconcile --fix\n"
             "  mvm providers --probe\n"
@@ -2259,7 +2262,7 @@ def build_parser() -> argparse.ArgumentParser:
                         help="create on a configured remote provider (default: local)")
     create.set_defaults(func=cmd_create)
 
-    for name in ("list", "ls", "pods"):
+    for name in ("list", "ls"):
         listing = sub.add_parser(name, parents=[common], help="list mvm instances")
         listing.add_argument("--all", action="store_true",
                              help="list instances on every configured provider")
@@ -2301,7 +2304,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     enter = sub.add_parser("enter", parents=[common],
                            help="interactive console for any guest (pct enter)")
-    enter.add_argument("guest", help="mvm instance name, PVE hostname, or VMID")
+    enter.add_argument("guest", help="mvm instance name or VMID")
     enter.add_argument("--dry-run", action="store_true",
                        help="only resolve the guest and print the pct argv")
     enter.add_argument("--provider", default=None, metavar="NAME",
@@ -2310,7 +2313,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     shell = sub.add_parser("shell", parents=[common],
                            help="alias of enter (managed instances)")
-    shell.add_argument("guest", help="mvm instance name, PVE hostname, or VMID")
+    shell.add_argument("guest", help="mvm instance name or VMID")
     shell.add_argument("--dry-run", action="store_true")
     shell.add_argument("--provider", default=None, metavar="NAME",
                        help="only 'local' is supported (see docs/providers.md)")
@@ -2318,7 +2321,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     execute = sub.add_parser("exec", parents=[common],
                              help="run a command in any guest (mvm instance or infra)")
-    execute.add_argument("guest", help="mvm instance name, PVE hostname, or VMID")
+    execute.add_argument("guest", help="mvm instance name or VMID")
     execute.add_argument("--timeout", type=int, default=120)
     execute.add_argument(
         "--stdin", action="store_true",
@@ -2333,7 +2336,7 @@ def build_parser() -> argparse.ArgumentParser:
     execute.set_defaults(func=cmd_exec)
 
     logs = sub.add_parser("logs", parents=[common], help="container journal logs")
-    logs.add_argument("guest")
+    logs.add_argument("guest", help="mvm instance name or VMID")
     logs.add_argument("--lines", type=int, default=100)
     logs.set_defaults(func=cmd_logs)
 
@@ -2508,7 +2511,7 @@ def build_parser() -> argparse.ArgumentParser:
     update.set_defaults(func=cmd_update)
 
     session = sub.add_parser(
-        "session", help="persistent pod shells (detach, re-attach, survive a restart)")
+        "session", help="persistent instance shells (detach, re-attach, survive a restart)")
     session_sub = session.add_subparsers(dest="session_action", metavar="ACTION")
     session_new = session_sub.add_parser(
         "new", parents=[common],
@@ -2533,19 +2536,19 @@ def build_parser() -> argparse.ArgumentParser:
     session_kill.add_argument("session")
     session_kill.set_defaults(func=cmd_session)
 
-    dns = sub.add_parser("dns", help="pod-to-pod names (/etc/hosts block)")
+    dns = sub.add_parser("dns", help="instance-to-instance names (/etc/hosts block)")
     dns_sub = dns.add_subparsers(dest="dns_action", metavar="ACTION")
     dns_ls = dns_sub.add_parser("ls", parents=[common], aliases=["list"],
-                                help="name -> address for every running pod")
+                                help="name -> address for every running instance")
     dns_ls.set_defaults(func=cmd_dns)
     dns_sync = dns_sub.add_parser(
         "sync", parents=[common],
-        help="rewrite the managed /etc/hosts block in every running pod")
+        help="rewrite the managed /etc/hosts block in every running instance")
     dns_sync.add_argument("instance", nargs="?", default=None)
     dns_sync.set_defaults(func=cmd_dns)
 
     expose = sub.add_parser(
-        "expose", help="publish a pod port on the bridge (pod-to-pod only)")
+        "expose", help="publish an instance port on the bridge (instance-to-instance only)")
     expose_sub = expose.add_subparsers(dest="expose_action", metavar="ACTION")
     expose_ls = expose_sub.add_parser("ls", parents=[common], aliases=["list"],
                                       help="published internal ports")

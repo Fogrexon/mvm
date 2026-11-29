@@ -4,6 +4,26 @@ All notable changes to mvm are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.0] - 2026-11-29
+
+### Added
+
+- `/v1/nodes` storage rows now carry their Proxmox `path`, so two definitions
+  sharing one filesystem are distinguishable without guessing from numbers.
+- The `browser` template (headless Chromium + Playwright + sshd/rsync, no X
+  server; use `desktop-light` when a screen is needed).
+
+### Changed
+
+- BREAKING: outward vocabulary is `instance` only. All CLI help, examples and
+  user-facing strings that said `pod` now say `instance` (or
+  `instance name or VMID` for exec/enter/logs). Internal variable names and
+  comments are unchanged.
+
+### Removed
+
+- BREAKING: the `mvm pods` alias for `mvm list`. Use `mvm list` or `mvm ls`.
+
 ## [1.0.3] - 2026-11-29
 
 ### Fixed

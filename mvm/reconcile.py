@@ -208,7 +208,7 @@ class Reconciler:
                 )
             elif str(live.get(int(inst["vmid"]), {}).get("status") or "") == "stopped":
                 # The lease follows the running state (see Provisioner.stop):
-                # a stopped guest holding a GPU blocks every other GPU pod.
+                # a stopped guest holding a GPU blocks every other GPU instance.
                 reason = (
                     f"instance {lease['instance']} is stopped but still holds"
                     " the GPU lease"
@@ -242,7 +242,7 @@ class Reconciler:
             }
             if lease is not None:
                 # Two instances on one GPU: never resolved automatically (that
-                # would silently unlease a pod that may be using it), but it
+                # would silently unlease an instance that may be using it), but it
                 # must be visible.
                 entry["action"] = "resolve conflict by hand"
                 entry["leased_to"] = str(lease.get("instance"))

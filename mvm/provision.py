@@ -1078,7 +1078,7 @@ class Provisioner:
                 "version": __version__}
 
     def guest_names(self) -> dict[str, str]:
-        """name -> address for every running instance (pod-to-pod DNS)."""
+        """name -> address for every running instance."""
         from .dns import Hosts
 
         return Hosts(self.cfg, self.db, self.pve).entries()
@@ -1127,7 +1127,7 @@ class Provisioner:
         """Take back the GPU lease that ``stop()`` released.
 
         The lease follows the *running* state: a stopped guest must not park a
-        GPU, otherwise one parked pod blocks every other GPU pod forever.
+        GPU, otherwise one parked instance blocks every other GPU instance.
         Starting therefore re-takes the lease, or refuses with a clear error
         when someone else got it in the meantime.
         """
@@ -1199,7 +1199,7 @@ class Provisioner:
             "instance.stop", name, "ok",
             f"vmid={vmid} node={node} gpu_leases_released={released}",
         )
-        # A stopped pod has no address, so it must leave the other pods' names.
+        # A stopped instance has no address, so it leaves the others' names.
         self._kill_sessions(name)
         self.sync_names()
         return {"name": name, "vmid": vmid, "node": node, "state": "stopped",

@@ -1,6 +1,10 @@
 # Installing mvm
 
 `mvm` is a control plane for disposable LXC containers on **Proxmox VE**. It is
+
+An **instance** is an LXC container owned and tracked by mvm. Use its name for
+day-to-day commands; `mvm exec`, `mvm enter` and `mvm logs` also accept a VMID
+when it resolves to an mvm-managed instance.
 plain Python (standard library + PyYAML) and drives Proxmox through `pct`,
 `pvesm` and `pvesh` — it never edits `/etc/pve` itself.
 
@@ -232,7 +236,7 @@ again (PVE cannot hot-remove a mountpoint). `--no-restart` refuses instead.
 
 ---
 
-## 7. Networking: pod to pod, and one way out
+## 7. Networking: instance to instance, and one way out
 
 Every container gets a bridged address; containers reach each other directly
 over the bridge, which covers pipelines and internal APIs. mvm does not publish
@@ -244,7 +248,7 @@ that gateway own the outward-facing address. Only the gateway is reachable from
 outside, so certificates and access control live in one place:
 
 ```yaml
-# gateway pod's Caddyfile, inside the container
+# gateway instance's Caddyfile, inside the container
 app.example.com {
     reverse_proxy 192.0.2.31:8080
 }
@@ -256,18 +260,18 @@ api.example.com {
 Inside the cluster, mvm can do the bookkeeping for you:
 
 ```bash
-mvm dns sync                        # write name -> address into every pod's /etc/hosts
+mvm dns sync                        # write name -> address into every instance's /etc/hosts
 mvm dns ls                          # dsh-cast -> 10.0.0.32
-mvm expose add dsh-cast 7861        # stable bridge address for one pod port
+mvm expose add dsh-cast 7861        # stable bridge address for one instance port
 mvm expose ls
 ```
 
 `mvm dns sync` runs automatically on create/start and from `reconcile --fix`.
-`mvm expose` binds the bridge interface only (pod-to-pod); pubishing to another
+`mvm expose` binds the bridge interface only (instance-to-instance); pubishing to another
 machine is the gateway's job.
 
-Find the current address of a pod with `mvm inspect <name> -o json` (field
-`guest_ip`), or `mvm exec <name> -- hostname -I`. When a pod is recreated with a
+Find the current address of a instance with `mvm inspect <name> -o json` (field
+`guest_ip`), or `mvm exec <name> -- hostname -I`. When a instance is recreated with a
 new address, update the gateway config and reload it - nothing on the host has
 to change.
 
@@ -336,7 +340,7 @@ sudo ./deploy.sh --restart
 
 `deploy.sh` reinstalls code, units and web assets; it does **not** touch
 `/etc/mvm/` (config + token) or `/var/lib/mvm/mvm.db`. It also refreshes the
-mvm CLI inside every running pod whose copy is older than the host's (pods run
+mvm CLI inside every running instance whose copy is older than the host's (instances run
 their own copy, so an upgrade has to reach them), and reports which ones moved.
 
 ## 11. Uninstalling

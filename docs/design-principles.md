@@ -26,7 +26,7 @@ stay, write the reason in a comment next to it.
 ## The database is the source of truth
 
 Ideally the database tracks every instance and nothing outside it is ever
-shown as an mvm pod. A running instance with a `gpu_id` must hold a GPU lease
+shown as an mvm instance. A running instance with a `gpu_id` must hold a GPU lease
 row; if the lease cannot be acquired, the operation fails rather than silently
 continuing. `tests/invariants_smoke.sh` checks this after operations and
 `tests/start_failure_smoke.sh` checks that a failed start leaves no lease.

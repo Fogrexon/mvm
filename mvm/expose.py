@@ -1,20 +1,20 @@
-"""Internal port exposure: one bridge address, forwarded into a pod.
+"""Internal port exposure: one bridge address, forwarded into an instance.
 
-A pod that serves something (an inference API, a UI, a database) can be given a
+An instance that serves something (an inference API, a UI, a database) can be given a
 stable address *inside* the cluster without exposing it outside:
 
     mvm expose add dsh-cast 7861              # -> 10.0.0.9:17861 (auto)
     mvm expose add dsh-llm  8080 --as 18080   # pick the port yourself
 
-Other pods then reach it as ``10.0.0.9:17861`` (or ``dsh-cast:7861`` directly,
+Other instances then reach it as ``10.0.0.9:17861`` (or ``dsh-cast:7861`` directly,
 which the managed /etc/hosts block resolves).  What mvm adds is the stable part:
 the listener lives on the host's bridge address and re-resolves the guest
-address for every connection, so a recreated pod keeps its published port.
+address for every connection, so a recreated instance keeps its published port.
 
 Deliberately *not* a public exposure feature: the listener binds the bridge
 address only (``api.agent_host`` by default), never 0.0.0.0, and nothing here
 deals with certificates or the outside world.  For traffic leaving the cluster
-use a gateway pod.
+use a gateway instance.
 """
 from __future__ import annotations
 
@@ -131,7 +131,7 @@ class Exposure:
 
     # -- guest address -------------------------------------------------
     def guest_address(self) -> str:
-        """Fresh address for the guest (a recreated pod keeps working)."""
+        """Fresh address for the guest (a recreated instance keeps working)."""
         with Database.open(self.db_path) as db:
             inst = db.get_instance(self.instance)
         if not inst:

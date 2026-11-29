@@ -38,7 +38,7 @@ from .config import (
 )
 from .db import Database, DbError
 
-__version__ = "1.0.3"
+__version__ = "2.0.0"
 
 __all__ = [
     "__version__",
