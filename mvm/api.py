@@ -55,7 +55,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse
 
-from . import __version__, agent as agent_mod, cpu as cpu_mod, gpu as gpu_mod
+from . import __version__, agent as agent_mod, gpu as gpu_mod
 from . import tokens as tokens_mod
 from .config import (
     ConfigError,
@@ -68,7 +68,6 @@ from .config import (
 from .db import Database, DbError
 from .expose import ExposeError, Exposures
 from . import session as session_mod
-from . import update as update_mod
 from .provision import ProvisionError, Provisioner
 from .pve import PCT, Pve, PveError
 from .reconcile import Reconciler
@@ -132,7 +131,6 @@ class Api:
         routes.add("POST", r"/v1/tokens", self.token_create)
         routes.add("DELETE", r"/v1/tokens/(?P<token_id>\d+)", self.token_revoke)
         routes.add("GET", r"/v1/nodes", self.nodes)
-        routes.add("GET", r"/v1/cpu", self.cpu)
         routes.add("GET", r"/v1/gpus", self.gpus)
         routes.add("GET", r"/v1/ip-pool", self.ip_pool)
         routes.add("GET", r"/v1/profiles", self.profiles)
@@ -182,8 +180,6 @@ class Api:
         )
         routes.add("GET", r"/v1/templates", self.templates_list)
         routes.add("POST", r"/v1/templates/build", self.template_build)
-        routes.add("GET", r"/v1/update", self.update_check)
-        routes.add("POST", r"/v1/update", self.update_apply)
         routes.add("GET", r"/v1/sessions", self.sessions_list)
         routes.add("POST", r"/v1/sessions", self.session_create)
         routes.add("DELETE", rf"/v1/sessions/(?P<session>{_REF})", self.session_delete)
@@ -454,33 +450,6 @@ class Api:
 
     def gpus(self, *, provisioner: Provisioner, **_kwargs: Any) -> tuple[int, dict[str, Any]]:
         return 200, provisioner.gpus()
-
-    def cpu(
-        self, *, pve: Pve, query: dict[str, list[str]], **_kwargs: Any
-    ) -> tuple[int, dict[str, Any]]:
-        """Per-core utilisation of the local node, sampled once a second.
-
-        Proxmox has no per-core endpoint, so these numbers come from this
-        host's own ``/proc/stat`` (see ``mvm/cpu.py``).  ``?node=`` naming a
-        remote node is refused rather than answered from the local host, and
-        ``?history=0`` drops the rolling series for clients that already hold a
-        copy and only need the newest sample.
-        """
-        node = ((query.get("node") or [""])[0] or "").strip() or pve.local_node
-        if node != pve.local_node:
-            raise ApiError(
-                400,
-                "per-core CPU sampling is only available on the local node"
-                f" ({pve.local_node}); {node} is remote",
-            )
-        if not cpu_mod.available():
-            raise ApiError(503, "per-core CPU sampling needs /proc/stat on the API host")
-        history = (query.get("history") or ["1"])[0].strip().lower() not in {
-            "0", "false", "no", "off",
-        }
-        payload = cpu_mod.snapshot(history=history)
-        payload["node"] = pve.local_node
-        return 200, payload
 
     def profiles(self, *, provisioner: Provisioner, **_kwargs: Any) -> tuple[int, dict[str, Any]]:
         return 200, {"profiles": provisioner.profiles()}
@@ -882,45 +851,6 @@ class Api:
         return 200, Templates(self.cfg, db, pve).build(
             body.get("name"), source.get("template"))
 
-    # -- updates -------------------------------------------------------
-    def update_check(self, **_kwargs: Any) -> tuple[int, dict[str, Any]]:
-        repo = str((self.cfg.get("update") or {}).get("repo")
-                   or update_mod.REPO_DEFAULT)
-        try:
-            prepared = update_mod.plan(repo=repo)
-        except update_mod.UpdateError as exc:
-            raise ApiError(400, str(exc)) from exc
-        prepared.pop("release", None)
-        return 200, prepared
-
-    def update_apply(
-        self, *, body: dict[str, Any], principal: Any = None, **_kwargs: Any
-    ) -> tuple[int, dict[str, Any]]:
-        # The admin token and any agent token carrying the 'update' action
-        # (resolved by tokens.authorize before the handler runs) may swap the
-        # package.  A role that can deploy is already node root, which is what
-        # this grant makes explicit.
-        if principal is None or not (principal.admin or principal.can("update")):
-            raise ApiError(
-                403,
-                "updating the control plane needs the admin token or a token"
-                " with the 'update' action",
-            )
-        repo = str((self.cfg.get("update") or {}).get("repo")
-                   or update_mod.REPO_DEFAULT)
-        try:
-            if self._bool(body.get("rollback"), False):
-                result = update_mod.rollback(restart=True)
-            else:
-                result = update_mod.apply(
-                    repo=repo, version=body.get("version") or None,
-                    restart=not self._bool(body.get("no_restart"), False),
-                )
-        except update_mod.UpdateError as exc:
-            raise ApiError(400, str(exc)) from exc
-        LOG.info("update %s by %s", result, principal.actor())
-        return 200, result
-
     # -- persistent sessions -------------------------------------------
     def sessions_list(self, **_kwargs: Any) -> tuple[int, dict[str, Any]]:
         return 200, {"sessions": session_mod.list_sessions(self.session_dir)}
@@ -1077,7 +1007,6 @@ ERROR_STATUS = {
     TypeError: 400,
     ExposeError: 400,
     session_mod.SessionError: 400,
-    update_mod.UpdateError: 400,
     ProvisionError: 400,
     TemplateError: 400,
     VolumeError: 400,

@@ -19,7 +19,6 @@ import { state, setRefreshHandler, markError, clearError } from "./store.js";
 import { toast } from "./ui.js";
 import { relTime, setText } from "./format.js";
 import { overviewView } from "./views/overview.js";
-import { cpuView } from "./views/cpu.js";
 import { instancesView } from "./views/instances.js";
 import { volumesView } from "./views/volumes.js";
 import { createView } from "./views/create.js";
@@ -29,7 +28,6 @@ const DEFAULT_MAX_AGE = FAST_MS;
 
 const VIEWS = {
   overview: overviewView,
-  cpu: cpuView,
   instances: instancesView,
   volumes: volumesView,
   create: createView,
@@ -38,10 +36,6 @@ const VIEWS = {
 const LOADERS = {
   health: () => api.get("health", { timeout: 30000 }),
   nodes: () => api.get("nodes", { timeout: 45000 }),
-  // The CPU view only needs the rolling series on arrival; afterwards it keeps
-  // its own copy and asks for the newest sample alone (a 30 KB payload a second
-  // over a remote link is not free).
-  cpu: () => api.get(state.cpuWantHistory ? "cpu" : "cpu?history=0", { timeout: 15000 }),
   gpus: () => api.get("gpus", { timeout: 45000 }),
   instances: () => api.get("instances", { timeout: 45000 }),
   volumes: () => api.get("volumes", { timeout: 45000 }),

@@ -118,7 +118,7 @@ with mvm.Database.open(cfg["db_path"]) as db:
 | `mvm.pve` | `pct` / `pvesh` / `pvesm` wrappers plus node and guest discovery |
 | `mvm.provision` | `Provisioner`: create, start, stop, destroy, placement |
 | `mvm.volumes` | `Volumes`: host directories bind-mounted into containers |
-| `mvm.gpu` / `mvm.cpu` | hardware inventory and leasing |
+| `mvm.gpu` | hardware inventory and leasing |
 | `mvm.tokens` | scoped API tokens |
 | `mvm.reconcile` | drift detection between the DB and Proxmox |
 | `mvm.dns` | `Hosts`: the managed `/etc/hosts` block that names the instances |

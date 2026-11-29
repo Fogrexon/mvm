@@ -498,18 +498,6 @@ class ApiBackend:
             timeout=3600,
         )
 
-    # -- self update -----------------------------------------------------
-    def update_check(self) -> dict[str, Any]:
-        return self._request("GET", "/v1/update", timeout=120)
-
-    def update_apply(self, *, version: str | None = None, no_restart: bool = False,
-                     rollback: bool = False) -> dict[str, Any]:
-        return self._request(
-            "POST", "/v1/update",
-            {"version": version, "no_restart": no_restart, "rollback": rollback},
-            timeout=900,
-        )
-
     # -- persistent sessions -------------------------------------------
     def sessions(self) -> list[dict[str, Any]]:
         return self._request("GET", "/v1/sessions")["sessions"]
@@ -1735,52 +1723,6 @@ def _terminal_size(default: tuple[int, int] = (24, 80)) -> tuple[int, int]:
     return default
 
 
-def cmd_update(cfg: dict[str, Any], args: argparse.Namespace) -> int:
-    """Update the control plane from the repository's releases."""
-    backend = get_backend(cfg)
-
-    if args.rollback:
-        result = backend.update_apply(rollback=True)
-        _report_update(result, cfg, rolled_back=True)
-        return 0
-
-    if args.check or args.dry_run:
-        prepared = backend.update_check()
-        if args.output == "json":
-            _emit_json(prepared)
-            return 0
-        print(f"current: {prepared['current']}")
-        print(f"latest:  {prepared['latest']} ({prepared['tag']})")
-        if prepared["newer"]:
-            print(f"  wheel:  {prepared['wheel']}")
-            print("  run `mvm update` to install it")
-        else:
-            print("  already up to date")
-        return 0
-
-    result = backend.update_apply(version=args.version,
-                                  no_restart=args.no_restart)
-    _report_update(result, cfg)
-    if result.get("restart_required"):
-        print("restart mvm-api to finish: sudo systemctl restart mvm-api")
-        return 0
-    _wait_for_version(cfg, result["installed"])
-    return 0
-
-
-def _report_update(result: dict[str, Any], cfg: dict[str, Any], *,
-                   rolled_back: bool = False) -> None:
-    if rolled_back:
-        print("rolled back to the previous package")
-    else:
-        print(f"installed mvm {result['installed']} ({result.get('tag')})")
-        print(f"  sha256: {result.get('sha256')}")
-        if result.get("backup"):
-            print(f"  previous package kept at {result['backup']}")
-    if result.get("restart_scheduled"):
-        print("  mvm-api restarts in a moment")
-
-
 def cmd_template(cfg: dict[str, Any], args: argparse.Namespace) -> int:
     backend = get_backend(cfg)
     if args.template_action == "ls":
@@ -1802,28 +1744,6 @@ def cmd_template(cfg: dict[str, Any], args: argparse.Namespace) -> int:
         print(f"built {result['name']} ({result['size_bytes']} bytes)")
         print(f"  path: {result['path']}")
     return 0
-
-
-def _wait_for_version(cfg: dict[str, Any], expected: str,
-                      timeout: float = 90.0) -> None:
-    """Wait until the restarted API reports the version we just installed."""
-    import time
-
-    deadline = time.time() + timeout
-    seen = ""
-    while time.time() < deadline:
-        time.sleep(1.5)
-        try:
-            seen = str(ApiBackend(cfg).health().get("version") or "")
-        except (CliError, ApiClientError):
-            continue          # still restarting
-        if seen == expected:
-            print(f"  mvm-api is running {seen}")
-            return
-        if seen:
-            break
-    print(f"  mvm-api reports {seen or 'nothing yet'};"
-          " see `systemctl status mvm-api` if it does not come back")
 
 
 def cmd_session(cfg: dict[str, Any], args: argparse.Namespace) -> int:
@@ -2289,21 +2209,6 @@ def build_parser() -> argparse.ArgumentParser:
                                           help="take the permission away again")
     operator_rm.add_argument("user")
     operator_rm.set_defaults(func=cmd_operator)
-
-    update = sub.add_parser(
-        "update", parents=[common],
-        help="install the latest release from the repository")
-    update.add_argument("--check", action="store_true",
-                        help="only report what is available")
-    update.add_argument("--dry-run", action="store_true",
-                        help="alias of --check (nothing is installed)")
-    update.add_argument("--version", default=None, metavar="X.Y.Z",
-                        help="install a specific release instead of the latest")
-    update.add_argument("--rollback", action="store_true",
-                        help="put the previous package back")
-    update.add_argument("--no-restart", action="store_true",
-                        help="install but leave mvm-api running the old code")
-    update.set_defaults(func=cmd_update)
 
     session = sub.add_parser(
         "session", help="persistent instance shells (detach, re-attach, survive a restart)")

@@ -421,8 +421,6 @@ Responses are JSON; errors use a non-200 status and `{"error": "..."}`.
 | POST | `/v1/volumes/{name}/detach` | detach (`instance` optional, `no_restart`) |
 | GET | `/v1/templates` | built templates in the cache (name/path/size_bytes) |
 | POST | `/v1/templates/build` | bake a builtin (`{"name":...,"source":{"kind":"builtin","template":"desktop-light"}}`; operator or `templates` action) |
-| GET | `/v1/update` | current version, latest release, whether it is newer |
-| POST | `/v1/update` | install (admin token or a token with `update`; `{"version","rollback","no_restart"}`) |
 | GET | `/v1/sessions` | open sessions |
 | POST | `/v1/sessions` | start one (`{"instance","command"?,"rows","cols"}`) |
 | DELETE | `/v1/sessions/{id}` | kill it |
@@ -543,10 +541,6 @@ mvm expose add dsh-llm 8080 --as 18080
 mvm expose ls                            # PUBLISHED-AT -> ROUTES-TO, guest ip
 mvm expose rm dsh-cast-7861
 
-mvm update --check                       # is there a newer release?
-mvm update                               # install it and restart mvm-api
-mvm update --rollback                    # put the previous package back
-
 mvm reconcile                            # drift report (read-only)
 mvm reconcile --fix                      # repair DB drift, stale leases, state
                                          # fails with a non-zero exit if a follow-up action fails
@@ -612,7 +606,6 @@ Options below are the long form; `--help` on any action shows the same list.
 | `expose ls` / `expose rm NAME` | — |
 | `template ls` | — (name/path/size_bytes in the cache) |
 | `template build --builtin NAME` | `--name FILE.tar.zst` (default `mvm-NAME.tar.zst`); runs on the API host, no sudo for the caller |
-| `update` | `--check`/`--dry-run`, `--version X.Y.Z`, `--rollback`, `--no-restart` |
 | `operations` | `--limit N` |
 | `api serve` | `--host`, `--port` (systemd runs this) |
 | `panel` | `--host`, `--port`, `--prefix`, `--api-url` |
@@ -743,10 +736,9 @@ mvm-remote DELETE /v1/instances/agent-t1
 | `delete` **only its own children** (`delete-own`) | touching another token's children |
 | `volumes`: create/adopt/attach/detach/remove host volumes | attaching to a volume's target it does not own |
 | `templates`: build a builtin LXC template server-side (`mvm template build`) - node root | custom provision scripts; deleting cached templates (host admin only) |
-| `update`: install a release over `/opt/mvm` (`mvm update`) - node root | `reconcile --fix` (operator only) |
 | `tokens`: mint/revoke tokens **for instances it owns**, clamped to its own rights | minting for an instance it does not own, or granting more than it holds |
 | `expose`: publish a port for **its own** instance (instance-to-instance) | publishing another instance's port |
-| read-only `nodes` / `gpus` / `cpu` / `profiles` / `guests` / `operations` / read-only `reconcile` | |
+| read-only `nodes` / `gpus` / `profiles` / `guests` / `operations` / read-only `reconcile` | |
 | `--spawn-gpu` when `api.spawn.allow_gpu` is on | a GPU without the grant, or with the config gate off |
 | `--spawn-volume NAME` for names in `api.spawn.allowed_volumes` | any other volume, and any volume not granted to the token |
 | `--spawn-template REF` for refs in `api.spawn.allowed_templates` | a template not granted to the token, or one the host config did not allow (empty config = nobody may choose) |
@@ -757,15 +749,13 @@ Two rails stay even for a `*` token: it cannot stop/restart its own instance
 itself. Both are the only "you cannot come back from this" cases; the operator
 admin token does them from the host.
 
-`templates` and `update` are the two grants that reach node root rather than
-just Proxmox objects: building a template writes the template cache and runs
-`mvm template build` is executed by the root-run API, so an operator on the
-unix socket (uid auth) needs no sudo on the caller side; an agent token
-needs the `templates` action.
-`pct create`, and an update swaps `/opt/mvm/mvm` before `mvm-api` (running as
-root) restarts into it. Give them only to a instance that is already trusted with
-the node - the development container is the reference case - never to a
-sandbox that runs untrusted code. The wildcard `*` includes both.
+`templates` is the grant that reaches node root rather than just Proxmox
+objects: building a template writes the template cache and runs `pct create` as
+the root-run API, so an operator on the unix socket (uid auth) needs no sudo on
+the caller side; an agent token needs the `templates` action. Give it only to an
+instance that is already trusted with the node - the development container is
+the reference case - never to a sandbox that runs untrusted code. The wildcard
+`*` includes it.
 
 ### The token a new instance gets automatically
 
@@ -1105,44 +1095,6 @@ outside ──► gateway instance (Caddy) ──► instance addresses   (the o
 
 Proxmox guests are never deleted by reconcile.
 
-## Updating
-
-The repository is the source of truth. A tag builds a release (wheel +
-`SHA256SUMS`) in CI, and `mvm update` installs exactly that artifact:
-
-```bash
-mvm update --check      # current / latest / whether it is newer
-mvm update              # download, verify, swap, restart mvm-api
-mvm update --rollback   # put the previous package back
-```
-
-What it does:
-
-1. asks GitHub for the latest release of `update.repo` (`Fogrexon/mvm`),
-2. downloads the wheel and `SHA256SUMS`, and **refuses** on a checksum
-   mismatch or a wheel whose internal version differs from the tag,
-3. unpacks it next to the package and swaps `/opt/mvm/mvm` atomically (the
-   previous tree stays at `/opt/mvm/mvm.prev`),
-4. schedules `systemctl restart mvm-api` from a transient unit, so the API is
-   not restarted by the request it is answering; the CLI waits until
-   `/v1/health` reports the new version,
-5. the in-guest CLIs catch up with the next `reconcile --fix` (or right away via
-   `./deploy.sh --restart`).
-
-Only the package directory is replaced - `deploy.sh`, `docs/` and `/etc/mvm/`
-are untouched, and the database migrates itself on start.
-
-Credentials: the repository is private, so a token is needed. `mvm update`
-uses `$MVM_GITHUB_TOKEN`, then `/etc/mvm/github.token` (root, 0600), then
-`gh auth token`. Publishing a release is `git tag vX.Y.Z && git push --tags`;
-the `release` workflow builds and attaches the wheel.
-
-`POST /v1/update` is open to the admin token and to an agent token issued with
-the `update` action (`mvm token issue NAME --actions update ...`), and the
-`GET` check is plain read-only introspection. Because installing is node root
-in effect (the API runs as root and restarts into the new code), grant it only
-to a instance that may already deploy.
-
 ## Service management
 
 ```sh
@@ -1163,7 +1115,6 @@ sudo dev/host/setup.sh          # create or repair the mvm-dev container
 sudo mvm enter mvm-dev          # shell inside
 cd /workspace/src
 mvm-dev-check                   # CI gates that do not need Proxmox
-mvm-dev update --check          # is the node behind a release?
 mvm-dev-deploy                  # install this checkout + restart services
 ```
 

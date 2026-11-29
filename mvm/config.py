@@ -232,9 +232,6 @@ DEFAULTS: dict[str, Any] = {
             "features": "nesting=1,keyctl=1",
         },
     },
-    # Self update (`mvm update`): the repository whose releases are installed.
-    # The token is read from MVM_GITHUB_TOKEN, /etc/mvm/github.token or `gh`.
-    "update": {"repo": "Fogrexon/mvm"},
 }
 
 CONFIG_PATH_ENV = "MVM_CONFIG"
