@@ -429,10 +429,6 @@ Responses are JSON; errors use a non-200 status and `{"error": "..."}`.
 | POST | `/v1/templates/build` | bake a builtin (`{"name":...,"source":{"kind":"builtin","template":"desktop-light"}}`; operator or `templates` action) |
 | GET | `/v1/update` | current version, latest release, whether it is newer |
 | POST | `/v1/update` | install (admin token or a token with `update`; `{"version","rollback","no_restart"}`) |
-| GET | `/v1/sessions` | open sessions |
-| POST | `/v1/sessions` | start one (`{"instance","command"?,"rows","cols"}`) |
-| DELETE | `/v1/sessions/{id}` | kill it |
-| POST | `/v1/sessions/{id}/attach` | hijack the connection into the terminal stream (operator socket only) |
 | GET | `/v1/names` | instance name -> address (the `/etc/hosts` block) |
 | POST | `/v1/names/sync` | rewrite the block (`{"name": "..."}` for one guest) |
 | GET | `/v1/exposures` | published internal ports |
@@ -525,13 +521,9 @@ mvm restart dev1
 mvm destroy dev1 --dry-run
 mvm destroy dev1
 
-mvm enter dev1                # persistent shell: Ctrl-P Ctrl-Q detaches
-mvm enter dev1                # ... run it again to re-attach to that shell
-mvm session ls                # open sessions (instance, command, age, size)
-mvm session attach 3f2a1b    # join one from any terminal
-mvm session kill 3f2a1b      # end it
+mvm enter dev1                # interactive console: pct enter on this terminal
+mvm enter dev1 --dry-run      # resolve the guest and print the pct argv
 mvm exec dev1 -- hostname     # one command, no ssh (mvm instances only)
-mvm exec -t dev1 -- top       # a command with a terminal (session-backed)
 mvm logs dev1 --lines 200     # journal of the container
 
 mvm volume create data
@@ -597,10 +589,8 @@ Options below are the long form; `--help` on any action shows the same list.
 | `inspect NAME` | — |
 | `start` / `stop` / `restart NAME` | — |
 | `destroy NAME` | `--dry-run`, `--force` (purge disks and options) |
-| `enter [GUEST]` / `shell` | `--dry-run` (attaches to the instance's live session) |
-| `exec GUEST -- CMD...` | `--timeout SECONDS`, `--stdin`, `-t`/`--tty` (`--stdin` and `--tty` are exclusive) |
-| `session new INSTANCE [-- CMD...]` | `--attach` |
-| `session ls` / `attach ID` / `kill ID` | `attach --dry-run` |
+| `enter [GUEST]` / `shell` | `--dry-run` (resolve the guest, print the `pct enter` argv) |
+| `exec GUEST -- CMD...` | `--timeout SECONDS`, `--stdin` |
 | `logs GUEST` | `--lines N` |
 | `nodes` / `ip pool` / `profile list` | — |
 | `gpu list` | — (shows every holder: `LEASED_TO` is a list) |
@@ -639,10 +629,9 @@ mvm exec instance --stdin -- md5sum < 1MB.bin
 ```
 
 The payload is buffered in memory and sent as one base64 field in the exec
-request. `--stdin` and `-t`/`--tty` are mutually exclusive: with a terminal the
-tty is the command's input instead. Without `--stdin`, exec behaves exactly as
-in 0.7.1. Exec stdout/stderr stay text responses in 0.8.0, so binary stdout is
-not guaranteed; byte-exact two-way transfer arrives with `mvm cp` in 0.8.1.
+request. Without `--stdin`, exec behaves exactly as in 0.7.1. Exec
+stdout/stderr stay text responses in 0.8.0, so binary stdout is not guaranteed;
+byte-exact two-way transfer arrives with `mvm cp` in 0.8.1.
 
 ### GPU sharing
 
@@ -1035,30 +1024,29 @@ bridge; mvm adds two conveniences on top of it, both **inside** the cluster:
 
 No DNS server, resolver change or daemon is involved.
 
-### Persistent sessions (`mvm enter`, `mvm session`)
+### Interactive console (`mvm enter`)
 
-A shell that survives the terminal, the network and an API restart - the same
-model `docker exec -it` / `docker attach` use, adapted to `pct`:
+`mvm enter` hands your own terminal to `pct enter` inside the guest - one
+interactive shell, no session that outlives it:
 
 ```
-client ──framed stream over the operator socket──► mvm-api ──relay──► holder
-                                                                       │ pty
-                                                                       ▼
-                                                          pct enter/exec in the guest
+client ──terminal fds (SCM_RIGHTS) over the operator socket──► mvm-api
+                                                                  │ pty
+                                                                  ▼
+                                                     pct enter in the guest
 ```
 
-- `mvm enter instance` opens a session (or **re-attaches** to the one already
-  running for that instance). `Ctrl-P Ctrl-Q` detaches; the shell keeps running.
-- `mvm session new instance [-- CMD]`, `mvm session ls`, `mvm session attach ID`,
-  `mvm session kill ID`.
-- `mvm exec -t instance -- CMD` runs one command with a terminal.
-- The holder is a separate process in its own systemd unit, so restarting or
-  upgrading `mvm-api` does not kill your shell; closing the lid, losing the
-  network or killing the CLI only detaches.
-- A 256 KiB scrollback is replayed on attach, several clients can share one
-  session, and window size changes are forwarded to the pty.
-- Sessions end with the instance (`stop`/`destroy`), when the command exits (the exit
-  code comes back to the client), or with `mvm session kill`.
+- `mvm enter instance` (or its alias `mvm shell`) starts one console and returns
+  its exit code. Run it again and you get a new shell; nothing is kept alive
+  between runs.
+- The daemon receives the caller's stdin/stdout/stderr with `SCM_RIGHTS`, runs
+  `pct enter` on a pty and relays both directions (window size changes
+  included), so no bytes are proxied and there is no extra latency.
+- The console is operator-socket only (file descriptors cannot cross TCP); over
+  TCP use `mvm exec`. The `guest.enter` call is recorded in the operations log.
+- Closing the terminal, exiting the shell or restarting `mvm-api` ends the
+  console.
+- `mvm enter --dry-run` only resolves the guest and prints the `pct enter` argv.
 
 ### Internal ports (`mvm expose`)
 

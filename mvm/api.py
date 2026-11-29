@@ -75,7 +75,6 @@ from .config import (
 )
 from .db import Database, DbError
 from .expose import ExposeError, Exposures
-from . import session as session_mod
 from . import update as update_mod
 from .provision import ProvisionError, Provisioner
 from .providers import (
@@ -139,10 +138,6 @@ class Api:
         self.socket = socket_settings(cfg)
         # Internal port listeners live in this process (see mvm/expose.py).
         self._exposures: Exposures | None = None
-        # Sessions live in their own processes; this is where they register.
-        self.session_dir = str(
-            (cfg.get("api") or {}).get("session_dir") or session_mod.DEFAULT_DIR
-        )
         self.router = Router()
         self._register_routes()
 
@@ -215,11 +210,6 @@ class Api:
         routes.add("POST", r"/v1/templates/build", self.template_build)
         routes.add("GET", r"/v1/update", self.update_check)
         routes.add("POST", r"/v1/update", self.update_apply)
-        routes.add("GET", r"/v1/sessions", self.sessions_list)
-        routes.add("POST", r"/v1/sessions", self.session_create)
-        routes.add("DELETE", rf"/v1/sessions/(?P<session>{_REF})", self.session_delete)
-        routes.add("POST", rf"/v1/sessions/(?P<session>{_REF})/attach",
-                   self.session_attach)
         routes.add("GET", r"/v1/names", self.names_list)
         routes.add("POST", r"/v1/names/sync", self.names_sync)
         routes.add("GET", r"/v1/exposures", self.exposures_list)
@@ -1066,67 +1056,6 @@ class Api:
         LOG.info("update %s by %s", result, principal.actor())
         return 200, result
 
-    # -- persistent sessions -------------------------------------------
-    def sessions_list(self, **_kwargs: Any) -> tuple[int, dict[str, Any]]:
-        return 200, {"sessions": session_mod.list_sessions(self.session_dir)}
-
-    def session_create(
-        self, *, db: Database, body: dict[str, Any], **_kwargs: Any
-    ) -> tuple[int, dict[str, Any]]:
-        """Start a shell (or one command) that outlives this request."""
-        instance = str(self._require(body, "instance"))
-        row = db.get_instance(instance)
-        if row is None:
-            raise ApiError(404, f"no such instance: {instance}")
-        node = str(row.get("node") or Pve().local_node)
-        if not Pve().is_local(node):
-            raise ApiError(
-                400, f"{instance} runs on {node}; sessions need the node it runs on")
-        if Pve().status(node, int(row["vmid"])) != "running":
-            raise ApiError(409, f"{instance} is not running; start it first")
-        command = str(body.get("command") or "")
-        try:
-            rows = int(body.get("rows") or 24)
-            cols = int(body.get("cols") or 80)
-        except (TypeError, ValueError) as exc:
-            raise ApiError(400, "rows/cols must be integers") from exc
-        session_id = session_mod.new_id()
-        try:
-            state = session_mod.spawn(
-                self.cfg, session_id=session_id, vmid=int(row["vmid"]),
-                node=node, instance=instance, command=command,
-                directory=self.session_dir, rows=rows, cols=cols,
-            )
-        except session_mod.SessionError as exc:
-            raise ApiError(400, str(exc)) from exc
-        db.record_op("session.create", instance, "ok",
-                     f"id={session_id} command={command or 'shell'}")
-        return 200, state
-
-    def session_delete(
-        self, *, db: Database, params: dict[str, str], **_kwargs: Any
-    ) -> tuple[int, dict[str, Any]]:
-        try:
-            state = session_mod.kill_session(params["session"], self.session_dir)
-        except session_mod.SessionError as exc:
-            raise ApiError(404, str(exc)) from exc
-        db.record_op("session.kill", str(state.get("instance") or ""), "ok",
-                     f"id={state.get('id')}")
-        return 200, state
-
-    def session_attach_target(self, name: str) -> dict[str, Any]:
-        try:
-            return session_mod.find_session(name, self.session_dir)
-        except session_mod.SessionError as exc:
-            raise ApiError(404, str(exc)) from exc
-
-    def session_attach(
-        self, *, params: dict[str, str], **_kwargs: Any
-    ) -> tuple[int, dict[str, Any]]:
-        state = self.session_attach_target(params["session"])
-        # The handler takes over from here (see the unix-socket path).
-        return 200, {"attach": True, **state}
-
     # -- pod-to-pod names and internal ports ---------------------------
     def names_list(
         self, *, provisioner: Provisioner, **_kwargs: Any
@@ -1229,7 +1158,6 @@ ERROR_STATUS = {
     # Specific first: ProviderConfigError is a ProviderError subclass.
     ProviderConfigError: 400,
     ExposeError: 400,
-    session_mod.SessionError: 400,
     update_mod.UpdateError: 400,
     ProvisionError: 400,
     TemplateError: 400,
@@ -1330,10 +1258,6 @@ def make_handler(api: Api) -> type[BaseHTTPRequestHandler]:
                 if method == "POST" and path == "/v1/console" and peer is not None:
                     self._console(peer, body)
                     return
-                match = re.fullmatch(r"/v1/sessions/(?P<name>[^/]+)/attach", path)
-                if method == "POST" and match:
-                    self._session_attach(peer, match.group("name"))
-                    return
                 status, payload = api.handle(method, path, query, body,
                                              bearer=self._bearer(), peer=peer)
                 self._send(status, payload)
@@ -1361,36 +1285,6 @@ def make_handler(api: Api) -> type[BaseHTTPRequestHandler]:
                     self.path,
                     (time.time() - started) * 1000,
                 )
-
-        # -- persistent sessions (unix socket only) ----------------------
-        def _session_attach(self, peer: tuple[int, int, int] | None,
-                            name: str) -> None:
-            """Hijack the connection: raw framed bytes to/from the holder.
-
-            Like `docker exec -it`: after a normal 200 + JSON header, the
-            connection stops being HTTP and carries the terminal stream.
-            """
-            if peer is None or api.peer_principal(peer) is None:
-                raise tokens_mod.TokenError(
-                    "attaching to a session needs the local operator socket",
-                    status=403, code="action_forbidden",
-                )
-            state = api.session_attach_target(name)
-            sock_path = os.path.join(api.session_dir, f"{state['id']}.sock")
-            try:
-                holder = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                holder.connect(sock_path)
-            except OSError as exc:
-                raise ApiError(404, f"session {state['id']} is gone: {exc}") from exc
-            self.close_connection = True
-            self._send(200, {"attach": True, **state})
-            try:
-                _relay(self.connection, holder)
-            finally:
-                try:
-                    holder.close()
-                except OSError:
-                    pass
 
         # -- interactive console (unix socket only) ----------------------
         def _console(self, peer: tuple[int, int, int], body: dict[str, Any]) -> None:
@@ -1600,35 +1494,6 @@ class ConsoleSession:
                 if not chunk:
                     return self._hangup()
                 control += chunk
-
-
-def _relay(client: socket.socket, holder: socket.socket) -> None:
-    """Pump bytes between the hijacked connection and a session holder."""
-    client.setblocking(False)
-    holder.setblocking(False)
-    open_ends = {client, holder}
-    while open_ends:
-        try:
-            ready, _, _ = select.select(list(open_ends), [], [], 0.5)
-        except InterruptedError:
-            continue
-        if not ready:
-            continue
-        for src in ready:
-            dst = holder if src is client else client
-            try:
-                chunk = src.recv(65536)
-            except (BlockingIOError, InterruptedError):
-                continue
-            except OSError:
-                chunk = b""
-            if not chunk:
-                open_ends.discard(src)
-                continue
-            try:
-                dst.sendall(chunk)
-            except OSError:
-                open_ends.discard(dst)
 
 
 def _account_name(uid: int) -> str:
