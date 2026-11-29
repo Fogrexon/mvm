@@ -12,7 +12,6 @@ export const state = {
   // copy and polls the newest sample only.
   cpuWantHistory: true,
   gpus: null,
-  guests: null,
   instances: null,
   volumes: null,
   operations: null,

@@ -9,7 +9,7 @@ The package is usable both as a CLI and as a library::
     with mvm.Database.open(cfg["db_path"]) as db:
         print(db.counts())
 
-Heavier subsystems (``provision``, ``volumes``, ``spaces``, ``cli``, ``api``,
+Heavier subsystems (``provision``, ``volumes``, ``cli``, ``api``,
 ``panel``, ...) are imported lazily on first attribute access so that
 ``import mvm`` stays cheap and does not require Proxmox to be present::
 
@@ -38,7 +38,7 @@ from .config import (
 )
 from .db import Database, DbError
 
-__version__ = "0.8.0"
+__version__ = "1.0.0"
 
 __all__ = [
     "__version__",
@@ -68,7 +68,6 @@ _SUBMODULES = frozenset(
         "dns",
         "expose",
         "gpu",
-        "images",
         "panel",
         "profiles",
         "provision",
@@ -76,7 +75,6 @@ _SUBMODULES = frozenset(
         "pve",
         "reconcile",
         "session",
-        "spaces",
         "tokens",
         "volumes",
     }

@@ -181,6 +181,7 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  min-width: 0;
   max-width: 100%;
   padding: 1px 9px;
   border: 1px solid var(--line);
@@ -191,6 +192,13 @@
   font-weight: 500;
   line-height: 1.5;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pf-label > span,
+.chip > span {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
 }

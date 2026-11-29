@@ -1,0 +1,10 @@
+{
+  "name": "health reports the API version",
+  "call": {"method": "health", "args": [], "kwargs": {}},
+  "request": {"method": "GET", "path": "/v1/health"},
+  "expect": {
+    "status": 200,
+    "keys": ["status", "service", "version"],
+    "equals": {"status": "ok", "service": "mvm-api"}
+  }
+}

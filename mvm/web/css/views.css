@@ -7,9 +7,13 @@
 /* ========================================================== overview ==== */
 .metrics {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
   gap: var(--pf-t--global--spacer--md);
   margin-bottom: var(--pf-t--global--spacer--lg);
+}
+
+.metric[data-state="unknown"] .metric-value {
+  color: var(--ink-subtle);
 }
 
 .metric {
@@ -273,18 +277,51 @@
 
 .storage-row {
   display: grid;
-  grid-template-columns: minmax(80px, 1fr) minmax(60px, 1.4fr) auto;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr) auto;
   align-items: center;
   gap: 10px;
+  min-width: 0;
   font-size: var(--font-size-xs);
 }
 
+.storage-row > * {
+  min-width: 0;
+}
+
 .storage-name {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
   color: var(--ink);
   font-weight: 500;
+}
+
+.storage-name-main {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* Status lives on its own line so it is never truncated into "(ina…". */
+.storage-status {
+  color: var(--ink-subtle);
+  font-size: 10px;
+  font-style: normal;
+  font-weight: 400;
+  white-space: nowrap;
+}
+
+.storage-status:empty {
+  display: none;
+}
+
+.storage-row[data-state="inactive"] .storage-name-main {
+  color: var(--ink-subtle);
+}
+
+.storage-row[data-state="inactive"] .storage-status {
+  color: var(--pf-t--global--color--status--warning--default);
 }
 
 .storage-nums {
@@ -474,6 +511,7 @@
   grid-template-columns: 44px minmax(160px, 1.2fr) minmax(140px, 1.3fr) auto;
   gap: 16px;
   align-items: center;
+  min-width: 0;
   padding: 12px 16px;
   border-bottom: 1px solid var(--line);
   transition: background var(--transition);
@@ -511,6 +549,7 @@
   display: flex;
   align-items: center;
   gap: 7px;
+  min-width: 0;
   font-size: var(--font-size-sm);
   font-weight: 600;
   overflow-wrap: anywhere;
@@ -582,6 +621,7 @@
   align-items: center;
   gap: 6px;
   justify-content: flex-end;
+  min-width: 0;
 }
 
 .blade-detail {
@@ -1071,6 +1111,16 @@
   .view-head-actions {
     width: 100%;
   }
+
+  .storage-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 4px 10px;
+  }
+
+  .storage-row .meter {
+    grid-column: 1 / -1;
+    grid-row: 2;
+  }
 }
 
 /* ================================================= bulk action dialog ==== */
@@ -1327,6 +1377,7 @@
   display: flex;
   flex-direction: column;
   gap: 3px;
+  min-width: 0;
 }
 
 .pod-bar {
@@ -1364,13 +1415,37 @@
   background: var(--core-irq, #d79a00);
 }
 
-.pod-meta {
+.pod-meta,
+.pod-disk {
   overflow: hidden;
+  min-width: 0;
   font-family: var(--font-mono);
   font-size: 10px;
   color: var(--ink-subtle);
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.pod-disk {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 6px;
+  color: var(--ink-subtle);
+  font-size: 9px;
+  opacity: 0.85;
+  white-space: normal;
+}
+
+.pod-disk-item {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pod-disk[hidden] {
+  display: none;
 }
 
 /* New pods fade/slide in once; no idle motion. */

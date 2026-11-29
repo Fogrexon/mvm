@@ -1,0 +1,282 @@
+{
+  "_comment": "Generated from mvm/api.py routes.add() by scripts/gen-contract.py. Do not edit by hand.",
+  "api": "/v1",
+  "routes": [
+    {
+      "method": "GET",
+      "path": "/v1/auth/whoami",
+      "handler": "whoami",
+      "auth": "any"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/console",
+      "handler": "console_unavailable",
+      "auth": "operator-socket"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/cpu",
+      "handler": "cpu",
+      "auth": "any"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/exec",
+      "handler": "exec_guest",
+      "auth": "exec"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/exposures",
+      "handler": "exposures_list",
+      "auth": "any"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/exposures",
+      "handler": "exposure_create",
+      "auth": "expose"
+    },
+    {
+      "method": "DELETE",
+      "path": "/v1/exposures/{name}",
+      "handler": "exposure_delete",
+      "auth": "expose"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/gpus",
+      "handler": "gpus",
+      "auth": "any"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/health",
+      "handler": "health",
+      "auth": "any"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/instances",
+      "handler": "instances_list",
+      "auth": "any"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/instances",
+      "handler": "instance_create",
+      "auth": "create"
+    },
+    {
+      "method": "DELETE",
+      "path": "/v1/instances/{name}",
+      "handler": "instance_delete",
+      "auth": "delete-own"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/instances/{name}",
+      "handler": "instance_get",
+      "auth": "any"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/instances/{name}/agent",
+      "handler": "instance_agent",
+      "auth": "tokens"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/instances/{name}/exec",
+      "handler": "instance_exec",
+      "auth": "exec"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/instances/{name}/gpu-mode",
+      "handler": "instance_gpu_mode",
+      "auth": "create"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/instances/{name}/{action}",
+      "handler": "instance_power",
+      "auth": "any"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/ip-pool",
+      "handler": "ip_pool",
+      "auth": "any"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/logs",
+      "handler": "guest_logs",
+      "auth": "logs"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/names",
+      "handler": "names_list",
+      "auth": "any"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/names/sync",
+      "handler": "names_sync",
+      "auth": "any"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/nodes",
+      "handler": "nodes",
+      "auth": "any"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/operations",
+      "handler": "operations",
+      "auth": "any"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/operators",
+      "handler": "operators_list",
+      "auth": "operator-socket"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/operators",
+      "handler": "operator_add",
+      "auth": "operator-socket"
+    },
+    {
+      "method": "DELETE",
+      "path": "/v1/operators/{user}",
+      "handler": "operator_remove",
+      "auth": "operator-socket"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/profiles",
+      "handler": "profiles",
+      "auth": "any"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/providers",
+      "handler": "providers",
+      "auth": "any"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/providers/{provider}/forward",
+      "handler": "provider_forward",
+      "auth": "any"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/reconcile",
+      "handler": "reconcile",
+      "auth": "operator-socket"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/sessions",
+      "handler": "sessions_list",
+      "auth": "operator-socket"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/sessions",
+      "handler": "session_create",
+      "auth": "operator-socket"
+    },
+    {
+      "method": "DELETE",
+      "path": "/v1/sessions/{session}",
+      "handler": "session_delete",
+      "auth": "operator-socket"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/sessions/{session}/attach",
+      "handler": "session_attach",
+      "auth": "operator-socket"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/tokens",
+      "handler": "tokens_list",
+      "auth": "any"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/tokens",
+      "handler": "token_create",
+      "auth": "tokens-admin"
+    },
+    {
+      "method": "DELETE",
+      "path": "/v1/tokens/{token_id}",
+      "handler": "token_revoke",
+      "auth": "tokens-admin"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/update",
+      "handler": "update_check",
+      "auth": "read"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/update",
+      "handler": "update_apply",
+      "auth": "update"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/volumes",
+      "handler": "volumes_list",
+      "auth": "any"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/volumes",
+      "handler": "volume_create",
+      "auth": "volumes"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/volumes/adopt",
+      "handler": "volume_adopt",
+      "auth": "volumes"
+    },
+    {
+      "method": "DELETE",
+      "path": "/v1/volumes/{name}",
+      "handler": "volume_delete",
+      "auth": "volumes"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/volumes/{name}",
+      "handler": "volume_get",
+      "auth": "any"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/volumes/{name}/attach",
+      "handler": "volume_attach",
+      "auth": "volumes"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/volumes/{name}/detach",
+      "handler": "volume_detach",
+      "auth": "volumes"
+    }
+  ]
+}

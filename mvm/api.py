@@ -77,7 +77,6 @@ from .db import Database, DbError
 from .expose import ExposeError, Exposures
 from . import session as session_mod
 from . import update as update_mod
-from .images import ImageError, Images
 from .provision import ProvisionError, Provisioner
 from .providers import (
     ProviderConfigError,
@@ -90,7 +89,6 @@ from .providers import (
 )
 from .pve import PCT, Pve, PveError
 from .reconcile import Reconciler
-from .spaces import SpaceError, SpaceNotFound, Spaces
 from .volumes import VolumeError, Volumes
 
 LOG = logging.getLogger("mvm.api")
@@ -163,7 +161,6 @@ class Api:
         routes.add("GET", r"/v1/gpus", self.gpus)
         routes.add("GET", r"/v1/ip-pool", self.ip_pool)
         routes.add("GET", r"/v1/profiles", self.profiles)
-        routes.add("GET", r"/v1/guests", self.guests)
         routes.add("POST", r"/v1/exec", self.exec_guest)
         routes.add("POST", r"/v1/logs", self.guest_logs)
         # Served by the unix-socket handler (it needs the caller's terminal);
@@ -213,40 +210,6 @@ class Api:
             rf"/v1/volumes/(?P<name>{_REF})/detach",
             self.volume_detach,
         )
-        # Cua Spaces: one Space == one Proxmox LXC (see mvm/spaces.py).
-        # The image routes are registered before /v1/spaces/{name} so "images"
-        # is never parsed as a space name.
-        routes.add("GET", r"/v1/spaces", self.spaces_list)
-        routes.add("POST", r"/v1/spaces", self.space_create)
-        routes.add("GET", r"/v1/spaces/images", self.spaces_images)
-        routes.add("POST", r"/v1/spaces/images", self.space_image_build)
-        routes.add("POST", r"/v1/spaces/autogrow", self.spaces_autogrow)
-        routes.add(
-            "POST",
-            rf"/v1/spaces/(?P<name>{_REF})/volumes/(?P<action>attach|detach)",
-            self.space_volume,
-        )
-        routes.add(
-            "POST",
-            rf"/v1/spaces/(?P<name>{_REF})/resize",
-            self.space_resize,
-        )
-        routes.add("GET", rf"/v1/spaces/(?P<name>{_REF})", self.space_get)
-        routes.add("DELETE", rf"/v1/spaces/(?P<name>{_REF})", self.space_delete)
-        routes.add(
-            "POST",
-            rf"/v1/spaces/(?P<name>{_REF})/(?P<action>start|stop)",
-            self.space_power,
-        )
-        routes.add("POST", rf"/v1/spaces/(?P<name>{_REF})/exec", self.space_exec)
-        routes.add(
-            "POST",
-            rf"/v1/spaces/(?P<name>{_REF})/(?P<action>publish|unpublish)",
-            self.space_publish,
-        )
-        routes.add(
-            "GET", rf"/v1/spaces/(?P<name>{_REF})/endpoints", self.space_endpoints
-        )
         routes.add("GET", r"/v1/update", self.update_check)
         routes.add("POST", r"/v1/update", self.update_apply)
         routes.add("GET", r"/v1/sessions", self.sessions_list)
@@ -260,7 +223,6 @@ class Api:
         routes.add("POST", r"/v1/exposures", self.exposure_create)
         routes.add("DELETE", rf"/v1/exposures/(?P<name>{_REF})", self.exposure_delete)
         routes.add("POST", r"/v1/reconcile", self.reconcile)
-        routes.add("POST", r"/v1/prune", self.prune)
         routes.add("GET", r"/v1/operations", self.operations)
         # Who may use the operator socket (operator-only; agent tokens have no
         # route for it, so `tokens.classify` never lets them in).
@@ -484,6 +446,7 @@ class Api:
             spawn_profiles=body.get("spawn_profiles"),
             spawn_gpu=body.get("spawn_gpu") or False,
             spawn_volumes=body.get("spawn_volumes"),
+            spawn_templates=body.get("spawn_templates"),
             max_children=int(body.get("max_children") or 0),
             note=str(body.get("note") or ""),
             parent_token=int(getattr(principal, "token_id", 0) or 0),
@@ -595,9 +558,6 @@ class Api:
 
     def profiles(self, *, provisioner: Provisioner, **_kwargs: Any) -> tuple[int, dict[str, Any]]:
         return 200, {"profiles": provisioner.profiles()}
-
-    def guests(self, *, provisioner: Provisioner, **_kwargs: Any) -> tuple[int, dict[str, Any]]:
-        return 200, provisioner.infra_guests()
 
     def exec_guest(
         self, *, provisioner: Provisioner, body: dict[str, Any], **_kwargs: Any
@@ -1049,211 +1009,6 @@ class Api:
             no_restart=self._bool(body.get("no_restart"), False),
         )
 
-    # -- Cua Spaces ----------------------------------------------------
-    def spaces_list(
-        self, *, db: Database, pve: Pve, **_kwargs: Any
-    ) -> tuple[int, dict[str, Any]]:
-        spaces = Spaces(self.cfg, db, pve, log=LOG.warning)
-        return 200, {"spaces": spaces.list()}
-
-    def space_get(
-        self, *, db: Database, pve: Pve, params: dict[str, str], **_kwargs: Any
-    ) -> tuple[int, dict[str, Any]]:
-        spaces = Spaces(self.cfg, db, pve, log=LOG.warning)
-        return 200, spaces.get(params["name"])
-
-    def space_create(
-        self, *, db: Database, pve: Pve, body: dict[str, Any], **_kwargs: Any
-    ) -> tuple[int, dict[str, Any]]:
-        env = body.get("env") or {}
-        if not isinstance(env, dict):
-            raise ApiError(400, "env must be an object")
-        ports = body.get("ports")
-        if ports is not None and not isinstance(ports, list):
-            raise ApiError(400, "ports must be a list of integers")
-        raw_volumes = body.get("volumes") or []
-        if not isinstance(raw_volumes, list):
-            raise ApiError(400, "volumes must be a list")
-        volumes: list[tuple[str, str]] = []
-        for item in raw_volumes:
-            if isinstance(item, str):
-                name_part, _, mount = item.partition(":")
-                volumes.append((name_part, mount or "/workspace"))
-            elif isinstance(item, dict):
-                volumes.append((str(self._require(item, "name")),
-                                str(item.get("mount_path") or "/workspace")))
-            else:
-                raise ApiError(400, "volume entries must be strings or objects")
-        spaces = Spaces(self.cfg, db, pve, log=LOG.warning)
-        result = spaces.create(
-            str(self._require(body, "name")),
-            image=body.get("image") or None,
-            cpus=body.get("cpus"),
-            memory_mb=body.get("memory_mb"),
-            disk_gb=body.get("disk_size_gb") or body.get("disk_gb"),
-            env={str(key): str(value) for key, value in env.items()},
-            volumes=volumes or None,
-            ports=[int(port) for port in ports] if ports else None,
-            ready_timeout_secs=body.get("ready_timeout_secs"),
-            dry_run=self._bool(body.get("dry_run"), False),
-        )
-        return 200, result
-
-    def space_power(
-        self,
-        *,
-        db: Database,
-        pve: Pve,
-        params: dict[str, str],
-        **_kwargs: Any,
-    ) -> tuple[int, dict[str, Any]]:
-        spaces = Spaces(self.cfg, db, pve, log=LOG.warning)
-        if params["action"] == "start":
-            return 200, spaces.start(params["name"])
-        return 200, spaces.stop(params["name"])
-
-    def space_delete(
-        self,
-        *,
-        db: Database,
-        pve: Pve,
-        params: dict[str, str],
-        query: dict[str, list[str]],
-        **_kwargs: Any,
-    ) -> tuple[int, dict[str, Any]]:
-        spaces = Spaces(self.cfg, db, pve, log=LOG.warning)
-        force = self._bool((query.get("force") or ["true"])[0], True)
-        return 200, spaces.delete(params["name"], force=force)
-
-    def space_endpoints(
-        self,
-        *,
-        db: Database,
-        pve: Pve,
-        params: dict[str, str],
-        **_kwargs: Any,
-    ) -> tuple[int, dict[str, Any]]:
-        spaces = Spaces(self.cfg, db, pve, log=LOG.warning)
-        return 200, spaces.endpoint(params["name"])
-
-    def space_exec(
-        self,
-        *,
-        db: Database,
-        pve: Pve,
-        params: dict[str, str],
-        body: dict[str, Any],
-        **_kwargs: Any,
-    ) -> tuple[int, dict[str, Any]]:
-        command = body.get("argv") or body.get("command") or body.get("cmd")
-        if isinstance(command, str):
-            argv = shlex.split(command)
-        elif isinstance(command, list) and command:
-            argv = [str(part) for part in command]
-        else:
-            raise ApiError(400, "body must contain 'argv' as a list or string")
-        env = body.get("env") or {}
-        if not isinstance(env, dict):
-            raise ApiError(400, "env must be an object")
-        spaces = Spaces(self.cfg, db, pve, log=LOG.warning)
-        result = spaces.exec(
-            params["name"],
-            argv,
-            env={str(key): str(value) for key, value in env.items()} or None,
-            timeout=int(body.get("timeout", 120)),
-            user=body.get("user") or None,
-        )
-        return 200, {
-            "exit_code": int(result.get("returncode", 1)),
-            "stdout_b64": base64.b64encode(
-                (result.get("stdout") or "").encode("utf-8")
-            ).decode("ascii"),
-            "stderr_b64": base64.b64encode(
-                (result.get("stderr") or "").encode("utf-8")
-            ).decode("ascii"),
-        }
-
-    def space_publish(
-        self,
-        *,
-        db: Database,
-        pve: Pve,
-        params: dict[str, str],
-        **_kwargs: Any,
-    ) -> tuple[int, dict[str, Any]]:
-        spaces = Spaces(self.cfg, db, pve, log=LOG.warning)
-        if params["action"] == "publish":
-            return 200, spaces.publish(params["name"])
-        return 200, spaces.unpublish(params["name"])
-
-    def space_volume(
-        self,
-        *,
-        db: Database,
-        pve: Pve,
-        params: dict[str, str],
-        body: dict[str, Any],
-        **_kwargs: Any,
-    ) -> tuple[int, dict[str, Any]]:
-        spaces = Spaces(self.cfg, db, pve, log=LOG.warning)
-        volume = str(self._require(body, "volume"))
-        if params["action"] == "attach":
-            return 200, spaces.attach_volume(
-                params["name"], volume,
-                body.get("mount_path") or None,
-                read_only=self._bool(body.get("read_only"), False),
-                no_restart=self._bool(body.get("no_restart"), False),
-            )
-        return 200, spaces.detach_volume(
-            params["name"], volume,
-            no_restart=self._bool(body.get("no_restart"), False),
-        )
-
-    def spaces_autogrow(
-        self, *, db: Database, pve: Pve, body: dict[str, Any], **_kwargs: Any
-    ) -> tuple[int, dict[str, Any]]:
-        spaces = Spaces(self.cfg, db, pve, log=LOG.warning)
-        return 200, spaces.autogrow(dry_run=self._bool(body.get("dry_run"), False))
-
-    def space_resize(
-        self,
-        *,
-        db: Database,
-        pve: Pve,
-        params: dict[str, str],
-        body: dict[str, Any],
-        **_kwargs: Any,
-    ) -> tuple[int, dict[str, Any]]:
-        spaces = Spaces(self.cfg, db, pve, log=LOG.warning)
-        return 200, spaces.resize(
-            params["name"],
-            disk_gb=body.get("disk_gb"),
-            grow_gb=body.get("grow_gb"),
-            dry_run=self._bool(body.get("dry_run"), False),
-        )
-
-    def spaces_images(
-        self, *, db: Database, pve: Pve, **_kwargs: Any
-    ) -> tuple[int, dict[str, Any]]:
-        images = Images(self.cfg, db, pve, log=LOG.warning)
-        from .config import spaces_settings
-
-        settings = spaces_settings(self.cfg)
-        return 200, {
-            "images": images.list(),
-            "offered": settings["images"],
-            "default": settings["default_image"],
-        }
-
-    def space_image_build(
-        self, *, db: Database, pve: Pve, body: dict[str, Any], **_kwargs: Any
-    ) -> tuple[int, dict[str, Any]]:
-        images = Images(self.cfg, db, pve, log=LOG.warning)
-        reference = str(self._require(body, "reference"))
-        return 200, images.build(
-            reference, force=self._bool(body.get("force"), False)
-        )
-
     # -- updates -------------------------------------------------------
     def update_check(self, **_kwargs: Any) -> tuple[int, dict[str, Any]]:
         repo = str((self.cfg.get("update") or {}).get("repo")
@@ -1268,8 +1023,16 @@ class Api:
     def update_apply(
         self, *, body: dict[str, Any], principal: Any = None, **_kwargs: Any
     ) -> tuple[int, dict[str, Any]]:
-        if principal is None or not principal.admin:
-            raise ApiError(403, "only an operator can update the control plane")
+        # The admin token and any agent token carrying the 'update' action
+        # (resolved by tokens.authorize before the handler runs) may swap the
+        # package.  A role that can deploy is already node root, which is what
+        # this grant makes explicit.
+        if principal is None or not (principal.admin or principal.can("update")):
+            raise ApiError(
+                403,
+                "updating the control plane needs the admin token or a token"
+                " with the 'update' action",
+            )
         repo = str((self.cfg.get("update") or {}).get("repo")
                    or update_mod.REPO_DEFAULT)
         try:
@@ -1406,35 +1169,30 @@ class Api:
         reconciler = Reconciler(self.cfg, db, pve)
         fix = self._bool(body.get("fix"), False)
         report = reconciler.run(fix=fix)
+        errors: list[dict[str, str]] = []
         if fix:
             provisioner = Provisioner(self.cfg, db, pve)
-            # Names are a convenience layer that must follow instance changes.
-            try:
-                report["names"] = provisioner.sync_names()
-            except Exception as exc:  # noqa: BLE001 - never break reconcile
-                report["names"] = {"error": str(exc)}
-            # Pods carry their own copy of the CLI: keep it on this version.
-            try:
-                report["guest_cli"] = provisioner.refresh_guest_cli()
-            except Exception as exc:  # noqa: BLE001
-                report["guest_cli"] = {"error": str(exc)}
+            # A failed follow-up action is a failure, not a note.  Keep the
+            # per-action field for compatibility and report the error once.
+            for label, action in (("names", provisioner.sync_names),
+                                  ("guest_cli", provisioner.refresh_guest_cli)):
+                try:
+                    report[label] = action()
+                except Exception as exc:  # noqa: BLE001 - reported, not swallowed
+                    report[label] = {"error": str(exc)}
+                    errors.append({"action": label, "error": str(exc)})
         # Remote providers are ignored unless explicitly opted in, so the local
         # reconcile keeps reporting exactly its own node by default.
         if self._bool(body.get("include_remote"), False):
             report["remote"] = reconcile_remotes(
                 self.cfg, fix=self._bool(body.get("fix"), False)
             )
+        if self._bool(body.get("prune"), False):
+            report["prune"] = provisioner.prune_orphans(dry_run=False)
+        report["errors"] = errors
+        if errors:
+            report["ok"] = False
         return 200, report
-
-    def prune(
-        self, *, provisioner: Provisioner, body: dict[str, Any], **_kwargs: Any
-    ) -> tuple[int, dict[str, Any]]:
-        """Destroy mvm-named guests with no database row (operator only)."""
-        return 200, provisioner.prune_orphans(
-            dry_run=self._bool(body.get("dry_run"), True),
-            force=self._bool(body.get("force"), False),
-            include_running=self._bool(body.get("include_running"), False),
-        )
 
     def operations(
         self, *, db: Database, query: dict[str, list[str]], **_kwargs: Any
@@ -1452,9 +1210,6 @@ ERROR_STATUS = {
     TypeError: 400,
     # Specific first: ProviderConfigError is a ProviderError subclass.
     ProviderConfigError: 400,
-    SpaceNotFound: 404,
-    SpaceError: 400,
-    ImageError: 400,
     ExposeError: 400,
     session_mod.SessionError: 400,
     update_mod.UpdateError: 400,

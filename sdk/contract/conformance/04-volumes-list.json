@@ -1,0 +1,12 @@
+{
+  "name": "volumes.list keeps unknown API fields",
+  "call": {"method": "volumes.list", "args": [], "kwargs": {}},
+  "request": {"method": "GET", "path": "/v1/volumes"},
+  "expect": {
+    "status": 200,
+    "list": true,
+    "keys": ["name", "path"],
+    "equals": {"name": "data"},
+    "extra_equals": {"future_field": "keep-me"}
+  }
+}

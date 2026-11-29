@@ -353,7 +353,7 @@ sudo rm -rf /opt/mvm /usr/local/bin/mvm /run/mvm
 
 Destroy the containers `mvm` owns (`mvm ls`, then `mvm destroy <name>`) before
 deleting the database. Anything left over after that is reported by
-`mvm prune` (and would otherwise keep looking like an mvm guest).
+`mvm reconcile --prune` (and would otherwise keep looking like an mvm guest).
 
 ---
 
@@ -369,7 +369,7 @@ deleting the database. Anything left over after that is reported by
 | `store-bulk`-style storage reports the root filesystem's size after a disk disappears | add `is_mountpoint <path>` to that storage's `/etc/pve/storage.cfg` stanza; `mvm` does the equivalent guard for `volumes_root` |
 | `pct stop: Unknown option: force` | PVE 9 removed it; already handled by `mvm` |
 | `mvm gpu list` says a GPU is free, but a container is clearly using it | the lease was lost (guest started outside mvm, or a failed `start`): `mvm reconcile --fix` re-acquires it without a restart |
-| `mvm prune` lists a container you want to keep | it is mvm-named, inside `vmid_pool` and absent from the database: either `mvm prune --force` if it is junk, or rename it out of the `mvm-` prefix |
+| `mvm reconcile --prune` lists a container you want to keep | it is mvm-named, inside `vmid_pool` and absent from the database: either prune it explicitly, or rename it out of the `mvm-` prefix |
 | Panel shows "offline" | `mvm-api` is down or the token file is unreadable: `systemctl status mvm-api`, `ls -l /etc/mvm/token` |
 | Provider probe fails with `token file … is mode 06xx` | provider tokens must be `0600` |
 | `uid 1000(you) is not an mvm operator on this host` | an operator runs `mvm operator add you` (or `sudo mvm operator add you`); no re-login needed |
@@ -381,9 +381,8 @@ Diagnostics:
 
 ```bash
 mvm reconcile            # DB vs. live Proxmox drift, ownership, stale leases
-mvm prune                # dry-run: mvm-named guests that the DB does not know
+mvm reconcile --prune     # destroy in-pool mvm-named guests with no DB row
 mvm nodes
-mvm guests
 mvm operations           # audit log of every write
 journalctl -u mvm-api -n 100
 journalctl -u mvm-panel -n 100

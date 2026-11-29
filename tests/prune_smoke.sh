@@ -1,5 +1,6 @@
 #!/bin/sh
-# Smoke test for `mvm prune`: mvm-named guests that have no database row.
+# Smoke test for the internal prune used by `mvm reconcile --prune`:
+# mvm-named guests that have no database row.
 #
 # Runs as a normal user with a throwaway database and a stubbed PVE layer.
 #

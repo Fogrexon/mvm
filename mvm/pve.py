@@ -495,6 +495,7 @@ class Pve:
             if isinstance(data, dict):
                 return data
         except PveError:
+            # Not all PVE versions expose this status endpoint.
             pass
         if self.is_local(node):
             guest = self.guest(node, vmid)
@@ -720,6 +721,34 @@ class Pve:
                         "used_fraction": float(item.get("used_fraction") or 0.0),
                     }
                 )
+            # Fold only when Proxmox says the two names point at the same
+            # storage definition. Usage numbers are never evidence.
+            groups: dict[tuple[Any, ...], list[str]] = {}
+            for row in rows:
+                name = str(row["storage"])
+                config = self.pvesh_get(f"/nodes/{node}/storage/{name}")
+                if not isinstance(config, dict) or not config.get("path"):
+                    continue
+                content = config.get("content") or row["content"]
+                key = (
+                    str(row["type"]),
+                    str(config["path"]),
+                    tuple(sorted(str(content).split(","))),
+                )
+                groups.setdefault(key, []).append(name)
+            folded: dict[str, list[str]] = {}
+            for names in groups.values():
+                if len(names) < 2:
+                    continue
+                names.sort()
+                folded[names[0]] = names[1:]
+            rows = [
+                {**row, "aliases": folded[row["storage"]]}
+                if row["storage"] in folded else row
+                for row in rows
+                if row["storage"] not in {n for aliases in folded.values()
+                                          for n in aliases}
+            ]
             rows.sort(key=lambda row: row["storage"])
             return rows
 
@@ -727,7 +756,7 @@ class Pve:
 
     def storage_for(self, node: str, storage_id: str) -> dict[str, Any] | None:
         for row in self.node_storage(node):
-            if row["storage"] == storage_id:
+            if row["storage"] == storage_id or storage_id in row.get("aliases", []):
                 return row
         return None
 

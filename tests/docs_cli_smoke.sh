@@ -203,6 +203,16 @@ for doc in [REPO / "README.md", REPO / "INSTALL.md"] + sorted((REPO / "docs").gl
 
 version = subprocess.run(BASE + ["--version"], capture_output=True, text=True,
                          cwd=REPO).stdout.split()[-1]
+changelog = (REPO / "CHANGELOG.md").read_text(encoding="utf-8")
+head = re.search(r"^## \[(\d+\.\d+\.\d+)\]", changelog, re.M)
+if not head or head.group(1) != version:
+    problems.append(f"CHANGELOG.md: unreleased version is"
+                    f" {head.group(1) if head else 'none'}, package is {version}")
+check_version = subprocess.run(
+    [sys.executable, str(REPO / "scripts/check-version.py")],
+    capture_output=True, text=True, cwd=REPO)
+if check_version.returncode != 0:
+    problems.append(f"check-version: {check_version.stderr.strip()}")
 readme = (REPO / "README.md").read_text(encoding="utf-8")
 for match in re.finditer(r"\bv(\d+\.\d+\.\d+)\b", readme):
     if match.group(1) != version:

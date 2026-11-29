@@ -1,0 +1,16 @@
+{
+  "name": "a client timeout becomes MvmTransportError with status 0",
+  "call": {
+    "method": "instances.exec",
+    "args": ["pod", ["__sleep__"]],
+    "kwargs": {"client_timeout": 0.05}
+  },
+  "request": {
+    "method": "POST",
+    "path": "/v1/instances/pod/exec",
+    "body": {"command": ["__sleep__"], "timeout": 0.05}
+  },
+  "expect": {
+    "error": {"type": "MvmTransportError", "status": 0}
+  }
+}

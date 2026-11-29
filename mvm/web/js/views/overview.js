@@ -3,6 +3,7 @@
  * compact operations feed.
  */
 
+import * as api from "../api.js";
 import { state } from "../store.js";
 import { el, icon, reconcile, svgEl } from "../ui.js";
 import {
@@ -22,6 +23,71 @@ import {
 } from "../format.js";
 
 const RING_RADIUS = 46;
+const VOLUME_USAGE_MAX_AGE = 60000;
+
+/* The list endpoint carries attachments but not measured usage; the detail
+ * endpoint does. Keep a short-lived local cache so the poll loop stays cheap. */
+let volumeUsage = Object.create(null);
+let volumeUsageAt = 0;
+let volumeUsagePending = false;
+
+function ensureVolumeUsage() {
+  const names = volumeRows()
+    .map((volume) => volume && volume.name)
+    .filter((name) => typeof name === "string" && name);
+  if (!names.length) return;
+  const fresh = Date.now() - volumeUsageAt < VOLUME_USAGE_MAX_AGE;
+  if (fresh && names.every((name) => Object.prototype.hasOwnProperty.call(volumeUsage, name))) return;
+  if (volumeUsagePending) return;
+  volumeUsagePending = true;
+  void Promise.all(
+    names.map(async (name) => {
+      try {
+        const payload = await api.get(`volumes/${encodeURIComponent(name)}`, { timeout: 30000 });
+        return [name, Number(payload && payload.disk_usage_bytes)];
+      } catch (_error) {
+        return [name, null];
+      }
+    }),
+  )
+    .then((entries) => {
+      const next = Object.create(null);
+      for (const [name, usage] of entries) {
+        // Cache failures as well, so a broken detail endpoint is retried on the
+        // cache cadence instead of on every poll tick.
+        next[name] = Number.isFinite(usage) ? usage : null;
+      }
+      volumeUsage = next;
+      volumeUsageAt = Date.now();
+    })
+    .catch(() => {
+      volumeUsage = Object.create(null);
+      volumeUsageAt = 0;
+    })
+    .finally(() => {
+      volumeUsagePending = false;
+      if (overviewView.root) overviewView.renderFleet();
+    });
+}
+
+/** Mounts are derived from API data only: instance name + attachment records. */
+function mountsFor(instanceName) {
+  if (!instanceName) return [];
+  const mounts = [];
+  for (const volume of volumeRows()) {
+    if (!volume) continue;
+    const attachments = Array.isArray(volume.attachments) ? volume.attachments : [];
+    for (const attachment of attachments) {
+      if (!attachment || attachment.instance !== instanceName) continue;
+      mounts.push({
+        name: volume.name,
+        path: attachment.mount_path || "",
+        usage: volumeUsage[volume.name],
+      });
+    }
+  }
+  return mounts;
+}
 
 /* -- small builders ------------------------------------------------------- */
 function buildRing(tone, label) {
@@ -146,15 +212,27 @@ function gpuRows() {
   return payload && Array.isArray(payload.gpus) ? payload.gpus : [];
 }
 
-function guestRows() {
-  const payload = state.guests;
-  return payload && Array.isArray(payload.guests) ? payload.guests : [];
-}
-
 function leaseForGpu(gpu) {
   if (gpu && gpu.lease) return gpu.lease;
   const match = gpuRows().find((row) => row.lease_id === (gpu && gpu.lease_id));
   return match && match.lease ? match.lease : null;
+}
+
+/* -- storage ---------------------------------------------------------------
+ * Render the API's storage rows as they are: no grouping by capacity, no
+ * summing, no reordering. Disabled or zero-capacity rows stay visible and are
+ * labelled instead of being silently dropped.
+ */
+function storageRows(node) {
+  return (node && Array.isArray(node.storages) ? node.storages : [])
+    .filter(Boolean)
+    .map((storage) => ({
+      storage: String(storage.storage ?? ""),
+      active: storage.active !== false,
+      total: Number(storage.total) || 0,
+      used: Number(storage.used) || 0,
+      used_fraction: Number(storage.used_fraction) || 0,
+    }));
 }
 
 /* -- pod yard -------------------------------------------------------------
@@ -184,17 +262,20 @@ function buildPod() {
   const name = el("span", { class: "pod-name" });
   const flag = el("span", { class: "pod-flag" });
   const meta = el("p", { class: "pod-meta" });
+  const disk = el("div", { class: "pod-disk" });
   const bars = {
     cpu: buildPodBar("cpu"),
     mem: buildPodBar("mem"),
     disk: buildPodBar("disk"),
   };
+  bars.disk.bar.title = "rootfs disk usage";
   const pod = el("a", { class: "pod pod-enter", href: "#/instances", dataset: { state: "unknown" } }, [
     el("header", { class: "pod-head" }, [el("span", { class: "pod-light" }), name, flag]),
     el("div", { class: "pod-bars" }, [bars.cpu.bar, bars.mem.bar, bars.disk.bar]),
     meta,
+    disk,
   ]);
-  pod.__refs = { name, flag, meta, bars };
+  pod.__refs = { name, flag, meta, disk, bars };
   pod.addEventListener("animationend", (event) => {
     if (event.target === pod) pod.classList.remove("pod-enter");
   });
@@ -239,6 +320,28 @@ function paintPod(pod, row) {
       .join(" · "),
   );
 
+  // The live record's disk figures are rootfs only. Volume usage is a separate
+  // API fact: each mount gets its own entry; nothing is added together.
+  const diskUsed = Number(live.disk) || 0;
+  const diskTotal = Number(live.maxdisk) || 0;
+  const rootfsText = diskTotal > 0
+    ? `disk ${bytes(diskUsed)}/${bytes(diskTotal)} (rootfs)`
+    : (diskUsed > 0 ? `disk ${bytes(diskUsed)} (rootfs)` : null);
+  const mounts = mountsFor(row.name);
+  const measured = mounts.filter((mount) => Number.isFinite(mount.usage));
+  const volumeTexts = measured.map((mount) => `vol ${mount.name} ${bytes(mount.usage)}`);
+  // Never print a partial volume name or "n/a" per mount: one compact marker
+  // says the usage could not be read, and the whole line stays short.
+  if (mounts.length && measured.length < mounts.length) volumeTexts.push("vol —");
+  // Each disk fact is its own element, so one long label cannot push the
+  // others out of the tile or truncate them into unreadable fragments.
+  refs.disk.replaceChildren(
+    ...[rootfsText, ...volumeTexts]
+      .filter(Boolean)
+      .map((text) => el("span", { class: "pod-disk-item", text })),
+  );
+  refs.disk.hidden = !rootfsText && !volumeTexts.length;
+
   const gpu = hasGpu(row);
   pod.classList.toggle("has-gpu", gpu);
   refs.flag.replaceChildren();
@@ -258,7 +361,12 @@ function paintPod(pod, row) {
     cores ? `${cores} cores` : null,
     `cpu ${cpuPercent.toFixed(1)}% of one core`,
     memTotal ? `mem ${bytes(live.mem)} / ${bytes(memTotal)}` : null,
-    Number(live.maxdisk) ? `disk ${bytes(live.disk)} / ${bytes(live.maxdisk)}` : null,
+    rootfsText,
+    ...mounts.map((mount) =>
+      `volume ${mount.name} → ${mount.path || "/"}: ${
+        Number.isFinite(mount.usage) ? bytes(mount.usage) : "usage unavailable"
+      }`,
+    ),
     stateName === "running" && Number(live.uptime) ? `up ${duration(live.uptime)}` : null,
     Number(live.netin) || Number(live.netout)
       ? `net ${bytes(live.netin)} in / ${bytes(live.netout)} out`
@@ -316,7 +424,6 @@ export const overviewView = {
     { name: "instances", maxAgeMs: 5000 },
     { name: "nodes", maxAgeMs: 15000 },
     { name: "gpus", maxAgeMs: 20000 },
-    { name: "guests", maxAgeMs: 20000 },
     { name: "volumes", maxAgeMs: 20000 },
     { name: "operations", maxAgeMs: 10000 },
   ],
@@ -325,17 +432,11 @@ export const overviewView = {
     this.root = root;
     this.metricEls = {
       instances: buildMetric({ tone: "guest", label: "Instances", sub: "running / total" }),
-      guests: buildMetric({ tone: null, label: "Cluster guests", sub: "containers incl. infra" }),
       gpus: buildMetric({ tone: "gpu", label: "GPU leases", sub: "leased / available" }),
       volumes: buildMetric({ tone: "vol", label: "Volumes", sub: "attached / known" }),
     };
     const metrics = root.querySelector('[data-slot="metrics"]');
-    metrics.append(
-      this.metricEls.instances,
-      this.metricEls.guests,
-      this.metricEls.gpus,
-      this.metricEls.volumes,
-    );
+    metrics.append(this.metricEls.instances, this.metricEls.gpus, this.metricEls.volumes);
 
     this.nodeContainer = root.querySelector('[data-slot="nodes"]');
     this.gpuContainer = root.querySelector('[data-slot="gpus"]');
@@ -349,6 +450,7 @@ export const overviewView = {
 
   update() {
     if (!this.root) return;
+    ensureVolumeUsage();
     this.renderChrome();
     this.renderMetrics();
     this.renderFleet();
@@ -387,23 +489,47 @@ export const overviewView = {
     const gpus = gpuRows();
     const leased = gpus.filter((gpu) => Boolean(leaseForGpu(gpu))).length;
 
-    this.fillMetric(this.metricEls.instances, running, `/ ${num(instances.length)}`, ratio(running, instances.length || 1));
-    this.fillMetric(this.metricEls.guests, guestRows().length, "", null);
-    this.fillMetric(this.metricEls.gpus, leased, `/ ${num(gpus.length)}`, ratio(leased, gpus.length || 1));
+    // A failed or unfinished request is not an empty result. Show "—" so an
+    // error can never be mistaken for a healthy zero.
+    const unknown = (name) => state[name] === null || Boolean(state.errors && state.errors[name]);
+    this.fillMetric(
+      this.metricEls.instances,
+      running,
+      `/ ${num(instances.length)}`,
+      ratio(running, instances.length || 1),
+      unknown("instances"),
+    );
+    this.fillMetric(
+      this.metricEls.gpus,
+      leased,
+      `/ ${num(gpus.length)}`,
+      ratio(leased, gpus.length || 1),
+      unknown("gpus"),
+    );
     this.fillMetric(
       this.metricEls.volumes,
       attached,
       `/ ${num(volumes.length)}`,
       ratio(attached, volumes.length || 1),
+      unknown("volumes"),
     );
   },
 
-  fillMetric(metric, value, totalText, fraction) {
+  fillMetric(metric, value, totalText, fraction, unknown = false) {
     if (!metric) return;
+    metric.dataset.state = unknown ? "unknown" : "known";
+    const meter = metric.querySelector(".metric-meter");
+    if (unknown) {
+      setText(metric.__value, "—");
+      setText(metric.__total, "");
+      meter.hidden = true;
+      return;
+    }
+    meter.hidden = false;
     animateNumber(metric.__value, value, (v) => num(v));
     setText(metric.__total, totalText);
     if (fraction === null || fraction === undefined) {
-      metric.querySelector(".metric-meter").hidden = true;
+      meter.hidden = true;
     } else {
       setMeter(metric.__fill, fraction);
     }
@@ -514,33 +640,43 @@ export const overviewView = {
     refs.disk.dataset.tone = toneFor(diskFraction) || "disk";
 
     refs.summary.replaceChildren(
-      el("span", {}, [el("b", { text: num(node.guests || 0) }), " guests"]),
       el("span", {}, ["up ", el("b", { text: duration(node.uptime) })]),
       el("span", {}, [el("b", { text: num((node.storages || []).length) }), " storages"]),
     );
 
-    const storages = (node.storages || [])
-      .filter((storage) => storage.active && Number(storage.total) > 0)
-      .sort((a, b) => Number(b.used_fraction) - Number(a.used_fraction))
-      .slice(0, 3);
-    reconcile(refs.storages, storages, {
+    reconcile(refs.storages, storageRows(node), {
       key: (storage) => storage.storage,
       create: () => {
         const fill = el("div", { class: "meter-fill" });
+        const title = el("span", { class: "storage-name-main" });
+        const status = el("span", { class: "storage-status" });
         const row = el("div", { class: "storage-row" }, [
-          el("span", { class: "storage-name" }),
+          el("span", { class: "storage-name" }, [title, status]),
           el("div", { class: "meter" }, [fill]),
           el("span", { class: "storage-nums" }),
         ]);
+        row.__title = title;
+        row.__status = status;
         row.__fill = fill;
         row.__meter = row.children[1];
         return row;
       },
       update: (row, storage) => {
-        const fraction = clamp(storage.used_fraction);
-        setText(row.children[0], storage.storage);
+        const unusable = !storage.active || storage.total <= 0;
+        const status = [
+          storage.active ? null : "inactive",
+          storage.total > 0 ? null : "no capacity",
+        ]
+          .filter(Boolean)
+          .join(" · ");
+        setText(row.__title, storage.storage);
+        setText(row.__status, status);
+        row.children[0].title = storage.storage + (status ? ` (${status})` : "");
+        if (unusable) row.dataset.state = "inactive";
+        else delete row.dataset.state;
+        const fraction = unusable ? 0 : clamp(storage.used_fraction);
         setMeter(row.__fill, fraction);
-        row.__meter.dataset.tone = toneFor(fraction) || "";
+        row.__meter.dataset.tone = unusable ? "" : toneFor(fraction) || "";
         setText(row.children[2], `${bytes(storage.used)} / ${bytes(storage.total)}`);
       },
     });

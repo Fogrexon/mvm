@@ -83,7 +83,8 @@ def _copy_into_guest(vmid: int, parent: str, name: str, dest: str) -> None:
     tar = subprocess.Popen(["tar", "-C", parent, "-cf", "-", name],
                            stdout=subprocess.PIPE)
     untar = subprocess.Popen(
-        [PCT, "exec", str(vmid), "--", "tar", "-C", dest, "-xf", "-"],
+        [PCT, "exec", str(vmid), "--", "tar", "-C", dest,
+         "--no-same-owner", "-xf", "-"],
         stdin=tar.stdout)
     tar.stdout.close()
     untar_rc = untar.wait(timeout=180)
@@ -324,6 +325,7 @@ def provision(cfg: dict[str, Any], db: Database, instance: str, *,
             spawn_profiles=grant.get("spawn_profiles") or None,
             spawn_gpu=bool(grant.get("spawn_gpu")),
             spawn_volumes=grant.get("spawn_volumes") or None,
+            spawn_templates=grant.get("spawn_templates") or None,
             max_children=int(grant.get("max_children") or 0),
             note=("auto-provisioned with the instance" if not creator_id else
                   f"auto-provisioned with the instance (delegated from token"
@@ -379,6 +381,7 @@ def _creator_grant(
         "spawn_profiles": _split(creator.get("spawn_profiles")),
         "spawn_gpu": bool(int(creator.get("spawn_gpu") or 0)),
         "spawn_volumes": _split(creator.get("spawn_volumes")),
+        "spawn_templates": _split(creator.get("spawn_templates")),
         "max_children": want_children,
     }
     try:

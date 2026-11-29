@@ -70,9 +70,14 @@ installed  /opt/mvm/mvm    0.7.2
 | `/usr/local/bin/mvm-dev-check` | compile/import/CLI/smoke-test gate |
 | `/etc/mvm/agent-token` | scoped token: this pod + children it creates |
 
-The token has `inspect,exec,start,stop,restart,logs,create,delete,tokens`, may
-spawn `lightweight`/`standard` children (max 4, names must start with `mvm-dev-`)
-and nothing else. It cannot touch the other pods on the node.
+The token has `inspect,exec,start,stop,restart,logs,create,delete,tokens`,
+`templates` (build an LXC template from an OCI image, `mvm-dev space
+image-build`) and `update` (install a release over `/opt/mvm`, `mvm-dev
+update`) - the latter two run with the API's node root, exactly like
+`mvm-dev-deploy` already does for this checkout. It may spawn
+`lightweight`/`standard` children (max 4, names must start with `mvm-dev-`) and
+nothing else. It cannot touch the other pods on the node, and it cannot
+create/exec/delete Cua Spaces (that would be the broader `spaces` action).
 
 ## Daily loop
 
@@ -83,6 +88,9 @@ git switch -c feature/x         # or work on the seeded working tree
 $EDITOR mvm/cli.py
 mvm-dev-check                   # fast local gate
 mvm-dev ls                      # try the client against the live API
+mvm-dev space images            # the template cache (read-only)
+mvm-dev space image-build ghcr.io/trycua/linux:24.04   # OCI image -> template
+mvm-dev update --check          # is there a newer release than /opt/mvm?
 mvm-dev-deploy --dry-run        # sanity-check the install plan
 mvm-dev-deploy                  # ship it to /opt/mvm, restart mvm-api
 ```

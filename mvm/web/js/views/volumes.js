@@ -209,32 +209,44 @@ export const volumesView = {
       (total, volume) => total + (Array.isArray(volume.attachments) ? volume.attachments.length : 0),
       0,
     );
-    this.meta.textContent = volumes.length
-      ? `${num(volumes.length)} volumes · ${num(attachments)} attachments`
-      : "";
+    // A failed request must not be rendered as a healthy, empty rack.
+    const failed = state.volumes === null || Boolean(state.errors && state.errors.volumes);
+    this.meta.textContent = failed
+      ? "—"
+      : (volumes.length ? `${num(volumes.length)} volumes · ${num(attachments)} attachments` : "");
 
     if (!volumes.length) {
       if (!this.list.querySelector(".empty")) {
-        this.list.replaceChildren(
-          emptyState({
-            iconName: "disk",
-            title: "No volumes yet",
-            text: "Volumes are host directories that survive container destruction. Create one, or adopt an existing directory.",
-            action: el("div", { class: "row" }, [
-              el(
-                "button",
-                {
-                  class: "btn btn-primary",
-                  type: "button",
-                  dataset: { action: "adopt-volume" },
-                },
-                [icon("link"), el("span", { text: "Adopt a directory" })],
-              ),
-            ]),
-          }),
-        );
-        const adopt = this.list.querySelector('[data-action="adopt-volume"]');
-        if (adopt) adopt.addEventListener("click", () => this.openAdopt());
+        if (failed) {
+          this.list.replaceChildren(
+            emptyState({
+              iconName: "alert",
+              title: "Volumes unavailable",
+              text: state.errors.volumes || "The API did not return the volume list.",
+            }),
+          );
+        } else {
+          this.list.replaceChildren(
+            emptyState({
+              iconName: "disk",
+              title: "No volumes yet",
+              text: "Volumes are host directories that survive container destruction. Create one, or adopt an existing directory.",
+              action: el("div", { class: "row" }, [
+                el(
+                  "button",
+                  {
+                    class: "btn btn-primary",
+                    type: "button",
+                    dataset: { action: "adopt-volume" },
+                  },
+                  [icon("link"), el("span", { text: "Adopt a directory" })],
+                ),
+              ]),
+            }),
+          );
+          const adopt = this.list.querySelector('[data-action="adopt-volume"]');
+          if (adopt) adopt.addEventListener("click", () => this.openAdopt());
+        }
       }
       return;
     }

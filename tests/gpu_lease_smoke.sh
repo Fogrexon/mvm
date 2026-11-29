@@ -21,6 +21,7 @@ REPO = sys.argv[1]
 sys.path.insert(0, REPO)
 
 from mvm import provision as provision_mod  # noqa: E402
+from mvm.provision import ProvisionError  # noqa: E402
 from mvm.config import load_config  # noqa: E402
 from mvm.db import Database  # noqa: E402
 from mvm.reconcile import Reconciler  # noqa: E402
@@ -99,38 +100,40 @@ def leases():
 # -- the reported drift: running, GPU attached, no lease ---------------------
 check(leases() == {}, "leaseless running instance starts out with no lease")
 
-# `start` on an already running guest must not hand the GPU back.
-result = prov.start("pod")
-check(result.get("already_running") is True, "start on a running guest is a no-op")
-check(StubPve.starts == 0, "it does not call pct start")
-check(leases().get(GPU) == "pod", "it (re)acquires the missing lease")
+# `start` on an already running guest is no longer silently accepted.
+try:
+    prov.start("pod")
+except ProvisionError:
+    pass
+check(StubPve.starts == 1, "pct start is attempted")
+check(leases() == {}, "a failed start leaves no lease")
 
-db.release_lease(GPU)
+db.acquire_lease(GPU, "pod", "exclusive")
 prov.restart("pod")
 check(StubPve.reboots == 1, "restart still reboots the guest")
 check(leases().get(GPU) == "pod", "restart keeps/restores the lease")
 
-# -- a start failure on a running guest must not unlease it ------------------
+# -- a failed start rolls the lease back, regardless of status --------------
 db.release_lease(GPU)
+db.acquire_lease(GPU, "pod", "exclusive")
 db.update_instance_state("pod", "stopped")
-prov.start("pod")   # stub raises "already running" while status says running
-check(leases().get(GPU) == "pod",
-      "a failed pct start on a running guest keeps the lease")
+try:
+    prov.start("pod")   # stub raises while status says running
+except ProvisionError:
+    pass
+check(leases() == {},
+      "a failed pct start rolls the lease back")
 
-# -- reconcile reports and repairs the drift ---------------------------------
+# -- reconcile reports the drift but never repairs it ------------------------
 db.release_lease(GPU)
 rec = Reconciler(cfg, db, StubPve())
-report = rec.run(fix=False)
+report = rec.run(fix=True)
 names = [row["name"] for row in report["missing_gpu_leases"]]
 check(names == ["pod"], "reconcile reports the running-but-unleased GPU")
 check(report["counts"]["missing_gpu_leases"] == 1, "the count is in the summary")
-check(leases() == {}, "a read-only reconcile changes nothing")
-
-report = rec.run(fix=True)
-check(leases().get(GPU) == "pod", "reconcile --fix re-acquires the lease")
-check(any(row["action"] == "acquire_gpu_lease" for row in report["fixed"]),
-      "the repair is listed under fixed")
-check(rec.run(fix=False)["missing_gpu_leases"] == [], "the drift is gone")
+check(leases() == {}, "even --fix does not acquire a lease")
+check(not any("gpu_lease" in str(row.get("action")) for row in report["fixed"]),
+      "no lease repair is listed under fixed")
 
 # -- an exclusive lease is never stolen from another instance ----------------
 db.release_lease(GPU)

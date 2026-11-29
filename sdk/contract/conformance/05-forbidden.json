@@ -1,0 +1,15 @@
+{
+  "name": "403 from an agent token is normalised with its code",
+  "auth": "limited",
+  "call": {"method": "volumes.create", "args": ["blocked"], "kwargs": {}},
+  "request": {"method": "POST", "path": "/v1/volumes", "body": {"name": "blocked"}},
+  "expect": {
+    "status": 403,
+    "error": {
+      "type": "MvmError",
+      "status": 403,
+      "code": "action_forbidden",
+      "message_contains": "volumes"
+    }
+  }
+}

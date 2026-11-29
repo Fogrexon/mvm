@@ -120,6 +120,10 @@ DEFAULTS: dict[str, Any] = {
             # token's own grant, so config alone never widens a token.
             "allow_gpu": False,
             "allowed_volumes": [],
+            # Templates an agent token may select for a child, after the
+            # token's own --spawn-template grant is intersected. Empty
+            # means no agent may choose a template (the 0.7.x behaviour).
+            "allowed_templates": [],
         },
     },
     "storage": {
@@ -259,65 +263,6 @@ DEFAULTS: dict[str, Any] = {
     # Self update (`mvm update`): the repository whose releases are installed.
     # The token is read from MVM_GITHUB_TOKEN, /etc/mvm/github.token or `gh`.
     "update": {"repo": "Fogrexon/mvm"},
-    # Cua Spaces: a Space is one unprivileged LXC booted from a per-image
-    # template container (linked clone).  cua-spacesd runs inside the guest and
-    # is reached on `spacesd_port`; mvm only owns the Proxmox side.
-    "spaces": {
-        "enabled": True,
-        "default_image": "ghcr.io/trycua/linux:24.04",
-        "images": [
-            {
-                "reference": "ghcr.io/trycua/linux:24.04",
-                "title": "Cua Linux 24.04 (Ubuntu desktop)",
-                "default": True,
-            }
-        ],
-        # Storage for the rootfs tarball and for the template container.
-        "template_storage": "local",
-        "template_rootfs_storage": "local-lvm",
-        # Template containers live outside the instance vmid pool.
-        "template_vmid_start": 940,
-        "template_vmid_end": 949,
-        "template_disk_gb": 16,
-        # Per-Space defaults and limits.
-        "default_cpus": 4,
-        "default_memory_mb": 8192,
-        "default_disk_gb": 16,
-        "max_cpus": 16,
-        "max_memory_mb": 49152,
-        # Spaces are thin-provisioned: start small and grow online (about one
-        # second) when the guest actually needs it.  Shrinking is not possible.
-        "max_disk_gb": 64,
-        "autogrow": {
-            "min_free_percent": 15,
-            "step_gb": 8,
-        },
-        "desktop_user": "cua",
-        "desktop_uid": 1000,
-        "spacesd_port": 3211,
-        "ready_timeout_secs": 600,
-        # OCI -> LXC conversion workspace and the static crane binary.
-        "cache_dir": "/var/lib/mvm/images",
-        "crane": "/usr/local/bin/crane",
-        "hostname_prefix": "cua-",
-        # DNS for the guest.  PVE copies the host's /etc/resolv.conf into a new
-        # container; when that points at a resolver a bridged guest cannot reach
-        # (a VPN resolver, 127.0.0.1), set the LAN resolver here (empty = inherit
-        # the host, i.e. broken DNS on such a host).
-        "nameserver": "",
-        "searchdomain": "",
-        # Publishing a Space to the Cua relay (so other signed-in devices can
-        # open it) is done by the `cua` CLI of the user who owns ~/.cua: mvm
-        # calls it as that user. Empty = publishing is unavailable.
-        # Per-Space persistent storage: the Space is disposable, its data is
-        # not.  Each Space gets <volumes_root>/spaces/<name> mounted at
-        # volume_mount (a plain host directory, like mvm volumes).
-        "volume_per_space": True,
-        "volume_mount": "/workspace",
-        "volume_keep_on_delete": True,
-        "cua_user": "",
-        "cua_bin": "cua",
-    },
 }
 
 CONFIG_PATH_ENV = "MVM_CONFIG"
@@ -761,73 +706,6 @@ def providers_settings(cfg: dict[str, Any]) -> list[dict[str, Any]]:
     # Deterministic order: the local provider is always reported first.
     out.sort(key=lambda item: item["name"] != LOCAL_PROVIDER_NAME)
     return out
-
-
-def spaces_settings(cfg: dict[str, Any]) -> dict[str, Any]:
-    """Normalized Cua Spaces settings (``spaces:`` block)."""
-    block = cfg.get("spaces") or {}
-    images = block.get("images") or []
-    if not isinstance(images, list):
-        raise ConfigError("spaces.images must be a list")
-    try:
-        template_start = int(block.get("template_vmid_start", 940))
-        template_end = int(block.get("template_vmid_end", 949))
-    except (TypeError, ValueError) as exc:
-        raise ConfigError("spaces.template_vmid_start/end must be integers") from exc
-    if not (100 <= template_start <= template_end <= 999999999):
-        raise ConfigError(
-            f"invalid template vmid range {template_start}-{template_end}"
-        )
-    templates = block.get("template_storage") or cfg["storage"]["templates"]
-    rootfs_storage = block.get("template_rootfs_storage") or cfg["storage"]["rootfs"]
-    normalized_images: list[dict[str, Any]] = []
-    for item in images:
-        if isinstance(item, str):
-            normalized_images.append({"reference": item, "title": item, "default": False})
-        elif isinstance(item, dict) and item.get("reference"):
-            normalized_images.append(
-                {
-                    "reference": str(item["reference"]),
-                    "title": str(item.get("title") or item["reference"]),
-                    "default": bool(item.get("default", False)),
-                }
-            )
-    return {
-        "enabled": bool(block.get("enabled", True)),
-        "default_image": str(block.get("default_image") or "ghcr.io/trycua/linux:24.04"),
-        "images": normalized_images,
-        "template_storage": str(templates),
-        "template_rootfs_storage": str(rootfs_storage),
-        "template_vmid_start": template_start,
-        "template_vmid_end": template_end,
-        "template_disk_gb": int(block.get("template_disk_gb", 16)),
-        "default_cpus": int(block.get("default_cpus", 4)),
-        "default_memory_mb": int(block.get("default_memory_mb", 8192)),
-        "default_disk_gb": int(block.get("default_disk_gb", 16)),
-        "max_disk_gb": int(block.get("max_disk_gb", 64)),
-        "max_cpus": int(block.get("max_cpus", 16)),
-        "max_memory_mb": int(block.get("max_memory_mb", 49152)),
-        "desktop_user": str(block.get("desktop_user") or "cua"),
-        "desktop_uid": int(block.get("desktop_uid", 1000)),
-        "spacesd_port": int(block.get("spacesd_port", 3211)),
-        "ready_timeout_secs": int(block.get("ready_timeout_secs", 600)),
-        "cache_dir": str(block.get("cache_dir") or "/var/lib/mvm/images"),
-        "crane": str(block.get("crane") or "/usr/local/bin/crane"),
-        "hostname_prefix": str(block.get("hostname_prefix") or "cua-"),
-        "nameserver": str(block.get("nameserver")
-                          or (cfg.get("network") or {}).get("nameserver") or ""),
-        "searchdomain": str(block.get("searchdomain") or ""),
-        "autogrow": {
-            "min_free_percent": int((block.get("autogrow") or {}).get(
-                "min_free_percent", 15)),
-            "step_gb": int((block.get("autogrow") or {}).get("step_gb", 8)),
-        },
-        "volume_per_space": bool(block.get("volume_per_space", True)),
-        "volume_mount": str(block.get("volume_mount") or "/workspace"),
-        "volume_keep_on_delete": bool(block.get("volume_keep_on_delete", True)),
-        "cua_user": str(block.get("cua_user") or ""),
-        "cua_bin": str(block.get("cua_bin") or "cua"),
-    }
 
 
 def ip_pool_settings(cfg: dict[str, Any]) -> dict[str, Any] | None:

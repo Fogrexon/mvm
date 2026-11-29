@@ -50,6 +50,8 @@ api:
     name_prefix: true
     allow_gpu: false
     allowed_volumes: []
+    # Template refs an agent token may pick; empty = none may.
+    allowed_templates: []
 # `mvm update` installs the wheel published by this repository's release
 # workflow (verified against its SHA256SUMS). A token is needed because the
 # repository is private: MVM_GITHUB_TOKEN, /etc/mvm/github.token, or `gh auth`.
@@ -182,39 +184,6 @@ profiles:
     gpu: false
     unprivileged: true
     features: nesting=1,keyctl=1
-spaces:
-  enabled: true
-  default_image: ghcr.io/trycua/linux:24.04
-  images:
-  - reference: ghcr.io/trycua/linux:24.04
-    title: Cua Linux 24.04 (Ubuntu desktop)
-    default: true
-  template_storage: local
-  template_rootfs_storage: local-lvm
-  template_vmid_start: 940
-  template_vmid_end: 949
-  template_disk_gb: 16
-  default_cpus: 4
-  default_memory_mb: 8192
-  default_disk_gb: 16
-  max_cpus: 16
-  max_memory_mb: 49152
-  desktop_user: cua
-  desktop_uid: 1000
-  spacesd_port: 3211
-  ready_timeout_secs: 600
-  cache_dir: /var/lib/mvm/images
-  crane: /usr/local/bin/crane
-  hostname_prefix: cua-
-  nameserver: ''          # e.g. your LAN resolver; leave empty to inherit
-  searchdomain: ''
-  cua_user: ''            # host user that owns the cua CLI (optional)
-  cua_bin: /usr/local/bin/cua   # path to the cua CLI (optional)
-  max_disk_gb: 64
-  autogrow:
-    min_free_percent: 15
-    step_gb: 8
-
 # ---------------------------------------------------------------- federation
 # Other mvm installations this instance may drive over HTTP. Omit the whole
 # block for local-only operation. `local` is implicit and must not have a url.

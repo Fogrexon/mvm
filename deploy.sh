@@ -46,8 +46,8 @@ GRANT_INVOKER=1
 GRANTS=()
 
 UNITS=(mvm-api.service mvm-panel.service)
-ONESHOTS=(mvm-reconcile.service mvm-space-autogrow.service)
-TIMERS=(mvm-reconcile.timer mvm-space-autogrow.timer)
+ONESHOTS=()
+TIMERS=()
 
 if [ -t 1 ]; then
     OK=$'\033[32m'; WARN=$'\033[33m'; ERR=$'\033[31m'; DIM=$'\033[2m'; OFF=$'\033[0m'
@@ -142,6 +142,27 @@ if [ "$UNINSTALL" = 1 ]; then
 fi
 
 # -------------------------------------------------------------------- code --
+# ------------------------------------------------------------------ backup --
+# One-shot safety copy before the code tree and the database are touched.
+step "Backing up the current install"
+OLD_VERSION=$(sed -n 's/^__version__ = "\(.*\)"/\1/p' "$MVM_HOME/mvm/__init__.py" 2>/dev/null || true)
+if [ -f "$MVM_STATE/mvm.db" ] && [ ! -f "$MVM_STATE/mvm.db.pre-0.9.0" ]; then
+    if command -v sqlite3 >/dev/null 2>&1; then
+        run sqlite3 "$MVM_STATE/mvm.db" ".backup $MVM_STATE/mvm.db.pre-0.9.0"
+    else
+        run python3 -c "import sqlite3; s=sqlite3.connect('$MVM_STATE/mvm.db'); d=sqlite3.connect('$MVM_STATE/mvm.db.pre-0.9.0'); s.backup(d); d.close()"
+    fi
+    info "db:   $MVM_STATE/mvm.db.pre-0.9.0"
+else
+    info "db:   kept (already backed up, or nothing to back up)"
+fi
+if [ -d "$MVM_HOME/mvm" ] && [ ! -d "$MVM_HOME.pre-0.9.0" ]; then
+    run cp -a "$MVM_HOME" "$MVM_HOME.pre-0.9.0"
+    info "code: $MVM_HOME.pre-0.9.0 (${OLD_VERSION:-unknown})"
+else
+    info "code: kept (already backed up, or nothing to back up)"
+fi
+
 step "Installing code to $MVM_HOME"
 run install -d -m 0755 "$MVM_HOME"
 
@@ -170,6 +191,11 @@ else
     }
     run_sh_copy
 fi
+# Never keep the checkout's ownership: the source can live on a volume (the
+# dev container's /workspace is owned by that container's root, i.e. a mapped
+# uid on this host), and a non-root-owned /opt/mvm is writable by an
+# unprivileged guest - which would let any pod rewrite the control plane.
+run chown -R 0:0 "$MVM_HOME"
 run chmod -R go-w "$MVM_HOME"
 # Compatibility path for the panel: /opt/mvm/web.
 [ -e "$MVM_HOME/web" ] || run ln -sfn mvm/web "$MVM_HOME/web"

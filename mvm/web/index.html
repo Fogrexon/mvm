@@ -64,24 +64,6 @@
             </a>
           </li>
           <li>
-            <a class="nav-link" href="#/spaces" data-route="spaces">
-              <svg class="icon" aria-hidden="true"><use href="#i-layers"></use></svg>
-              <span>Cua Spaces</span>
-            </a>
-          </li>
-          <li>
-            <a class="nav-link" href="#/images" data-route="images">
-              <svg class="icon" aria-hidden="true"><use href="#i-disk"></use></svg>
-              <span>Space images</span>
-            </a>
-          </li>
-          <li>
-            <a class="nav-link" href="#/guests" data-route="guests">
-              <svg class="icon" aria-hidden="true"><use href="#i-node"></use></svg>
-              <span>All guests</span>
-            </a>
-          </li>
-          <li>
             <a class="nav-link" href="#/volumes" data-route="volumes">
               <svg class="icon" aria-hidden="true"><use href="#i-disk"></use></svg>
               <span>Volumes</span>
@@ -287,45 +269,6 @@
           </div>
 
           <div class="rack panel" data-slot="rack" aria-live="polite"></div>
-        </section>
-
-        <!-- ------------------------------------------------------------ spaces -->
-        <section class="view" id="view-spaces" data-view="spaces" aria-labelledby="h-spaces" hidden>
-          <div class="view-head">
-            <div class="view-head-copy">
-              <p class="eyebrow">cua spaces</p>
-              <h1 id="h-spaces">Cua Spaces</h1>
-              <p class="lede">Agent desktops the Cua Spaces runtime created as LXC containers on this cluster.</p>
-            </div>
-          </div>
-
-          <div class="rack panel" data-slot="spaces-rack" aria-live="polite"></div>
-        </section>
-
-        <!-- ------------------------------------------------------------ images -->
-        <section class="view" id="view-images" data-view="images" aria-labelledby="h-images" hidden>
-          <div class="view-head">
-            <div class="view-head-copy">
-              <p class="eyebrow">images</p>
-              <h1 id="h-images">Space images</h1>
-              <p class="lede">Each OCI image becomes a stopped template container; Spaces are linked-cloned from it, so only their own writes cost disk.</p>
-            </div>
-          </div>
-
-          <div class="rack panel" data-slot="images-rack" aria-live="polite"></div>
-        </section>
-
-        <!-- ------------------------------------------------------------ guests -->
-        <section class="view" id="view-guests" data-view="guests" aria-labelledby="h-guests" hidden>
-          <div class="view-head">
-            <div class="view-head-copy">
-              <p class="eyebrow">inventory</p>
-              <h1 id="h-guests">All guests</h1>
-              <p class="lede">Every container and VM Proxmox reports, including Space templates and containers mvm does not manage.</p>
-            </div>
-          </div>
-
-          <div class="rack panel" data-slot="guests-rack" aria-live="polite"></div>
         </section>
 
         <!-- ------------------------------------------------------------ create -->

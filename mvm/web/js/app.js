@@ -5,8 +5,8 @@
  * Polling contract:
  *   - a fast 2.5 s tick refreshes the cheap, volatile endpoints only
  *     (instances, health);
- *   - expensive Proxmox-backed endpoints (nodes, gpus, guests, profiles,
- *     volumes) declare a `maxAgeMs` and are refreshed at most that often
+ *   - expensive Proxmox-backed endpoints (nodes, gpus, profiles, volumes)
+ *     declare a `maxAgeMs` and are refreshed at most that often
  *     (15–30 s), or immediately on a manual refresh;
  *   - per-endpoint in-flight guards coalesce: a slow request can never queue
  *     a second copy of itself;
@@ -23,9 +23,6 @@ import { overviewView } from "./views/overview.js";
 import { cpuView } from "./views/cpu.js";
 import { instancesView } from "./views/instances.js";
 import { volumesView } from "./views/volumes.js";
-import { spacesView } from "./views/spaces.js";
-import { imagesView } from "./views/images.js";
-import { guestsView } from "./views/guests.js";
 import { createView } from "./views/create.js";
 
 const FAST_MS = 2500;
@@ -36,9 +33,6 @@ const VIEWS = {
   overview: overviewView,
   cpu: cpuView,
   instances: instancesView,
-  spaces: spacesView,
-  images: imagesView,
-  guests: guestsView,
   volumes: volumesView,
   create: createView,
 };
@@ -51,11 +45,8 @@ const LOADERS = {
   // over a remote link is not free).
   cpu: () => api.get(state.cpuWantHistory ? "cpu" : "cpu?history=0", { timeout: 15000 }),
   gpus: () => api.get("gpus", { timeout: 45000 }),
-  guests: () => api.get("guests", { timeout: 45000 }),
   instances: () => api.get("instances", { timeout: 45000 }),
   volumes: () => api.get("volumes", { timeout: 45000 }),
-  spaces: () => api.get("spaces", { timeout: 45000 }),
-  images: () => api.get("spaces/images", { timeout: 60000 }),
   operations: () => api.get("operations?limit=12", { timeout: 30000 }),
   profiles: () => api.get("profiles", { timeout: 30000 }),
 };
@@ -214,9 +205,9 @@ async function refreshAll() {
 function renderProviders() {
   const root = document.getElementById("providers");
   if (!root) return;
-  const list = Array.isArray(state.providers) ? state.providers : [];
+  const list = (Array.isArray(state.providers) ? state.providers : []).filter(Boolean);
   const signature = list
-    .map((provider) => `${provider.name}:${provider.kind}:${provider.reachable}`)
+    .map((provider) => `${provider.name || ""}:${provider.kind || ""}:${provider.reachable}`)
     .join("|");
   if (signature === lastProviderSignature) return;
   lastProviderSignature = signature;
@@ -232,7 +223,7 @@ function renderProviders() {
           dataset: { kind: provider.kind || "local", reachable: String(Boolean(provider.reachable)) },
           title: provider.url ? `${provider.name} · ${provider.url}` : `${provider.name} · ${provider.kind}`,
         },
-        [led, el("span", { text: provider.name })],
+        [led, el("span", { text: provider.name || "provider" })],
       );
     }),
   );
@@ -274,8 +265,15 @@ function updateChrome() {
 
 /* -- routing ------------------------------------------------------------- */
 function routeName() {
-  const hash = window.location.hash.replace(/^#\/?/, "").split("?")[0].trim();
-  return Object.prototype.hasOwnProperty.call(VIEWS, hash) ? hash : "overview";
+  const raw = window.location.hash.replace(/^#\/?/, "");
+  const hash = raw.split("?")[0].trim();
+  if (hash && !Object.prototype.hasOwnProperty.call(VIEWS, hash)) {
+    // Retired or mistyped routes must not leave a dead hash in the address bar.
+    const home = `${window.location.pathname}${window.location.search}#/overview`;
+    window.history.replaceState(null, "", home);
+    return "overview";
+  }
+  return hash || "overview";
 }
 
 /** `#/instances?q=agent` -> URLSearchParams("q=agent"); views opt in via applyQuery. */

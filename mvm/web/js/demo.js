@@ -32,9 +32,9 @@ const PROFILE_CYCLE = ["standard", "lightweight", "heavy", "standard", "gpu", "s
 const NODE_CYCLE = ["node-a", "node-b", "node-c"];
 
 const PROVIDERS = [
-  { name: "local", kind: "local", reachable: true, version: "9.0", nodes: 3, guests: null, url: null, error: null, synthetic: true },
-  { name: "pve-core", kind: "proxmox", reachable: true, version: "8.3", nodes: 2, guests: null, url: "https://pve-core.example:8006", error: null, synthetic: true },
-  { name: "pve-edge", kind: "proxmox", reachable: false, version: null, nodes: 1, guests: null, url: "https://pve-edge.example:8006", error: "connection refused", synthetic: true },
+  { name: "local", kind: "local", reachable: true, version: "9.0", nodes: 3, url: null, error: null, synthetic: true },
+  { name: "pve-core", kind: "proxmox", reachable: true, version: "8.3", nodes: 2, url: "https://pve-core.example:8006", error: null, synthetic: true },
+  { name: "pve-edge", kind: "proxmox", reachable: false, version: null, nodes: 1, url: "https://pve-edge.example:8006", error: "connection refused", synthetic: true },
 ];
 
 /* Deterministic 32-bit hash so every synthetic field is reproducible. */

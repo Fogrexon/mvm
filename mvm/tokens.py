@@ -10,7 +10,8 @@ An **agent token** is issued for one instance and carries:
 * a set of **actions** (``inspect``, ``exec``, ``start``, ``stop``,
   ``restart``; plus ``create`` when the token may spawn children,
   ``delete`` for the children it created, ``volumes`` for host volume
-  create/adopt/attach/detach/remove, ``spaces`` for Cua Spaces and ``tokens``
+  ``templates`` to turn an OCI image into an LXC template and ``update`` to
+  install a release over ``/opt/mvm`` - both act as node root - and ``tokens``
   to mint/revoke tokens for the instances it owns), or the
   wildcard ``*`` which grants every action, including ones added later,
 * the **instance** it belongs to,
@@ -37,6 +38,8 @@ import secrets
 from datetime import datetime, timezone
 from typing import Any
 
+from .config import template_volid
+
 # Actions an agent token may carry.
 KNOWN_ACTIONS = (
     "inspect",
@@ -49,8 +52,12 @@ KNOWN_ACTIONS = (
     "delete",
     # Host volumes (``mvm volume ...``): create/adopt/inspect/attach/detach/rm.
     "volumes",
-    # Cua Spaces (``mvm space ...``): create/start/stop/exec/publish/resize.
-    "spaces",
+    # Build an LXC template from an OCI image (``mvm space image-build``).
+    # Needs node root: crane, the template cache and ``pct create --template``.
+    "templates",
+    # Install a release over ``/opt/mvm`` (``mvm update``).  The API runs as
+    # root, so this is node root in effect: only an operator-trusted sandbox.
+    "update",
     # Mint/revoke tokens for instances this token owns (delegation).
     "tokens",
     # Publish an internal port for an instance this token owns (mvm expose).
@@ -177,6 +184,10 @@ class Principal:
             part for part in str(self.token.get("spawn_volumes") or "").split(",")
             if part
         ]
+        self.spawn_templates = [
+            part for part in str(self.token.get("spawn_templates") or "").split(",")
+            if part
+        ]
         self.max_children = int(self.token.get("max_children") or 0)
         self.parent_token = int(self.token.get("parent_token") or 0)
 
@@ -185,7 +196,9 @@ class Principal:
         return WILDCARD in self.actions
 
     def can(self, action: str) -> bool:
-        return self.admin or self.wildcard or action in self.actions
+        if self.admin or self.wildcard or action in self.actions:
+            return True
+        return False
 
     def actor(self) -> str:
         """Short audit label: who made the request."""
@@ -209,6 +222,7 @@ class Principal:
             "spawn_profiles": self.spawn_profiles,
             "spawn_gpu": self.spawn_gpu,
             "spawn_volumes": self.spawn_volumes,
+            "spawn_templates": self.spawn_templates,
             "max_children": self.max_children,
             "parent_token": self.parent_token,
             "expires_at": self.token.get("expires_at") or None,
@@ -292,6 +306,7 @@ def issue(
     spawn_profiles: Any = None,
     spawn_gpu: bool | int | str = False,
     spawn_volumes: Any = None,
+    spawn_templates: Any = None,
     max_children: int = 0,
     note: str = "",
     parent_token: int = 0,
@@ -349,10 +364,19 @@ def issue(
             f"no such volume: {', '.join(unknown_volumes)}", status=404,
             code="not_found",
         )
+    if isinstance(spawn_templates, str):
+        template_list = [t.strip() for t in spawn_templates.split(",") if t.strip()]
+    else:
+        template_list = [str(t) for t in (spawn_templates or []) if str(t)]
     want_gpu = bool(spawn_gpu not in (None, False, 0, "", "0", "false", "no"))
     if (want_gpu or volume_list) and not allows(action_list, "create"):
         raise TokenError(
             "spawn_gpu / spawn_volumes only matter with the 'create' action",
+            status=400, code="invalid_argument",
+        )
+    if template_list and not allows(action_list, "create"):
+        raise TokenError(
+            "spawn_templates only matter with the 'create' action",
             status=400, code="invalid_argument",
         )
     ttl_seconds = parse_ttl(ttl)
@@ -370,6 +394,7 @@ def issue(
         spawn_profiles=",".join(profiles),
         spawn_gpu=1 if want_gpu else 0,
         spawn_volumes=",".join(volume_list),
+        spawn_templates=",".join(template_list),
         max_children=int(max_children),
         expires_at=expires_at,
         note=note,
@@ -382,6 +407,7 @@ def issue(
                  f" targets={','.join(target_list) or '-'}"
                  f" spawn_gpu={'1' if want_gpu else '0'}"
                  f" spawn_volumes={','.join(volume_list) or '-'}"
+                 f" spawn_templates={','.join(template_list) or '-'}"
                  f" expires={expires_at or 'never'}"
                  f" parent_token={int(parent_token or 0) or '-'}")
     return row, plaintext
@@ -456,7 +482,6 @@ def classify(method: str, path: str, params: dict[str, str]) -> tuple[str, str |
         "/v1/profiles",
         "/v1/ip-pool",
         "/v1/providers",
-        "/v1/guests",
         "/v1/operations",
     }:
         return "read", None
@@ -469,10 +494,12 @@ def classify(method: str, path: str, params: dict[str, str]) -> tuple[str, str |
     if path == "/v1/volumes" or path.startswith("/v1/volumes/"):
         if method in ("GET", "POST", "DELETE"):
             return "volumes", None
-    # ---- Cua Spaces --------------------------------------------------
-    if path == "/v1/spaces" or path.startswith("/v1/spaces/"):
-        if method in ("GET", "POST", "DELETE"):
-            return "spaces", None
+    # ---- self-update (``mvm update``) --------------------------------
+    if path == "/v1/update":
+        if method == "GET":
+            return "read", None     # a version check mutates nothing
+        if method == "POST":
+            return "update", None
     # ---- reconcile (read-only; --fix is filtered in authorize) ---------
     if method == "POST" and path == "/v1/reconcile":
         return "read", None
@@ -612,17 +639,6 @@ def authorize(
 
     if action == "volumes":
         _authorize_volume(principal, method=method, path=path, body=body, db=db)
-        return
-
-    if action == "spaces":
-        # A Space lives in its own namespace (spaces table) and is not tied to
-        # the instance the token belongs to; carrying the 'spaces' action is
-        # the whole grant.  Volumes mounted into a Space still go through
-        # _authorize_volume via the space_volume route below.
-        if path.endswith("/volumes/attach") or path.endswith("/volumes/detach"):
-            volume = str(body.get("volume") or "")
-            _authorize_volume(principal, method=method, path=f"/v1/volumes/{volume}/attach",
-                              body=body, db=db)
         return
 
     if action == "tokens":
@@ -838,8 +854,23 @@ def constrain_create(
             for name, mount_path in requested
         ]
     if body.get("template"):
-        raise TokenError("a spawn token cannot choose a template", status=403,
-                         code="action_forbidden")
+        requested_template = str(body["template"])
+        config_templates = [str(t) for t in spawn_cfg.get("allowed_templates") or []]
+        if not principal.spawn_templates or not config_templates:
+            raise TokenError("a spawn token cannot choose a template", status=403,
+                             code="action_forbidden")
+        # Both sides are resolved the same way, so a bare filename and a
+        # full volume ID name the same template.
+        allowed = {template_volid(cfg, t) for t in config_templates}
+        allowed &= {template_volid(cfg, t) for t in principal.spawn_templates}
+        resolved = template_volid(cfg, requested_template)
+        if resolved not in allowed:
+            raise TokenError(
+                f"template {requested_template!r} is not allowed for this token"
+                f" (allowed: {', '.join(sorted(allowed)) or 'none'})",
+                status=403, code="action_forbidden",
+            )
+        body["template"] = resolved
     if max_cores and body.get("cores") and int(body["cores"]) > max_cores:
         raise TokenError(f"cores above the spawn cap ({max_cores})", status=403,
                          code="limit_exceeded")
@@ -873,11 +904,13 @@ def constrain_token_issue(
     it owns (itself, its ``targets`` and the children it created), but never
     more power than it already holds::
 
-        actions         subset of the issuer's actions (or ``*`` for ``*``)
+        actions         subset of the issuer's actions (or ``*`` for ``*``;
+                        an action the issuer can perform counts)
         targets         instances the issuer owns; ``*`` only from a ``*`` token
         spawn_profiles  subset of the issuer's spawn profiles
         spawn_gpu       only if the issuer may take a GPU itself
         spawn_volumes   subset of the issuer's spawn volumes
+        spawn_templates subset of the issuer's spawn templates (resolved volids)
         max_children    at most the issuer's own allowance (no -1 upgrade)
         ttl             capped at the issuer's remaining lifetime
 
@@ -895,7 +928,7 @@ def constrain_token_issue(
             status=403, code="action_forbidden",
         )
     if not principal.wildcard:
-        extra = [action for action in requested if action not in principal.actions]
+        extra = [action for action in requested if not principal.can(action)]
         if extra:
             raise TokenError(
                 f"cannot grant {', '.join(extra)}: your own token does not have it",
@@ -980,6 +1013,21 @@ def constrain_token_issue(
                 raise TokenError(
                     f"cannot grant volume(s) {', '.join(extra)}:"
                     " your own token does not hold them",
+                    status=403, code="action_forbidden",
+                )
+
+    templates = _split(body.get("spawn_templates"))
+    if templates:
+        if not allows(requested, "create"):
+            raise TokenError("spawn templates need the 'create' action",
+                             status=400, code="invalid_argument")
+        if not principal.wildcard:
+            parent = {template_volid(cfg, t) for t in principal.spawn_templates}
+            extra = [t for t in templates if template_volid(cfg, t) not in parent]
+            if extra:
+                raise TokenError(
+                    f"cannot grant template(s) {', '.join(extra)}:"
+                    " your own token cannot spawn them",
                     status=403, code="action_forbidden",
                 )
 

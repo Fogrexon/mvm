@@ -1,0 +1,11 @@
+{
+  "name": "instances.get parses the instance shape",
+  "call": {"method": "instances.get", "args": ["pod"], "kwargs": {}},
+  "request": {"method": "GET", "path": "/v1/instances/pod"},
+  "expect": {
+    "status": 200,
+    "keys": ["name", "vmid", "state"],
+    "equals": {"name": "pod", "state": "running"},
+    "extra_equals": {"future_field": "keep-me"}
+  }
+}

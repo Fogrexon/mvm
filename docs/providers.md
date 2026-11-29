@@ -257,9 +257,9 @@ the same instances under a second provider name.
 
 * **Interactive `enter`** – no remote TTY (see above). `mvm logs` is also
   local-only.
-* **Volumes, Cua Spaces and GPU leases are not federated.** They are global
+* **Volumes and GPU leases are not federated.** They are global
   local concepts; there are no `--provider` flags for `mvm volume`,
-  `mvm space`, `mvm gpu` or `mvm profile`, and the API rejects `provider=` on
+  `mvm gpu` or `mvm profile`, and the API rejects `provider=` on
   those routes (mutations) / does not implement it (reads).
 * **No cross-provider placement.** `mvm create` places on the provider you name
   (or locally); there is no scheduler that picks the least-loaded host across

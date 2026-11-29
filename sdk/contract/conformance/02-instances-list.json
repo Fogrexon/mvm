@@ -1,0 +1,12 @@
+{
+  "name": "instances.list keeps unknown API fields",
+  "call": {"method": "instances.list", "args": [], "kwargs": {}},
+  "request": {"method": "GET", "path": "/v1/instances"},
+  "expect": {
+    "status": 200,
+    "list": true,
+    "keys": ["name", "vmid", "state"],
+    "equals": {"name": "pod", "vmid": 123},
+    "extra_equals": {"future_field": "keep-me"}
+  }
+}

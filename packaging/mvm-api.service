@@ -19,7 +19,7 @@ Restart=on-failure
 RestartSec=2
 # NOT 0077: Proxmox extracts an unprivileged rootfs as the mapped uid, so with
 # 0077 /var/lib/lxc/<vmid> is created unreadable and `pct create` fails with
-# "tar: ... Cannot open: Permission denied".  See README ("Cua Spaces").
+# "tar: ... Cannot open: Permission denied".  See README.
 UMask=0022
 LimitNOFILE=65536
 StandardOutput=journal

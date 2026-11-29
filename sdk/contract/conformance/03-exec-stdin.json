@@ -1,0 +1,19 @@
+{
+  "name": "exec with stdin round-trips bytes through the real handler",
+  "call": {
+    "method": "instances.exec",
+    "args": ["pod", ["md5sum"]],
+    "kwargs": {"stdin_b64": "AAECAwQFBgcICQ=="}
+  },
+  "request": {
+    "method": "POST",
+    "path": "/v1/instances/pod/exec",
+    "body": {"command": ["md5sum"], "stdin_b64": "AAECAwQFBgcICQ=="}
+  },
+  "expect": {
+    "status": 200,
+    "keys": ["stdout", "stderr", "returncode", "success"],
+    "equals": {"returncode": 0, "success": true},
+    "stdout_md5_of_stdin": true
+  }
+}

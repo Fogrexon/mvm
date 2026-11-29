@@ -1,0 +1,13 @@
+{
+  "name": "@fogrexon/mvm-client",
+  "version": "0.9.0",
+  "description": "Dependency-free Node.js client for the mvm REST API",
+  "type": "module",
+  "main": "./src/index.js",
+  "types": "./types/index.d.ts",
+  "exports": "./src/index.js",
+  "files": ["src", "types"],
+  "engines": { "node": ">=20" },
+  "license": "MIT",
+  "dependencies": {}
+}

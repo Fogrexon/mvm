@@ -147,9 +147,11 @@ if [ -e "$ROOT/deploy/.token-issued" ]; then
     note "already installed"
 else
     # Self + the children this container creates; no targets '*' and no
-    # volumes/spaces actions.  Deploying is granted separately by the daemon.
+    # volumes/spaces actions.  `templates` and `update` are the two root-side
+    # grants this container needs (build an LXC template, install a release);
+    # deploying its own checkout is granted separately by the daemon.
     if ! out=$("$MVM" token issue "$NAME" \
-        --actions inspect,exec,start,stop,restart,logs,create,delete,tokens \
+        --actions inspect,exec,start,stop,restart,logs,create,delete,tokens,templates,update \
         --spawn-profile lightweight \
         --spawn-profile standard \
         --max-children 4 \
@@ -180,5 +182,5 @@ cat <<EOF
     source   /workspace/src        (host: $ROOT/src)
     deploy   mvm-dev-deploy [--dry-run]
     check    mvm-dev-check
-    token    /etc/mvm/agent-token  (self + spawned children only)
+    token    /etc/mvm/agent-token  (self + spawned children, templates, update)
 EOF

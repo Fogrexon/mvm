@@ -715,10 +715,13 @@ kbd,
     position: static;
     height: auto;
     flex-direction: row;
+    flex-wrap: wrap;
     align-items: center;
-    gap: 2px;
+    gap: 4px;
     padding: 6px var(--gutter);
-    overflow-x: auto;
+    /* Every section must stay reachable and visible; never hide nav items
+       behind a horizontal scroll strip. */
+    overflow: visible;
     border-right: 0;
     border-bottom: 1px solid var(--line);
   }
@@ -730,7 +733,9 @@ kbd,
 
   .sidebar-list {
     flex-direction: row;
-    gap: 2px;
+    flex-wrap: wrap;
+    gap: 4px;
+    width: 100%;
   }
 
   .nav-link {

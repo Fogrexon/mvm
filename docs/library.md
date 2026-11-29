@@ -118,7 +118,6 @@ with mvm.Database.open(cfg["db_path"]) as db:
 | `mvm.pve` | `pct` / `pvesh` / `pvesm` wrappers plus node and guest discovery |
 | `mvm.provision` | `Provisioner`: create, start, stop, destroy, placement |
 | `mvm.volumes` | `Volumes`: host directories bind-mounted into containers |
-| `mvm.spaces` | disposable CUDA workspaces with persistent per-space storage |
 | `mvm.gpu` / `mvm.cpu` | hardware inventory and leasing |
 | `mvm.tokens` | scoped API tokens |
 | `mvm.providers` | federation: drive other mvm instances over HTTP |

@@ -1,13 +1,11 @@
 # mvm — managed virtual environment control plane
 
-`mvm` (v0.8.0) manages unprivileged LXC containers across a Proxmox VE cluster,
-and **Cua Spaces**: a Space is one LXC, created and driven by the Cua Spaces
-runtime through a JSON provider (see [Cua Spaces](#cua-spaces)).
+`mvm` (v1.0.0) manages unprivileged LXC containers across a Proxmox VE cluster.
 It owns the full lifecycle (`create / start / stop / restart / destroy`), node
 placement, resource profiles, persistent volumes, GPU leases, reconciliation with
 live Proxmox state, a SQLite state database and a small REST API.
-It also gives you a keyless way into **any** container on the node — mvm-managed
-or hand-managed infra — with `mvm enter` / `mvm exec` (no sshd, no guest keys).
+It also gives you a keyless way into the containers it manages with
+`mvm enter` / `mvm exec` (no sshd, no guest keys).
 On a node, operators use the CLI over a unix socket: **no `sudo`, no group and no
 shared secret** ([Access model](#access-model)). Pods find each other by name
 (`mvm dns`, a managed `/etc/hosts` block) and a pod port can be published on the
@@ -22,7 +20,7 @@ their containers ("pods") from a single place.
 [Security invariants](#security-invariants) · [Configuration](#configuration) ·
 [Access model](#access-model) · [REST API](#rest-api) · [Usage](#usage) ·
 [Agent tokens](#agent-tokens-letting-a-container-drive-other-containers) ·
-[Cua Spaces](#cua-spaces) · [Address allocation](#address-allocation-dhcp-vs-static-pool) ·
+[Address allocation](#address-allocation-dhcp-vs-static-pool) ·
 [Networking](#networking-and-exposure) ·
 [Reconciliation](#reconciliation-semantics) · [Service management](#service-management) ·
 [Web panel](#web-panel) · [Federation](#federation-manage-other-mvm-instances)
@@ -55,8 +53,6 @@ config files.
     ├── gpu.py                per-node GPU inventory + safe attach plans
     ├── volumes.py            persistent volumes, move/restart semantics
     ├── provision.py          placement, lifecycle, guest resolution
-    ├── images.py             OCI image -> LXC template containers (Cua Spaces)
-    ├── spaces.py             Cua Spaces: one Space == one Proxmox LXC
     ├── dns.py                pod names: the managed /etc/hosts block
     ├── expose.py             internal port publishing (bridge -> pod)
     ├── reconcile.py          cluster-wide DB ↔ Proxmox drift report and --fix
@@ -114,8 +110,6 @@ Services installed by `deploy.sh`:
 | --- | --- | --- |
 | `mvm-api.service` | REST API: operator socket (uid auth) + TCP (bearer token) | `/run/mvm/mvm.sock`, `127.0.0.1:8787` |
 | `mvm-panel.service` | web panel (token-injecting proxy) | `127.0.0.1:8790` |
-| `mvm-reconcile.timer` | `mvm reconcile --fix` every 5 min | — |
-| `mvm-space-autogrow.timer` | Space disk autogrow every 15 min | — |
 
 ### Anywhere else (library / CLI against a remote node)
 
@@ -136,7 +130,7 @@ with mvm.Database.open(cfg["db_path"]) as db:   # ~/.local/share/mvm/mvm.db
 Pin a revision if you want reproducibility:
 
 ```bash
-pip install "git+https://github.com/Fogrexon/mvm.git@v0.8.0"
+pip install "git+https://github.com/Fogrexon/mvm.git@v1.0.0"
 ```
 
 Anything that actually mutates the cluster still has to run on a node (it shells
@@ -399,10 +393,9 @@ Responses are JSON; errors use a non-200 status and `{"error": "..."}`.
 | Method | Path | Purpose |
 | --- | --- | --- |
 | GET | `/v1/health` | service, nodes, PVE reachability, DB counts |
-| GET | `/v1/nodes` | per-node capacity, guests, GPUs, storages, placement flag |
+| GET | `/v1/nodes` | per-node capacity, guests, GPUs, storages (with `aliases` for the same Proxmox storage), placement flag |
 | GET | `/v1/gpus` | GPU inventory (per node) + leases |
 | GET | `/v1/profiles` | resource profiles |
-| GET | `/v1/guests` | all cluster guests with mvm ownership flag |
 | POST | `/v1/exec` | exec in any guest (`{"guest":"301","command":["hostname"]}`) |
 | POST | `/v1/logs` | guest journal (`{"guest":"301","lines":200}`) |
 | POST | `/v1/console` | interactive console - **unix socket only** (terminal fds via `SCM_RIGHTS`) |
@@ -427,7 +420,7 @@ Responses are JSON; errors use a non-200 status and `{"error": "..."}`.
 | POST | `/v1/volumes/{name}/attach` | attach (`instance`, optional `mount_path`, `no_restart`) |
 | POST | `/v1/volumes/{name}/detach` | detach (`instance` optional, `no_restart`) |
 | GET | `/v1/update` | current version, latest release, whether it is newer |
-| POST | `/v1/update` | install (operator only; `{"version","rollback","no_restart"}`) |
+| POST | `/v1/update` | install (admin token or a token with `update`; `{"version","rollback","no_restart"}`) |
 | GET | `/v1/sessions` | open sessions |
 | POST | `/v1/sessions` | start one (`{"instance","command"?,"rows","cols"}`) |
 | DELETE | `/v1/sessions/{id}` | kill it |
@@ -437,17 +430,8 @@ Responses are JSON; errors use a non-200 status and `{"error": "..."}`.
 | GET | `/v1/exposures` | published internal ports |
 | POST | `/v1/exposures` | publish (`{"name","instance","guest_port","listen_port"?}`) |
 | DELETE | `/v1/exposures/{name}` | stop publishing |
-| POST | `/v1/reconcile` | drift report (`{"fix": true}` for fixes) |
+| POST | `/v1/reconcile` | drift report (`{"fix": true}` for fixes); the response adds `ok` and `errors` when a follow-up action fails |
 | GET | `/v1/operations?limit=N` | operations log |
-| GET | `/v1/spaces` | Cua Spaces (one Space = one LXC) |
-| POST | `/v1/spaces` | create a Space (image resolve + clone + boot + ready) |
-| GET | `/v1/spaces/{name}` | Space state and endpoints |
-| DELETE | `/v1/spaces/{name}` | destroy a Space (`?force=true`) |
-| POST | `/v1/spaces/{name}/start` \| `/stop` | power |
-| POST | `/v1/spaces/{name}/exec` | `{"argv":[...],"env":{}}` -> exit/stdout/stderr (base64) |
-| GET | `/v1/spaces/{name}/endpoints` | `{"host":"...","ports":{"3211":3211}}` |
-| GET | `/v1/spaces/images` | image cache (template containers) |
-| POST | `/v1/spaces/images` | build an OCI image into a template (`{"reference":"..."}`) |
 
 Both exec routes (`/v1/exec` and `/v1/instances/{name}/exec`) accept one
 additive field: `stdin_b64`, the base64-encoded bytes for the guest command's
@@ -517,7 +501,6 @@ Global options:
 mvm ls                        # owned instances (aliases: list, pods)
 mvm ls --all                  # + every federated provider (PROVIDER column)
 mvm nodes                     # per-node capacity, guests, GPUs, placement flag
-mvm guests                    # every cluster guest, with mvm ownership flag
 mvm gpu list                  # GPU inventory and leases (LEASED_TO / AVAILABLE)
 mvm profile list              # lightweight / standard / heavy / gpu / xl
 mvm ip pool                   # static address pool usage
@@ -539,7 +522,7 @@ mvm enter dev1                # ... run it again to re-attach to that shell
 mvm session ls                # open sessions (instance, command, age, size)
 mvm session attach 3f2a1b    # join one from any terminal
 mvm session kill 3f2a1b      # end it
-mvm exec dev1 -- hostname     # one command, no ssh
+mvm exec dev1 -- hostname     # one command, no ssh (mvm instances only)
 mvm exec -t dev1 -- top       # a command with a terminal (session-backed)
 mvm logs dev1 --lines 200     # journal of the container
 
@@ -566,32 +549,9 @@ mvm update --rollback                    # put the previous package back
 
 mvm reconcile                            # drift report (read-only)
 mvm reconcile --fix                      # repair DB drift, stale leases, state
-mvm prune                                # dry-run: mvm-named guests with no DB row
-mvm prune --force                        # destroy them (add --include-running)
+                                         # fails with a non-zero exit if a follow-up action fails
+mvm reconcile --prune                    # destroy in-pool mvm-named orphans
 mvm operations -n 20                     # audit log of every write
-```
-
-### Cua Spaces
-
-```sh
-mvm space ls                              # NAME VMID NODE STATUS CPUS MEM ENDPOINT IMAGE
-mvm space create dev-a --cpus 4 --memory 8192 --env CUA_ENV_TOKEN=...
-mvm space create dev-b --dry-run          # clone/set/mount/start plan, no changes
-mvm space inspect dev-a
-mvm space exec dev-a -- hostname
-mvm space stop dev-a
-mvm space start dev-a
-mvm space rm dev-a
-mvm space volume-attach demo data --path /data
-mvm space volume-attach demo models --read-only
-mvm space volume-detach demo data
-mvm space resize demo --grow 8            # grow 16G -> 24G (online, ~1s)
-mvm space resize demo --disk 32           # target size (grow only)
-mvm space autogrow --dry-run              # grow spaces below 15% free
-mvm space publish relay-test              # publish to the Cua relay
-mvm space unpublish relay-test
-mvm space images                          # OCI digest -> template container
-mvm space image-build ghcr.io/trycua/linux:24.04
 ```
 
 ### Scoped agent tokens
@@ -634,7 +594,7 @@ Options below are the long form; `--help` on any action shows the same list.
 | `session new INSTANCE [-- CMD...]` | `--attach` |
 | `session ls` / `attach ID` / `kill ID` | `attach --dry-run` |
 | `logs GUEST` | `--lines N` |
-| `nodes` / `guests` / `ip pool` / `profile list` | — |
+| `nodes` / `ip pool` / `profile list` | — |
 | `gpu list` | — (shows every holder: `LEASED_TO` is a list) |
 | `gpu mode INSTANCE {shared,exclusive}` | switch one instance's lease mode |
 | `providers` | `--probe` |
@@ -644,17 +604,9 @@ Options below are the long form; `--help` on any action shows the same list.
 | `volume detach NAME [INSTANCE]` | `--no-restart` |
 | `volume ls` / `volume inspect NAME` | — |
 | `volume rm NAME` | `--force`, `--keep-directory` |
-| `space create NAME` | `--image`, `--cpus`, `--memory MB`, `--disk GB`, `--env K=V` (repeatable), `--volume NAME:PATH`, `--ready-timeout`, `--dry-run` |
-| `space exec NAME -- CMD...` | `--env K=V`, `--timeout` |
-| `space resize NAME` | `--grow GB`, `--disk GB`, `--dry-run` |
-| `space autogrow` | `--dry-run` |
-| `space volume-attach NAME VOLUME` | `--path`, `--read-only`, `--no-restart` |
-| `space volume-detach NAME VOLUME` | `--no-restart` |
-| `space ls` / `inspect` / `start` / `stop` / `rm` / `publish` / `unpublish` / `images` / `image-build` | — |
-| `reconcile` | `--fix`, `--include-remote` |
-| `prune` | `--force`, `--purge`, `--include-running` |
+| `reconcile` | `--fix`, `--prune` (implies `--fix`), `--include-remote` |
 | `token whoami` / `ls` / `revoke ID` / `install-cli NAME` | — |
-| `token issue NAME` | `--actions`, `--all`, `--target`, `--ttl`, `--spawn-profile`, `--spawn-gpu`, `--spawn-volume`, `--max-children`, `--note`, `--install` |
+| `token issue NAME` | `--actions`, `--all`, `--target`, `--ttl`, `--spawn-profile`, `--spawn-gpu`, `--spawn-volume`, `--spawn-template REF`, `--max-children`, `--note`, `--install` |
 | `operator ls` / `add USER` / `rm USER` | — |
 | `dns ls` / `dns sync [INSTANCE]` | — |
 | `expose add INSTANCE PORT` | `--as PORT`, `--name LABEL` |
@@ -664,7 +616,7 @@ Options below are the long form; `--help` on any action shows the same list.
 | `api serve` | `--host`, `--port` (systemd runs this) |
 | `panel` | `--host`, `--port`, `--prefix`, `--api-url` |
 
-`--dry-run` on `create`/`destroy`/`prune`/`space create` prints the exact argv it
+`--dry-run` on `create`/`destroy` prints the exact argv it
 would run, including the selected node, placement score, skipped nodes with
 reasons and the GPU allowlist when applicable.
 
@@ -754,6 +706,9 @@ mvm token issue agent --actions '*' ...            # same as --all
 mvm token issue agent --spawn-profile lightweight --max-children 2 ... --install
 mvm token issue agent --spawn-profile gpu --spawn-gpu \
     --spawn-volume models --max-children 2 ... --install   # GPU + data disk
+mvm token issue agent --spawn-profile lightweight \
+    --spawn-template local:vztmpl/mvm-desktop-light.tar.zst \
+    --max-children 2 ... --install          # also needs the config gate
 mvm token issue agent --spawn-profile standard --max-children -1 ... --install
                                     # -1 = unlimited children (stored as 0)
 mvm token ls
@@ -786,18 +741,27 @@ mvm-remote DELETE /v1/instances/agent-t1
 | `create` (with `--spawn-profile` + `--max-children`) | profiles the operator did not allow |
 | `delete` **only its own children** (`delete-own`) | touching another token's children |
 | `volumes`: create/adopt/attach/detach/remove host volumes | attaching to a volume's target it does not own |
-| `spaces`: create/start/stop/exec/resize/publish Cua Spaces | `reconcile --fix` (operator only) |
+| `templates`: build an LXC template from an OCI image | `reconcile --fix` (operator only) |
+| `update`: install a release over `/opt/mvm` (`mvm update`) - node root | `reconcile --fix` (operator only) |
 | `tokens`: mint/revoke tokens **for instances it owns**, clamped to its own rights | minting for an instance it does not own, or granting more than it holds |
 | `expose`: publish a port for **its own** instance (pod-to-pod) | publishing another pod's port |
 | read-only `nodes` / `gpus` / `cpu` / `profiles` / `guests` / `operations` / read-only `reconcile` | |
 | `--spawn-gpu` when `api.spawn.allow_gpu` is on | a GPU without the grant, or with the config gate off |
 | `--spawn-volume NAME` for names in `api.spawn.allowed_volumes` | any other volume, and any volume not granted to the token |
+| `--spawn-template REF` for refs in `api.spawn.allowed_templates` | a template not granted to the token, or one the host config did not allow (empty config = nobody may choose) |
 | `*` (wildcard action) = all of the above, and future actions | still not: self-stop/self-delete, `reconcile --fix` |
 
 Two rails stay even for a `*` token: it cannot stop/restart its own instance
 (there would be nothing left inside to start it again) and it cannot delete
 itself. Both are the only "you cannot come back from this" cases; the operator
 admin token does them from the host.
+
+`templates` and `update` are the two grants that reach node root rather than
+just Proxmox objects: building a template writes the template cache and runs
+`pct create`, and an update swaps `/opt/mvm/mvm` before `mvm-api` (running as
+root) restarts into it. Give them only to a pod that is already trusted with
+the node - the development container is the reference case - never to a
+sandbox that runs untrusted code. The wildcard `*` includes both.
 
 ### The token a new pod gets automatically
 
@@ -843,7 +807,7 @@ with an old CLI (`mvm dns`, `mvm expose`, ... missing). The control plane keeps
 it in step:
 
 - `create` and `start` install the CLI and write `/usr/local/lib/mvm/VERSION`.
-- `reconcile --fix` (the 5-minute timer) reads that marker in every running
+- `reconcile --fix` (manual) reads that marker in every running
   guest and reinstalls only where it differs.
 - `./deploy.sh --restart` does the same at the end of an upgrade and prints
   which pods were refreshed (`guest CLI refreshed: dsh: 0.5.0 -> 0.7.0`).
@@ -874,6 +838,7 @@ Delegation never escalates - the child is clamped to the issuer's own grants:
 | `spawn_profiles` | subset of the issuer's spawn profiles and of `api.spawn.allowed_profiles` |
 | `spawn_gpu` | only if the issuer itself holds a GPU grant |
 | `spawn_volumes` | subset of the issuer's spawn volumes |
+| `spawn_templates` | subset of the issuer's spawn templates (compared after resolving to a volume ID) |
 | `max_children` | at most the issuer's own allowance (no `-1` upgrade) |
 | `ttl` | capped at the issuer's remaining lifetime, so a child never outlives its parent |
 
@@ -911,8 +876,17 @@ api:
     allowed_profiles: [lightweight, standard, gpu]  # `gpu` profile for GPU pods
     allow_gpu: true                                # config gate
     allowed_volumes: [models]                      # volume names a token may attach
+    allowed_templates: [mvm-desktop-light.tar.zst] # template refs a token may pick
     max_memory_mb: 24576                           # gpu profile default memory
 ```
+
+Templates are doubly gated in the same way: a token issued with
+`--spawn-template REF` may only choose a template that
+`api.spawn.allowed_templates` also lists; both sides are resolved with
+`template_volid()` first, so a bare filename and a full volume ID match.
+If either list is empty, an agent passing `--template` still gets the old
+`403 a spawn token cannot choose a template`. Set the service-side list and
+reissue (or update) the token to let an agent pick a DESKTOP/BROWSER image.
 
 ### Example: an operator-grade agent sandbox
 
@@ -979,157 +953,6 @@ listener.
 > directory is created unreadable and `pct create` fails with
 > `tar: ... Cannot open: Permission denied`.
 
-## Cua Spaces
-
-A **Space** is an isolated Linux machine that agents drive and people can
-watch. Cua Spaces normally runs them as Docker containers on a host; here each
-Space is an **unprivileged Proxmox LXC**, and Proxmox is operated by mvm.
-
-```
-cua CLI / SDK / app ──JSON protocol──> cua-runtime-proxmox ──HTTP──> mvm-api ──pct──> PVE
-                                        (external runtime provider)        └─ LXC = Space
-```
-
-The integration point on the Cua side is its **external runtime provider**
-protocol: an executable named `cua-runtime-<name>` in
-`$CUA_HOME/runtime-providers/` (or on `PATH`) answers `info / doctor / start /
-stop / resume / delete / status / endpoints / list / exec` as JSON on
-stdin/stdout. mvm ships the Proxmox half; the provider (`cua-runtime-proxmox`,
-installed separately) maps those verbs onto `/v1/spaces`.
-
-### Image pipeline (OCI -> LXC template container)
-
-`spaces` boots the canonical cua desktop image (Ubuntu 24.04 + XFCE +
-`cua-spacesd`). Proxmox cannot pull an OCI image, so mvm converts it **once per
-digest** with the static `crane` binary — no container engine, no daemon:
-
-1. `crane digest` pins the image, `crane config` gives os/arch/entrypoint/env
-2. `crane export` streams the flattened rootfs into a temporary directory
-3. the image already ships the systemd units a VM boot needs
-   (`/usr/lib/systemd/system/cua-*.service`); mvm enables them by creating the
-   `multi-user.target.wants` symlinks, masks `supervisor.service` (the container
-   variant's supervisor would start the desktop twice), empties
-   `/etc/machine-id`, writes `/etc/cua/desktop.env` **without `HOME`**, and adds
-   an `ExecStartPre` drop-in so `cua-spacesd` waits for the X display before it
-   starts (spacesd detects the desktop only at startup)
-4. the rootfs is packed to `local:vztmpl/cua-<os>-<arch>-<digest12>.tar.zst`
-5. a **template container** (vmid 940-949) is created from it and recorded in
-   `space_images`
-
-### Space lifecycle
-
-`mvm space create` copies the template container (`pct clone --full 1`: Proxmox
-cannot linked-clone a container, and the 3.4 GiB copy takes under ten seconds
-on the thin pool), applies cores/memory, writes the `cua-spacesd` token to
-`/etc/cua/env-token` (0600, guest uid 1000) **while the guest is still stopped**,
-starts it, waits for the guest IP and a TCP connect to `3211`, then records the
-row in `spaces` with its endpoint.
-
-Disks are thin-provisioned and start at `spaces.default_disk_gb` (16 GiB, of
-which the image uses about 3.3 GiB), so an idle Space costs only its real data.
-Growing is **online and takes about a second** (`mvm space resize NAME --grow 8`,
-`--disk 32`); shrinking is not possible (ext4 on LVM-thin). `mvm space autogrow`
-grows any running Space whose free space fell below
-`spaces.autogrow.min_free_percent` (15%) by `spaces.autogrow.step_gb` (8) up to
-`spaces.max_disk_gb` (64); the `mvm-space-autogrow.timer` runs it every 15
-minutes and `mvm space start` checks once more when a Space boots.
-
-`status` is read live from Proxmox, `stop`/`start` map to `pct stop`/`start`,
-`delete` stops and destroys the container. `exec` runs through `pct exec`
-(stdout/stderr are base64 in the REST API). v1 is local-node only: cloning,
-`pct mount` and `pct exec` have no remote API equivalent.
-
-### Per-Space persistent storage
-
-A Space is disposable; its data does not have to be. Every Space gets a host
-directory mounted at `/workspace` by default (`spaces.volume_per_space: true`,
-under `<volumes_root>/spaces/<name>`, chowned to the unprivileged mapping):
-
-```bash
-mvm space create dev-a --volume data:/workspace   # explicit volume
-mvm space create dev-b                             # -> spaces/dev-b:/workspace
-mvm space volume-attach dev-b models --path /models --read-only
-mvm space volume-detach dev-b models
-mvm space inspect dev-b        # shows the mounted volumes
-```
-
-The directory is a plain host directory (same mechanism as `mvm volume`), so it
-is **not** part of the container rootfs: `mvm space rm` deletes the container but
-keeps the volume (`spaces.volume_keep_on_delete: true`), and a new Space can
-mount the same directory again. Attaching to a running Space costs one
-stop/start (~9 s); adding a mount at create time costs nothing.
-
-### Publishing a Space to the Cua relay (open it from other devices)
-
-A Space lives on this network. To open it from another computer, phone or the
-Cua Spaces app, publish it to the Cua relay:
-
-```bash
-mvm space publish relay-test
-# published space relay-test -> relay:space-<id>
-#   URL: https://space-<id>.m.cua.sh   (open it from another device signed in
-#         to the same Cua account)
-#   direct address: <guest-ip>:3211
-mvm space unpublish relay-test    # takes it off the relay, keeps it running
-```
-
-Requirements: the `cua` CLI of the user who owns `~/.cua` is signed in
-(`cua auth login --remote` on a headless host, device code approved in a
-browser), that user has `cua host setup --share spaces` so the computer is on
-the relay, and `spaces.cua_user` / `spaces.cua_bin` are set in the mvm config.
-mvm calls `cua spaces add <guest-ip>:3211 --token …` and
-`cua spaces relay-register` as that user (`runuser`), then records the relay id
-and URL in the `spaces` row.
-
-`mvm space start` publishes a previously published Space again automatically
-(the relay drops the tunnel when a Space stops, so a restarted Space gets a new
-relay id and therefore a **new URL**; `mvm space ls` and `mvm space inspect`
-always show the current one). The relay URL is gated by the Cua account: a
-browser without a session gets `401 sign in: this computer accepts cua.ai
-account tokens`.
-
-### Configuration
-
-| Key | Default | Meaning |
-| --- | --- | --- |
-| `spaces.enabled` | `true` | turn the Space API on |
-| `spaces.default_image` | `ghcr.io/trycua/linux:24.04` | image used when a Space names none |
-| `spaces.images` | one entry | images offered to Cua (`reference`, `title`, `default`) |
-| `spaces.template_storage` | `local` | storage holding the rootfs tarball |
-| `spaces.template_rootfs_storage` | `local-lvm` | storage for template containers |
-| `spaces.template_vmid_start` / `_end` | `940` / `949` | template container vmid range |
-| `spaces.template_disk_gb` | `16` | template/Space rootfs size (thin) |
-| `spaces.default_cpus` / `_memory_mb` / `_disk_gb` | 4 / 8192 / 16 | per-Space defaults |
-| `spaces.max_disk_gb` | `64` | hard ceiling for growth |
-| `spaces.autogrow.min_free_percent` / `.step_gb` | 15 / 8 | grow when free space drops below this |
-| `spaces.max_cpus` / `_max_memory_mb` | 16 / 49152 | limits refused before any pct call |
-| `spaces.desktop_user` / `_uid` | `cua` / `1000` | guest user that runs the desktop |
-| `spaces.spacesd_port` | `3211` | published guest port (cua-spacesd) |
-| `spaces.ready_timeout_secs` | `600` | boot + spacesd readiness budget |
-| `spaces.cache_dir` | `/var/lib/mvm/images` | conversion workspace |
-| `spaces.crane` | `/usr/local/bin/crane` | static OCI client |
-| `spaces.hostname_prefix` | `cua-` | guest hostname prefix |
-| `spaces.volume_per_space` | `true` | give every Space a volume at `volume_mount` |
-| `spaces.volume_mount` | `/workspace` | guest mount path for that volume |
-| `spaces.volume_keep_on_delete` | `true` | keep the directory when a Space is deleted |
-| `spaces.cua_user` | (empty) | user whose `~/.cua` is signed in (enables publish) |
-| `spaces.cua_bin` | `cua` | `cua` CLI used for publishing |
-
-Spaces share the instance `vmid_pool` (350-399) through the same atomic
-reservation table, and the `spaces` table records ownership exactly like
-`instances` does: `mvm` only destroys what it created.
-
-### Safety notes
-
-* unprivileged containers with `nesting=1,keyctl=1`
-* the spacesd token lives only in `/etc/cua/env-token` inside the guest (never
-  on a command line, never logged)
-* `restrict_network` is not implemented yet: a Space is on the normal bridge and
-  can reach the LAN. Enforcing “internet only” through the PVE firewall is the
-  next step
-* the template container and the tarball are kept, so a rebuild is cheap and an
-  image can be re-cloned without a new export
-
 ## Address allocation (DHCP vs. static pool)
 
 By default `mvm create` lets the container take a **DHCP** lease. That is fine
@@ -1191,7 +1014,7 @@ bridge; mvm adds two conveniences on top of it, both **inside** the cluster:
 - `mvm dns ls` prints the name -> address map (static `--ip` first, otherwise
   what the guest reports via `hostname -I`).
 - `mvm dns sync [INSTANCE]` rewrites the block; `create` and `start` refresh it
-  automatically, and `reconcile --fix` (the 5-minute timer) keeps it current.
+  automatically, and a manual `reconcile --fix` keeps it current.
 - The block is delimited, so everything else in `/etc/hosts` survives. A guest
   never names itself, and stopped guests are skipped.
 - Both `<name>` and `<name>.mvm` resolve, so `curl http://dsh-cast:7861` works
@@ -1310,6 +1133,12 @@ uses `$MVM_GITHUB_TOKEN`, then `/etc/mvm/github.token` (root, 0600), then
 `gh auth token`. Publishing a release is `git tag vX.Y.Z && git push --tags`;
 the `release` workflow builds and attaches the wheel.
 
+`POST /v1/update` is open to the admin token and to an agent token issued with
+the `update` action (`mvm token issue NAME --actions update ...`), and the
+`GET` check is plain read-only introspection. Because installing is node root
+in effect (the API runs as root and restarts into the new code), grant it only
+to a pod that may already deploy.
+
 ## Service management
 
 ```sh
@@ -1330,6 +1159,7 @@ sudo dev/host/setup.sh          # create or repair the mvm-dev container
 sudo mvm enter mvm-dev          # shell inside
 cd /workspace/src
 mvm-dev-check                   # CI gates that do not need Proxmox
+mvm-dev update --check          # is the node behind a release?
 mvm-dev-deploy                  # install this checkout + restart services
 ```
 
@@ -1412,7 +1242,7 @@ Design rules:
   is bounded by its `timeout` — it can never hang the CLI or the API.
 - The local node is never asked to act on a remote provider's behalf, and
   aggregate mutations do not exist: `--provider` must name exactly one provider.
-- Volumes, Cua Spaces, GPU leases and profiles are **not** federated; only
+- Volumes, GPU leases and profiles are **not** federated; only
   instance lifecycle/inspection and `exec`.
 - Interactive `mvm enter --provider` is not possible (no TTY over HTTP) — use
   `mvm exec --provider`, or ssh/`pct enter` on that host.

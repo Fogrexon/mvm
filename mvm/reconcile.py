@@ -26,7 +26,7 @@ import os
 from typing import Any
 
 from .config import is_managed_name
-from .db import Database, DbError, utcnow
+from .db import Database, utcnow
 from .pve import Pve, PveError
 
 
@@ -145,17 +145,9 @@ class Reconciler:
             if managed_looking and in_pool:
                 report["pve_only"].append(entry)
             else:
-                # Cua Spaces and their template containers live outside the
-                # instance bookkeeping on purpose: they are mvm-managed, just
-                # by the spaces tables rather than by `instances`.
-                if self.db.get_space_image_by_template(vmid):
-                    entry["classification"] = "space-template"
-                elif self.db.get_space_by_vmid(vmid):
-                    entry["classification"] = "space"
-                else:
-                    entry["classification"] = (
-                        "mvm-named-outside-pool" if managed_looking else "unowned"
-                    )
+                entry["classification"] = (
+                    "mvm-named-outside-pool" if managed_looking else "unowned"
+                )
                 report["ignored"].append(entry)
 
         # Drift for guests present in both.
@@ -223,25 +215,13 @@ class Reconciler:
                 )
             if not reason:
                 continue
+            # Diagnostic only: the normal operations own the lease and
+            # must never be repaired behind their back.
             report["stale_gpu_leases"].append({**lease, "reason": reason})
-            if fix:
-                self.db.release_lease(gpu_id, str(lease["instance"]))
-                self.db.record_op(
-                    "gpu.lease.release",
-                    gpu_id,
-                    "ok",
-                    f"instance={lease['instance']} stale: {reason}",
-                )
-                report["fixed"].append(
-                    {"action": "release_gpu_lease", "gpu_id": gpu_id}
-                )
 
-        # Missing GPU leases: a *running* instance whose row names a GPU but
-        # which holds no lease row.  That happens after a guest is started
-        # outside mvm (pct start, onboot after a reboot) or when a failed
-        # `start` gave the lease back while the guest kept running; the GPU
-        # then looks free and a second pod can be granted it.  Repairing this
-        # needs no restart - the devices are already attached to the guest.
+        # Missing GPU leases are a diagnostic finding, never repaired here.
+        # start()/create() are responsible for holding the invariant; a
+        # repair would hide a bug in those paths.
         for inst in instances:
             gpu_id = str(inst.get("gpu_id") or "")
             if not gpu_id:
@@ -258,7 +238,7 @@ class Reconciler:
                 "node": str(guest.get("node") or self._node_of(inst)),
                 "gpu_id": gpu_id,
                 "mode": str(inst.get("gpu_mode") or "exclusive"),
-                "action": "acquire lease" if fix else "would acquire lease",
+                "action": "inspect by hand",
             }
             if lease is not None:
                 # Two instances on one GPU: never resolved automatically (that
@@ -269,20 +249,6 @@ class Reconciler:
                 report["missing_gpu_leases"].append(entry)
                 continue
             report["missing_gpu_leases"].append(entry)
-            if fix:
-                try:
-                    self.db.acquire_lease(gpu_id, inst["name"], entry["mode"])
-                except DbError as exc:
-                    entry["error"] = str(exc)
-                    continue
-                self.db.record_op(
-                    "gpu.lease.acquire", gpu_id, "ok",
-                    f"instance={inst['name']} (reconcile: running without a lease)",
-                )
-                report["fixed"].append(
-                    {"action": "acquire_gpu_lease", "gpu_id": gpu_id,
-                     "instance": inst["name"]}
-                )
 
         # Stale volume attachments.
         for attachment in self.db.list_attachments():

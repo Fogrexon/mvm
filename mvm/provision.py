@@ -408,6 +408,7 @@ class Provisioner:
                 if f"ip={ip}" in blob.replace(f"ip={ip}/", f"ip={ip}/"):
                     return True
         except PveError:
+            # A guest whose config cannot be read is not the one we need.
             pass
         # Something already answering on the LAN owns the address.
         try:
@@ -416,7 +417,7 @@ class Provisioner:
             )
             if getattr(proc, "returncode", 1) == 0:
                 return True
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - an unreachable address is a normal probe result
             pass
         return False
 
@@ -479,10 +480,7 @@ class Provisioner:
     # -- vmid allocation ----------------------------------------------
     def used_vmids(self) -> set[int]:
         used = {int(row["vmid"]) for row in self.db.list_instances()}
-        try:
-            used |= self.db.list_reserved_vmids()
-        except Exception:
-            pass
+        used |= self.db.list_reserved_vmids()
         try:
             used.update(int(guest["vmid"]) for guest in self.pve.cluster_guests())
         except PveError as exc:
@@ -742,6 +740,7 @@ class Provisioner:
             )
         node = plan["node"]
         recorded = False
+        container_created = False
         try:
             if plan["gpu_id"]:
                 self.db.acquire_lease(plan["gpu_id"], plan["name"],
@@ -759,6 +758,7 @@ class Provisioner:
             )
             self._clear_stale_container_dir(node, vmid)
             self.pve.create(node, vmid, plan["template"], plan["options"])
+            container_created = True
             # Ownership is recorded immediately after the container exists, so a
             # failed start still leaves mvm able to clean the guest up.
             self.db.insert_instance(
@@ -833,11 +833,25 @@ class Provisioner:
                 f"vmid={vmid} node={node} state={state}",
             )
         except Exception as exc:
-            if not recorded:
+            if not recorded and container_created:
+                # Never leave a container that mvm does not know about.
                 try:
-                    self.db.release_vmid(vmid)
-                except Exception:
-                    pass
+                    self.pve.destroy(node, vmid, force=True)
+                    self.db.record_op(
+                        "instance.create_rollback", plan["name"], "ok",
+                        f"vmid={vmid} node={node} (database write failed)",
+                    )
+                except PveError as rollback_exc:
+                    self.db.record_op(
+                        "instance.create_rollback", plan["name"], "failed",
+                        f"vmid={vmid} node={node} error={rollback_exc}",
+                    )
+                    raise ProvisionError(
+                        f"could not roll back container {vmid} on {node}:"
+                        f" {rollback_exc}"
+                    ) from rollback_exc
+            if not recorded:
+                self.db.release_vmid(vmid)
             if not recorded and plan["gpu_id"]:
                 self.db.release_lease(plan["gpu_id"])
             if isinstance(exc, (ProvisionError, VolumeError, ConfigError)):
@@ -918,7 +932,7 @@ class Provisioner:
         lives inside the vmid pool, and that has no row in the instances table
         - typically left behind when the database was restored, reset or lost
         while Proxmox still had the container.  Anything else (infra guests,
-        Cua Spaces, their templates, hand-made containers) is never touched.
+        hand-made containers) is never touched.
 
         ``dry_run`` is the default: the caller has to ask for the deletion.
         Running orphans are only stopped and destroyed with ``include_running``,
@@ -1109,41 +1123,6 @@ class Provisioner:
             "leases": self.db.list_leases(gpu_id),
         }
 
-    def _ensure_gpu_lease(self, name: str, inst: dict[str, Any], *,
-                          strict: bool) -> tuple[str | None, str | None]:
-        """Make sure a *running* instance holds the lease of its GPU.
-
-        ``strict`` is for the stopped -> running path: another holder is a
-        refusal.  Without it (the guest is already running) the lease is only
-        filled in when it is free, and a conflicting holder is reported as a
-        note instead of failing a reboot.
-        """
-        gpu_id = str(inst.get("gpu_id") or "")
-        if not gpu_id:
-            return None, None
-        if self.db.has_lease(gpu_id, name):
-            return gpu_id, None
-        lease = self.db.get_lease(gpu_id)
-        if lease is not None:
-            note = (f"GPU {gpu_id} is exclusively leased to {lease['instance']}"
-                    f" (since {lease.get('acquired_at')}) while {name} is running"
-                    " it too; fix the double booking by hand")
-            if strict:
-                raise ProvisionError(f"cannot start {name}: {note}")
-            self.db.record_op("gpu.lease.conflict", gpu_id, "conflict",
-                              f"instance={name} {note}")
-            return gpu_id, note
-        try:
-            self.db.acquire_lease(gpu_id, name,
-                                  gpu_mod.lease_mode(self.cfg, inst.get("gpu_mode")))
-        except DbError as exc:
-            if strict:
-                raise ProvisionError(f"cannot start {name}: {exc}") from exc
-            return gpu_id, str(exc)
-        self.db.record_op("gpu.lease.acquire", gpu_id, "ok",
-                          f"instance={name} (the lease was missing)")
-        return gpu_id, None
-
     def _reacquire_gpu_lease(self, name: str, inst: dict[str, Any]) -> str | None:
         """Take back the GPU lease that ``stop()`` released.
 
@@ -1177,36 +1156,19 @@ class Provisioner:
     def start(self, name: str) -> dict[str, Any]:
         inst = self._owned(name)
         node, vmid = str(inst["node"]), int(inst["vmid"])
-        if self.pve.status(node, vmid) == "running":
-            # Idempotent: `start` on a running guest used to make pct fail and
-            # then hand the GPU lease back, leaving a running pod on an
-            # unleased GPU (another pod could then be granted the same GPU).
-            gpu_id, note = self._ensure_gpu_lease(name, inst, strict=False)
-            self.db.update_instance_state(name, "running")
-            self.db.record_op("instance.start", name, "ok",
-                              f"vmid={vmid} node={node} (already running)"
-                              + (f"; {note}" if note else ""))
-            return {"name": name, "vmid": vmid, "node": node, "state": "running",
-                    "gpu_id": gpu_id, "already_running": True,
-                    "warning": note, "agent": None}
         gpu_id = self._reacquire_gpu_lease(name, inst)
         try:
             self.pve.start(node, vmid)
         except PveError as exc:
             if gpu_id:
-                # Only give the lease back when the guest really is not up:
-                # a failed pct call on a running guest must not unlease it.
-                if self.pve.status(node, vmid) == "running":
-                    self.db.record_op(
-                        "gpu.lease.keep", gpu_id, "ok",
-                        f"instance={name} (start reported {exc}, guest is running)",
-                    )
-                else:
-                    self.db.release_lease(gpu_id)
-                    self.db.record_op(
-                        "gpu.lease.release", gpu_id, "ok",
-                        f"instance={name} (start failed, lease given back)",
-                    )
+                # The lease is part of this operation: if pct failed, roll it
+                # back unconditionally.  A later status probe is not evidence
+                # that the start succeeded.
+                self.db.release_lease(gpu_id, name)
+                self.db.record_op(
+                    "gpu.lease.release", gpu_id, "ok",
+                    f"instance={name} (start failed, lease rolled back)",
+                )
             self.db.record_op("instance.start", name, "failed", f"node={node} {exc}")
             raise ProvisionError(f"failed to start {name}: {exc}") from exc
         self.db.update_instance_state(name, "running")
@@ -1246,9 +1208,9 @@ class Provisioner:
     def restart(self, name: str) -> dict[str, Any]:
         inst = self._owned(name)
         node, vmid = str(inst["node"]), int(inst["vmid"])
-        # A reboot keeps the container and its GPU devices, so the lease must
-        # stay (or come back if it went missing): re-check it before rebooting.
-        gpu_id, note = self._ensure_gpu_lease(name, inst, strict=False)
+        # A reboot keeps the container and its GPU devices, but a lease held
+        # by someone else is still a refusal.
+        gpu_id = self._reacquire_gpu_lease(name, inst)
         try:
             self.pve.reboot(node, vmid)
         except PveError as exc:
@@ -1257,7 +1219,7 @@ class Provisioner:
         self.db.update_instance_state(name, "running")
         self.db.record_op("instance.restart", name, "ok", f"vmid={vmid} node={node}")
         return {"name": name, "vmid": vmid, "node": node, "state": "running",
-                "gpu_id": gpu_id, "warning": note}
+                "gpu_id": gpu_id}
 
     # -- guest resolution (managed + infra) ---------------------------
     def resolve_guest(self, reference: str) -> dict[str, Any]:
@@ -1314,9 +1276,19 @@ class Provisioner:
             "state": str(guest.get("status") or "unknown"),
         }
 
+    @staticmethod
+    def _require_instance(reference: str, guest: dict[str, Any]) -> None:
+        """Outward exec/enter/logs never reach containers mvm does not own."""
+        if guest.get("kind") != "managed":
+            raise ProvisionError(
+                f"guest {reference!r} is not an mvm instance;"
+                " unmanaged Proxmox guests are out of scope"
+            )
+
     def exec(self, reference: str, command: Sequence[str], *, timeout: int = 120,
              stdin: bytes | None = None) -> dict[str, Any]:
         guest = self.resolve_guest(reference)
+        self._require_instance(reference, guest)
         if stdin is None:
             result = self.pve.exec(guest["node"], guest["vmid"], command,
                                    timeout=timeout)
@@ -1337,6 +1309,7 @@ class Provisioner:
 
     def enter(self, reference: str) -> int:
         guest = self.resolve_guest(reference)
+        self._require_instance(reference, guest)
         label = f"{guest['name'] or guest['vmid']}@{guest['node']}"
         self.db.record_op(
             "guest.enter", label, "ok", f"kind={guest['kind']} vmid={guest['vmid']}"
@@ -1345,6 +1318,7 @@ class Provisioner:
 
     def logs(self, reference: str, lines: int = 100) -> dict[str, Any]:
         guest = self.resolve_guest(reference)
+        self._require_instance(reference, guest)
         return {
             "name": guest["name"],
             "vmid": guest["vmid"],
@@ -1429,37 +1403,3 @@ class Provisioner:
             "gpus": gpu_mod.describe(self.cfg, self.pve, leases),
         }
 
-    def infra_guests(self) -> dict[str, Any]:
-        """Every cluster guest, classified by what mvm knows about it.
-
-        ``kind`` is one of ``instance`` (owned by mvm), ``space`` (a Cua Space),
-        ``space-template`` (the image template a Space is cloned from, or any
-        Proxmox template) or ``unmanaged`` (present but unknown to mvm).
-        """
-        owned = {int(row["vmid"]): row for row in self.db.list_instances()}
-        space_rows = {int(row["vmid"]): row for row in self.db.list_spaces()}
-        template_vmids = self.db.list_template_vmids()
-        out = []
-        for guest in self.pve.cluster_guests():
-            row = dict(guest)
-            vmid = int(guest["vmid"])
-            inst = owned.get(vmid)
-            space = space_rows.get(vmid)
-            is_template = bool(guest.get("template")) or vmid in template_vmids
-            row["template"] = is_template
-            row["managed"] = (bool(inst) or bool(space)
-                              or vmid in template_vmids)
-            row["mvm_name"] = (space or inst or {}).get("name")
-            if is_template and vmid in template_vmids:
-                kind = "space-template"
-            elif space:
-                kind = "space"
-            elif inst:
-                kind = "instance"
-            elif is_template:
-                kind = "template"
-            else:
-                kind = "unmanaged"
-            row["kind"] = kind
-            out.append(row)
-        return {"guests": out}

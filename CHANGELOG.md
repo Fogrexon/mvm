@@ -1,0 +1,57 @@
+# Changelog
+
+All notable changes to mvm are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [1.0.0] - 2026-11-29
+
+### Added
+
+- `mvm exec --stdin` and the additive `stdin_b64` field on the exec routes,
+  with an exec-only `api.max_stdin_bytes` payload limit (0.8.0/0.9.0).
+- `spawn_templates` on agent tokens and `api.spawn.allowed_templates`, so an
+  agent may choose only templates granted on both rails.
+- Python and Node SDKs plus the generated route contract.
+- The `desktop-light` template (Xvfb, openbox, noVNC, authenticated control
+  API) and `docs/design-principles.md`.
+- `mvm reconcile --prune`, which replaces the separate prune command.
+- `ok` and `errors` in the reconcile report, and `aliases` in `/v1/nodes`
+  storage rows when several names describe the same Proxmox storage.
+
+### Changed
+
+- BREAKING: `mvm start` is no longer idempotent. Starting an already running
+  guest fails, GPU lease conflicts are refused, and a failed `pct start`
+  always rolls the lease back. Use a dedicated operation instead of relying on
+  the old "already running means success" behaviour.
+- BREAKING: `mvm reconcile` is a manual diagnostic command. It no longer
+  acquires or releases GPU leases, and no timer runs it in the background.
+- `except ...: pass` and `check=False` are capped by
+  `tests/no_swallow_smoke.sh`; new silent fallbacks are not allowed.
+- `mvm reconcile --fix` exits non-zero and names the failed action instead
+  of reporting success when `sync_names` or `refresh_guest_cli` fails.
+
+### Removed
+
+- BREAKING: `GET /v1/guests` and `mvm guests`. Unmanaged containers are no
+  longer listed; `mvm exec` / `enter` / `logs` refuse anything that is not an
+  mvm instance. Internal `cluster_guests()` use for VMID allocation,
+  placement and orphan detection remains.
+- BREAKING: `mvm prune` and `POST /v1/prune`; use `mvm reconcile --prune`.
+- BREAKING: Cua Spaces and the `/v1/spaces*` routes.
+- BREAKING: the volume `size_hint` field.
+- The `mvm-reconcile.service` / `.timer` units and their deploy.sh enablement.
+
+### Fixed
+
+- A failed database write after `pct create` now destroys the container
+  instead of leaving an orphan.
+- Oversized stdin requests return a readable 413 instead of a broken pipe.
+- `reconcile` text output no longer lists unowned container names.
+- `/v1/nodes` folds storage aliases using Proxmox path/content instead of
+  presenting two names with identical usage numbers as separate storages.
+
+## [0.9.0] - 2026-11-28
+
+Previous release. See the git history for details.

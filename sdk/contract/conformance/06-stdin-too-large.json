@@ -1,0 +1,21 @@
+{
+  "name": "an oversized stdin payload is a clean 413",
+  "call": {
+    "method": "instances.exec",
+    "args": ["pod", ["md5sum"]],
+    "kwargs": {"stdin_b64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}
+  },
+  "request": {
+    "method": "POST",
+    "path": "/v1/instances/pod/exec",
+    "body": {"command": ["md5sum"], "stdin_b64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}
+  },
+  "expect": {
+    "status": 413,
+    "error": {
+      "type": "MvmError",
+      "status": 413,
+      "message_contains": "too large"
+    }
+  }
+}
