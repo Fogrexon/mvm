@@ -4,6 +4,15 @@ All notable changes to mvm are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.1] - 2026-11-29
+
+### Fixed
+
+- `deploy.sh` called `systemctl enable` / `systemctl restart` with an empty
+  timer list after the reconcile timer was removed, so an upgrade aborted
+  before the services were restarted. The timer loops are now guarded by the
+  array length.
+
 ## [1.0.0] - 2026-11-29
 
 ### Added

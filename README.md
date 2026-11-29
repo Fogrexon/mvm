@@ -1,6 +1,6 @@
 # mvm — managed virtual environment control plane
 
-`mvm` (v1.0.0) manages unprivileged LXC containers across a Proxmox VE cluster.
+`mvm` (v1.0.1) manages unprivileged LXC containers across a Proxmox VE cluster.
 It owns the full lifecycle (`create / start / stop / restart / destroy`), node
 placement, resource profiles, persistent volumes, GPU leases, reconciliation with
 live Proxmox state, a SQLite state database and a small REST API.
@@ -130,7 +130,7 @@ with mvm.Database.open(cfg["db_path"]) as db:   # ~/.local/share/mvm/mvm.db
 Pin a revision if you want reproducibility:
 
 ```bash
-pip install "git+https://github.com/Fogrexon/mvm.git@v1.0.0"
+pip install "git+https://github.com/Fogrexon/mvm.git@v1.0.1"
 ```
 
 Anything that actually mutates the cluster still has to run on a node (it shells

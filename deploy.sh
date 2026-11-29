@@ -327,7 +327,9 @@ if [ "$DO_UNITS" = 1 ]; then
         info "units load cleanly"
     fi
     run systemctl enable "${UNITS[@]}"
-    if [ "$DO_TIMERS" = 1 ]; then
+    # The timer list is empty once every timer is gone; `systemctl enable` with
+    # no arguments fails, so only call it when there is something to enable.
+    if [ "$DO_TIMERS" = 1 ] && [ "${#TIMERS[@]}" -gt 0 ]; then
         run systemctl enable "${TIMERS[@]}"
     fi
 else
