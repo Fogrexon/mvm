@@ -1,5 +1,7 @@
 # Design principles
 
+English | [日本語](ja/design-principles.md) | [简体中文](zh-CN/design-principles.md)
+
 ## No hidden fallbacks
 
 The code should be the simplest thing that is correct. A fallback that turns a

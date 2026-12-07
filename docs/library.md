@@ -1,5 +1,7 @@
 # mvm as a library
 
+English | [日本語](ja/library.md) | [简体中文](zh-CN/library.md)
+
 `mvm` is a normal importable Python package: no build step, no compiled
 extensions, and exactly one third-party dependency (`PyYAML`). The CLI, the REST
 API and the web panel are thin layers over the same objects you can drive

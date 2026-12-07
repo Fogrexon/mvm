@@ -1,12 +1,14 @@
 # Installing mvm
 
+English | [日本語](INSTALL.ja.md) | [简体中文](INSTALL.zh-CN.md)
+
 `mvm` is a control plane for disposable LXC containers on **Proxmox VE**. It is
+plain Python (standard library + PyYAML) and drives Proxmox through `pct`,
+`pvesm` and `pvesh` — it never edits `/etc/pve` itself.
 
 An **instance** is an LXC container owned and tracked by mvm. Use its name for
 day-to-day commands; `mvm exec`, `mvm enter` and `mvm logs` also accept a VMID
 when it resolves to an mvm-managed instance.
-plain Python (standard library + PyYAML) and drives Proxmox through `pct`,
-`pvesm` and `pvesh` — it never edits `/etc/pve` itself.
 
 Installing it means four things: put the code on the Proxmox host, give it a
 config, build **one** base LXC template, and start two small services (API +

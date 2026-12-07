@@ -1,5 +1,7 @@
 # Reconciliation semantics
 
+English | [日本語](ja/reconciliation.md) | [简体中文](zh-CN/reconciliation.md)
+
 `mvm reconcile` compares the database with the whole cluster:
 
 * **DB-only** — owned but absent from every node. `--fix` marks `state=LOST`.

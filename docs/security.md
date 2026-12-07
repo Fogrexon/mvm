@@ -1,5 +1,7 @@
 # Security invariants
 
+English | [日本語](ja/security.md) | [简体中文](zh-CN/security.md)
+
 1. **Unprivileged containers by default.** Every profile sets
    `unprivileged: true`; `pct create` always receives `--unprivileged 1`.
 2. **Never a wildcard device allow.** GPU attachment produces one
@@ -21,7 +23,7 @@
    `mvm-api` over `/run/mvm/mvm.sock`; the kernel tells the daemon the caller's
    uid (`SO_PEERCRED`), and the daemon checks that uid against
    `/etc/mvm/operators` (or `api.socket_groups`) on every request. The admin
-   token never has to leave `root 0600`. See [Access model](docs/access.md).
+   token never has to leave `root 0600`. See [Access model](access.md).
 8. **GPU leases** are `exclusive` by default (one holder at a time, per node
    id) and follow the **running** state: `stop` releases this instance's lease
    so a parked instance cannot block every other GPU instance, and `start` re-acquires it
@@ -38,7 +40,7 @@
    rules. Whether that address is reachable from outside the host is the host
    network's own configuration. Publishing to another machine is a gateway
    instance's job; instances reach each other by name
-   ([Networking](docs/networking.md)).
+   ([Networking](networking.md)).
 
 ### PVE 9 device passthrough note
 

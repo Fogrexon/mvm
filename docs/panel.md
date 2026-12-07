@@ -1,5 +1,7 @@
 # mvm panel
 
+English | [日本語](ja/panel.md) | [简体中文](zh-CN/panel.md)
+
 A single-page, dark "mission control" web UI for `mvm`, served by a tiny
 stdlib-only Python process that also proxies the REST API **and injects the
 bearer token server-side**. The browser never receives the token.

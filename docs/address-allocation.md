@@ -1,5 +1,7 @@
 # Address allocation
 
+English | [日本語](ja/address-allocation.md) | [简体中文](zh-CN/address-allocation.md)
+
 By default `mvm create` lets the container take a **DHCP** lease. That is fine
 for a handful of guests but has two failure modes at scale:
 

@@ -1,5 +1,7 @@
 # Networking and exposure
 
+English | [日本語](ja/networking.md) | [简体中文](zh-CN/networking.md)
+
 Every instance gets a bridged interface on `network.bridge` (`vmbr0`) and an
 address (DHCP, `--ip`, or the static pool). instances talk to each other over that
 bridge; mvm adds names on top of it, and one operator-controlled way out:

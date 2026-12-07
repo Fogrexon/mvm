@@ -1,5 +1,7 @@
 # Agent tokens
 
+English | [日本語](ja/agent-tokens.md) | [简体中文](zh-CN/agent-tokens.md)
+
 mvm has one **admin** token (`/etc/mvm/token`). It can do anything, so it must
 never be copied into a container: an agent running untrusted code there could
 destroy every instance, lease GPUs and delete volumes.

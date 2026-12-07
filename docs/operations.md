@@ -1,5 +1,7 @@
 # Operations
 
+English | [日本語](ja/operations.md) | [简体中文](zh-CN/operations.md)
+
 ```sh
 sudo systemctl status mvm-api
 sudo systemctl restart mvm-api

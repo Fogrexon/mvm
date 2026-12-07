@@ -1,12 +1,14 @@
 # Access model
 
+English | [日本語](ja/access.md) | [简体中文](zh-CN/access.md)
+
 Who may do what, and how they prove it:
 
 | Caller | Transport | Credential | Rights |
 | --- | --- | --- | --- |
 | root, or a user in `/etc/mvm/operators` (or `api.socket_groups`) on the host | `/run/mvm/mvm.sock` | none - the kernel reports the uid (`SO_PEERCRED`) | operator (everything) |
 | a script / the web panel / a remote mvm | TCP `api.host:api.port` | admin token (`/etc/mvm/token`, root 0600) | operator |
-| an agent inside a guest | TCP `api.agent_host:api.port` | scoped agent token | what the token allows ([Agent tokens](docs/agent-tokens.md)) |
+| an agent inside a guest | TCP `api.agent_host:api.port` | scoped agent token | what the token allows ([Agent tokens](agent-tokens.md)) |
 
 There is nothing to join and nothing to log out of. `deploy.sh` records the
 user who ran it; after that:

@@ -1,9 +1,11 @@
 # REST API
 
+English | [日本語](ja/rest-api.md) | [简体中文](zh-CN/rest-api.md)
+
 `mvm-api.service` runs `mvm api serve` as root on `127.0.0.1:8787` and on the
 operator socket `/run/mvm/mvm.sock`. Over TCP every endpoint requires
 `Authorization: Bearer <token>`; over the socket the caller's uid is the
-credential (see [Access model](docs/access.md)).
+credential (see [Access model](access.md)).
 Responses are JSON; errors use a non-200 status and `{"error": "..."}`.
 
 | Method | Path | Purpose |
