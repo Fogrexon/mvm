@@ -20,8 +20,9 @@ api:
   # Extra address the API listens on so guests can reach it (the host's bridge
   # IP). Leave empty to serve loopback only.
   agent_host: ''
-  # `mvm expose` publishes a pod port on agent_host (pod-to-pod only) and picks
-  # the listening port from this range.
+  # `mvm expose` picks its listening port from this range.  The address it
+  # listens on is chosen per exposure (`mvm expose add ... --bind ADDR`), not
+  # taken from agent_host.
   expose:
     range: [17000, 17999]
   # Agent access inside guests: scoped token + the mvm CLI, written in on
@@ -31,7 +32,15 @@ api:
   # token of a pod the operator created.
   agent_actions: [inspect, exec, start, stop, restart, logs]
   # User in the guest that owns the credential; empty = first regular user.
+  # Also the default user for /spawn (native-tool attach) when none is given.
   agent_user: ''
+  # Native-tool attach (mvm/attach.py): `mvm guest-socket enable POD` bind-mounts
+  # <guest_socket_dir>/<POD>/ into POD at /var/lib/mvm-api; only POD's own tokens are
+  # accepted on that socket.  Persistent storage on purpose: a container whose
+  # mount source is missing does not start.
+  guest_socket_dir: /var/lib/mvm/guest-sockets
+  # Largest file POST /v1/instances/<name>/fs reads in one go (bytes).
+  fs_max_read_bytes: 8388608
   agent_token_path: /etc/mvm/agent-token
   agent_env_path: /etc/mvm/agent.env
   # A pod spawned by a token inherits that token's rights (clamped, never more,
@@ -105,6 +114,14 @@ gpu:
   # Allow a per-instance `--gpu-mode shared` even when mode is exclusive.
   # false pins every lease to exclusive.
   allow_shared: true
+  # VRAM reservations (--gpu-mem / `mvm gpu mem`): the reservations of a GPU's
+  # shared holders may not add up to more than its memory. Capacity is
+  # measured (nvidia-smi, amdgpu sysfs) unless a vendor sets `vram: 16G`.
+  # require_reservation: true refuses a shared lease without one.
+  require_reservation: false
+  # Measure VRAM per instance for `mvm gpu list` / `mvm gpu usage`.
+  usage: true
+  usage_timeout: 5
   device_mode: '0666'
   vendors:
     nvidia:
@@ -122,6 +139,7 @@ gpu:
       model_sources:
       - /proc/driver/nvidia/gpus/*/information
       pci_vendor: 10de
+      # vram: 16G           # override the measured capacity
     amd:
       id: amd-igpu0
       candidates:
@@ -132,6 +150,9 @@ gpu:
       model_sources:
       - /sys/class/drm/card*/device/product_name
       pci_vendor: '1002'
+      # unified: an APU's GPU memory is VRAM + GTT (system RAM); use vram for
+      # a discrete card.
+      memory: unified
 profiles:
   lightweight:
     description: Small always-on services
@@ -167,6 +188,7 @@ profiles:
     swap_mb: 1024
     disk_gb: 40
     gpu: true
+    # gpu_mem: 6G          # default VRAM reservation (--gpu-mem overrides)
     unprivileged: true
     features: nesting=1,keyctl=1
   xl:

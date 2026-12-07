@@ -113,6 +113,7 @@ def build_create_body(name: str, kwargs: dict[str, Any]) -> dict[str, Any]:
         "template": options.get("template"),
         "gpu": gpu_id or None,
         "gpu_mode": options.get("gpu_mode"),
+        "gpu_mem": options.get("gpu_mem"),
         "cores": options.get("cores"),
         "memory": options.get("memory"),
         "ip": options.get("ip"),
@@ -315,8 +316,8 @@ class ApiBackend:
     def nodes(self) -> dict[str, Any]:
         return self._request("GET", "/v1/nodes", timeout=60)
 
-    def gpus(self) -> dict[str, Any]:
-        return self._request("GET", "/v1/gpus")
+    def gpus(self, measure: bool = True) -> dict[str, Any]:
+        return self._request("GET", "/v1/gpus" + ("" if measure else "?usage=0"))
 
     def profiles(self) -> list[dict[str, Any]]:
         return self._request("GET", "/v1/profiles")["profiles"]
@@ -484,6 +485,22 @@ class ApiBackend:
             "POST", f"/v1/instances/{instance}/gpu-mode", {"mode": mode}, timeout=300
         )
 
+    def gpu_set_mem(self, instance: str, mem: str) -> dict[str, Any]:
+        return self._request(
+            "POST", f"/v1/instances/{instance}/gpu-mem", {"mem": mem}, timeout=300
+        )
+
+    def gpu_attach(self, instance: str, gpu: str | None = None,
+                   mode: str | None = None, mem: str | None = None) -> dict[str, Any]:
+        body = {key: value for key, value in
+                (("gpu", gpu), ("mode", mode), ("mem", mem)) if value}
+        return self._request("POST", f"/v1/instances/{instance}/gpu", body,
+                             timeout=300)
+
+    def gpu_detach(self, instance: str) -> dict[str, Any]:
+        return self._request("DELETE", f"/v1/instances/{instance}/gpu",
+                             timeout=300)
+
     # -- built-in templates ----------------------------------------------
     def templates_list(self) -> dict[str, Any]:
         return self._request("GET", "/v1/templates", timeout=120)
@@ -497,7 +514,7 @@ class ApiBackend:
             timeout=3600,
         )
 
-    # -- pod-to-pod names and internal ports ---------------------------
+    # -- pod-to-pod names and published ports --------------------------
     def names(self) -> dict[str, Any]:
         return self._request("GET", "/v1/names")
 
@@ -510,15 +527,25 @@ class ApiBackend:
         return self._request("GET", "/v1/exposures")["exposures"]
 
     def exposure_add(self, name: str, instance: str, guest_port: int,
-                     listen_port: int | None = None) -> dict[str, Any]:
+                     bind: str, listen_port: int | None = None) -> dict[str, Any]:
         body: dict[str, Any] = {"name": name, "instance": instance,
-                               "guest_port": int(guest_port)}
+                               "guest_port": int(guest_port), "bind": bind}
         if listen_port:
             body["listen_port"] = int(listen_port)
         return self._request("POST", "/v1/exposures", body, timeout=120)
 
     def exposure_remove(self, name: str) -> dict[str, Any]:
         return self._request("DELETE", f"/v1/exposures/{name}")
+
+    def guest_sockets(self) -> dict[str, Any]:
+        return self._request("GET", "/v1/guest-sockets")
+
+    def guest_socket_enable(self, instance: str, restart: bool = False) -> dict[str, Any]:
+        return self._request("POST", f"/v1/instances/{instance}/guest-socket",
+                             {"restart": bool(restart)}, timeout=300)
+
+    def guest_socket_disable(self, instance: str) -> dict[str, Any]:
+        return self._request("DELETE", f"/v1/instances/{instance}/guest-socket")
 
     def token_list(self) -> list[dict[str, Any]]:
         return self._request("GET", "/v1/tokens")["tokens"]
@@ -542,8 +569,8 @@ class DirectBackend:
     def nodes(self) -> dict[str, Any]:
         return self.provisioner.nodes_overview()
 
-    def gpus(self) -> dict[str, Any]:
-        return self.provisioner.gpus()
+    def gpus(self, measure: bool = True) -> dict[str, Any]:
+        return self.provisioner.gpus(measure=measure)
 
     def profiles(self) -> list[dict[str, Any]]:
         return self.provisioner.profiles()
@@ -659,6 +686,16 @@ class DirectBackend:
     def gpu_set_mode(self, instance: str, mode: str) -> dict[str, Any]:
         return self.provisioner.set_gpu_mode(instance, mode)
 
+    def gpu_set_mem(self, instance: str, mem: str) -> dict[str, Any]:
+        return self.provisioner.set_gpu_mem(instance, mem)
+
+    def gpu_attach(self, instance: str, gpu: str | None = None,
+                   mode: str | None = None, mem: str | None = None) -> dict[str, Any]:
+        return self.provisioner.attach_gpu(instance, gpu, mode=mode, mem=mem)
+
+    def gpu_detach(self, instance: str) -> dict[str, Any]:
+        return self.provisioner.detach_gpu(instance)
+
     def names(self) -> dict[str, Any]:
         return {"entries": self.provisioner.guest_names()}
 
@@ -674,15 +711,20 @@ class DirectBackend:
         return self._exposures().list()
 
     def exposure_add(self, name: str, instance: str, guest_port: int,
-                     listen_port: int | None = None) -> dict[str, Any]:
+                     bind: str, listen_port: int | None = None) -> dict[str, Any]:
         # The listener belongs to mvm-api; direct mode has none to talk to.
         raise CliError(
-            "publishing an internal port needs the API (it owns the listener);"
+            "publishing a port needs the API (it owns the listener);"
             " start mvm-api, or use `mvm api serve` for a standalone instance"
         )
 
     def exposure_remove(self, name: str) -> dict[str, Any]:
         raise CliError("removing an exposure needs the API (see `mvm expose ls`)")
+
+    def _needs_api(self, *_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        raise CliError("guest sockets are served by mvm-api; start it first")
+
+    guest_sockets = guest_socket_enable = guest_socket_disable = _needs_api
 
     # -- operators -----------------------------------------------------
     def operators(self) -> dict[str, Any]:
@@ -872,12 +914,16 @@ def _print_plan(plan: dict[str, Any]) -> None:
             f"  GPU: {gpu_plan.get('lease_id') or gpu_plan['gpu_id']}"
             f" ({gpu_plan['vendor']} {gpu_plan['model']}) mode={plan.get('gpu_mode')}"
         )
+        if plan.get("gpu_mem_mb"):
+            capacity = plan.get("gpu_capacity_mb")
+            print(f"    VRAM reservation: {gpu_mod.format_mem(plan['gpu_mem_mb'])}"
+                  f" of {gpu_mod.format_mem(capacity) if capacity else 'unknown'}")
         for line in gpu_plan.get("allow_lines") or []:
             print(f"    lxc.cgroup2.devices.allow: {line}")
         for line in gpu_plan.get("mount_entries") or []:
             print(f"    lxc.mount.entry: {line}")
-        for warning in gpu_plan.get("warnings") or []:
-            print(f"    warning: {warning}")
+    for warning in plan.get("warnings") or []:
+        print(f"  warning: {warning}")
     for volume in plan.get("volumes") or []:
         print(
             f"  volume: {volume['volume']} -> {volume['mount_path']}"
@@ -965,6 +1011,7 @@ def cmd_create(cfg: dict[str, Any], args: argparse.Namespace) -> int:
         dry_run=args.dry_run,
         volumes=volumes,
         gpu_mode=getattr(args, "gpu_mode", None),
+        gpu_mem=getattr(args, "gpu_mem", None),
     )
     if args.output == "json":
         _emit_json(result)
@@ -977,7 +1024,12 @@ def cmd_create(cfg: dict[str, Any], args: argparse.Namespace) -> int:
             f" state={'running' if result['start'] else 'stopped'}"
         )
         if result.get("gpu_id"):
-            print(f"  gpu: {result['gpu_id']} ({result.get('gpu_mode')})")
+            mem = result.get("gpu_mem_mb")
+            print(f"  gpu: {result['gpu_id']} ({result.get('gpu_mode')}"
+                  + (f", {gpu_mod.format_mem(mem)} VRAM reserved" if mem else "")
+                  + ")")
+        for warning in result.get("warnings") or []:
+            print(f"  warning: {warning}", file=sys.stderr)
         for volume in result.get("volumes") or []:
             print(f"  volume: {volume['volume']} -> {volume['mount_path']}")
         _warn_agent(result)
@@ -1027,6 +1079,7 @@ def cmd_inspect(cfg: dict[str, Any], args: argparse.Namespace) -> int:
             ("tags", inst.get("tags")),
             ("gpu_id", inst.get("gpu_id") or "-"),
             ("gpu_mode", inst.get("gpu_mode") or "-"),
+            ("gpu_mem", gpu_mod.format_mem(inst.get("gpu_mem_mb") or None)),
             ("gpu_lease", data.get("gpu_lease") or "-"),
             ("volumes", data.get("volumes") or []),
             ("hostname", config.get("hostname")),
@@ -1178,6 +1231,8 @@ def cmd_gpu_list(cfg: dict[str, Any], args: argparse.Namespace) -> int:
                 "devices": gpu["device_count"],
                 "lease": ", ".join(str(row.get("instance")) for row in holders) or "-",
                 "mode": ", ".join(sorted(m for m in modes if m)) or gpu.get("mode", "-"),
+                "vram": _vram_cell(gpu),
+                "reserved": _reserved_cell(gpu),
                 "available": "yes" if gpu.get("available") else "no",
             }
         )
@@ -1195,9 +1250,155 @@ def cmd_gpu_list(cfg: dict[str, Any], args: argparse.Namespace) -> int:
             ("devices", "DEVS"),
             ("lease", "LEASED_TO"),
             ("mode", "MODE"),
+            ("vram", "VRAM_USED"),
+            ("reserved", "RESERVED"),
             ("available", "AVAILABLE"),
         ],
     )
+    _print_usage_notes(data.get("gpus") or [])
+    return 0
+
+
+def _vram_cell(gpu: dict[str, Any]) -> str:
+    """``5.7G/15.9G`` from the live probe, ``?`` when it failed."""
+    usage = gpu.get("usage")
+    if not usage:
+        return "-"
+    if usage.get("error"):
+        return "?"
+    total = usage.get("total_mb") or gpu.get("capacity_mb")
+    return f"{gpu_mod.format_mem(usage.get('used_mb'))}/{gpu_mod.format_mem(total)}"
+
+
+def _reserved_cell(gpu: dict[str, Any]) -> str:
+    reserved = int(gpu.get("reserved_mb") or 0)
+    capacity = gpu.get("capacity_mb")
+    if not reserved:
+        return "-"
+    return f"{gpu_mod.format_mem(reserved)}/{gpu_mod.format_mem(capacity)}"
+
+
+def _print_usage_notes(gpus: list[dict[str, Any]]) -> None:
+    """One line per finding a reader should act on (over budget, probe errors)."""
+    for gpu in gpus:
+        usage = gpu.get("usage") or {}
+        label = gpu.get("lease_id") or gpu.get("id")
+        if usage.get("error"):
+            print(f"note: {label}: VRAM usage unavailable: {usage['error']}")
+        for row in gpu.get("leases") or []:
+            if row.get("status") == "over":
+                print(f"warning: {label}: {row['instance']} uses"
+                      f" {gpu_mod.format_mem(row.get('used_mb'))} but reserved"
+                      f" {gpu_mod.format_mem(row.get('mem_mb'))}")
+        for row in usage.get("unleased") or []:
+            print(f"warning: {label}: {row['instance']} uses"
+                  f" {gpu_mod.format_mem(row.get('used_mb'))} without holding a lease")
+
+
+def cmd_gpu_usage(cfg: dict[str, Any], args: argparse.Namespace) -> int:
+    """Per-instance VRAM: reservation next to what is measured right now."""
+    backend = get_backend(cfg)
+    data = backend.gpus()
+    gpus = data.get("gpus") or []
+    if args.output == "json":
+        _emit_json({"gpus": [
+            {key: gpu.get(key) for key in (
+                "lease_id", "model", "capacity_mb", "capacity_source",
+                "reserved_mb", "reservable_mb", "usage", "leases")}
+            for gpu in gpus
+        ]})
+        return 0
+    rows: list[dict[str, Any]] = []
+    for gpu in gpus:
+        usage = gpu.get("usage") or {}
+        label = str(gpu.get("lease_id") or gpu.get("id"))
+        for row in gpu.get("leases") or []:
+            rows.append({
+                "gpu": label,
+                "instance": row.get("instance"),
+                "mode": row.get("mode"),
+                "reserved": gpu_mod.format_mem(row.get("mem_mb") or None),
+                "used": gpu_mod.format_mem(row.get("used_mb")),
+                "status": row.get("status") or "-",
+            })
+        for row in usage.get("unleased") or []:
+            rows.append({"gpu": label, "instance": row["instance"], "mode": "-",
+                         "reserved": "-", "used": gpu_mod.format_mem(row["used_mb"]),
+                         "status": "no-lease"})
+        for key, who in (("unmanaged_mb", "(not mvm)"), ("host_mb", "(host)")):
+            if usage.get(key):
+                rows.append({"gpu": label, "instance": who, "mode": "-",
+                             "reserved": "-", "used": gpu_mod.format_mem(usage[key]),
+                             "status": "-"})
+    for gpu in gpus:
+        usage = gpu.get("usage") or {}
+        capacity = gpu.get("capacity_mb")
+        util = usage.get("util_pct")
+        print(
+            f"{gpu.get('lease_id') or gpu.get('id')}: {gpu.get('model')}"
+            f"  used {gpu_mod.format_mem(usage.get('used_mb'))}"
+            f" / {gpu_mod.format_mem(capacity)}"
+            f"  reserved {gpu_mod.format_mem(gpu.get('reserved_mb') or 0)}"
+            f"  free to reserve {gpu_mod.format_mem(gpu.get('reservable_mb'))}"
+            + (f"  util {util}%" if util is not None else "")
+            + (f"  [{usage['source']}]" if usage.get("source") else "")
+        )
+    _emit_table(rows, [
+        ("gpu", "GPU"),
+        ("instance", "INSTANCE"),
+        ("mode", "MODE"),
+        ("reserved", "RESERVED"),
+        ("used", "USED"),
+        ("status", "STATUS"),
+    ])
+    _print_usage_notes(gpus)
+    return 0
+
+
+def cmd_gpu_mem(cfg: dict[str, Any], args: argparse.Namespace) -> int:
+    """Set (or with 0, drop) one instance's VRAM reservation."""
+    backend = get_backend(cfg)
+    result = backend.gpu_set_mem(args.instance, args.size)
+    if args.output == "json":
+        _emit_json(result)
+        return 0
+    mem = int(result.get("mem_mb") or 0)
+    print(
+        f"{result['instance']}: GPU {result.get('gpu_id') or '-'} VRAM reservation = "
+        + (gpu_mod.format_mem(mem) if mem else "none")
+        + ("" if result.get("leased") else " (applies at the next start)")
+    )
+    return 0
+
+
+def cmd_gpu_attach(cfg: dict[str, Any], args: argparse.Namespace) -> int:
+    """Attach a GPU to a stopped instance (refused while it is running)."""
+    backend = get_backend(cfg)
+    result = backend.gpu_attach(args.instance, args.gpu, args.lease_mode,
+                                args.gpu_mem)
+    if args.output == "json":
+        _emit_json(result)
+        return 0
+    mem = int(result.get("mem_mb") or 0)
+    print(f"{result['instance']}: attached GPU {result['gpu_id']}"
+          f" ({result.get('vendor')} {result.get('model')}) mode={result['mode']}"
+          + (f", {gpu_mod.format_mem(mem)} VRAM reserved" if mem else ""))
+    print(f"  devices: {', '.join(result.get('dev_keys') or []) or '-'}"
+          " (the lease is taken at the next start)")
+    for warning in result.get("warnings") or []:
+        print(f"warning: {warning}", file=sys.stderr)
+    return 0
+
+
+def cmd_gpu_detach(cfg: dict[str, Any], args: argparse.Namespace) -> int:
+    """Detach the GPU from a stopped instance (refused while it is running)."""
+    backend = get_backend(cfg)
+    result = backend.gpu_detach(args.instance)
+    if args.output == "json":
+        _emit_json(result)
+        return 0
+    print(f"{result['instance']}: detached GPU {result.get('gpu_id') or '-'}"
+          f" (removed {', '.join(result.get('removed') or []) or 'no devices'})")
     return 0
 
 
@@ -1686,13 +1887,13 @@ def cmd_dns(cfg: dict[str, Any], args: argparse.Namespace) -> int:
 
 
 def cmd_expose(cfg: dict[str, Any], args: argparse.Namespace) -> int:
-    """Publish an instance port on the bridge (instance-to-instance only)."""
+    """Publish an instance port on a host address the operator names."""
     backend = get_backend(cfg)
     action = args.expose_action or "ls"
     if action == "add":
         result = backend.exposure_add(
             getattr(args, "name", None) or f"{args.instance}-{args.guest_port}",
-            args.instance, args.guest_port,
+            args.instance, args.guest_port, args.bind,
             listen_port=getattr(args, "as_port", None),
         )
         if args.output == "json":
@@ -1700,8 +1901,8 @@ def cmd_expose(cfg: dict[str, Any], args: argparse.Namespace) -> int:
         else:
             print(f"published {result['name']}: {result['url']} ->"
                   f" {result['instance']}:{result['guest_port']}")
-            print("  reachable from other instances on the bridge"
-                  " (not from outside)")
+            print("  who can reach it is decided by the host network:"
+                  " mvm adds no firewall rule")
         return 0
     if action in {"rm", "remove"}:
         result = backend.exposure_remove(args.name)
@@ -1713,7 +1914,7 @@ def cmd_expose(cfg: dict[str, Any], args: argparse.Namespace) -> int:
         _emit_json(rows)
         return 0
     if not rows:
-        print("(no published internal ports)")
+        print("(no published ports)")
         return 0
     _emit_table(
         [
@@ -1729,6 +1930,43 @@ def cmd_expose(cfg: dict[str, Any], args: argparse.Namespace) -> int:
         [("name", "NAME"), ("url", "PUBLISHED-AT"), ("target", "ROUTES-TO"),
          ("guest", "GUEST-IP"), ("listening", "LISTENING")],
     )
+    return 0
+
+
+def cmd_guest_socket(cfg: dict[str, Any], args: argparse.Namespace) -> int:
+    """Give an instance its own API socket (native-tool attach, mvm/attach.py)."""
+    backend = get_backend(cfg)
+    action = args.socket_action or "ls"
+    if action == "enable":
+        result = backend.guest_socket_enable(args.instance, restart=args.restart)
+        if args.output == "json":
+            _emit_json(result)
+            return 0
+        print(f"{result['instance']}: {result['guest_socket']} (host {result['host_dir']},"
+              f" {result['mp']})")
+        if result.get("pending_restart"):
+            print("  the mount takes effect after the instance restarts"
+                  f" (mvm restart {result['instance']}, or rerun with --restart)")
+        elif result.get("restarted"):
+            print("  restarted; the socket is live in the guest")
+        return 0
+    if action == "disable":
+        result = backend.guest_socket_disable(args.instance)
+        print(f"{result['instance']}: guest socket disabled"
+              + (" (mount goes away on the next restart)" if result.get("pending_restart") else ""))
+        return 0
+    result = backend.guest_sockets()
+    if args.output == "json":
+        _emit_json(result)
+        return 0
+    serving = set(result.get("serving") or [])
+    rows = [{"instance": name, "serving": "yes" if name in serving else "no"}
+            for name in result.get("enabled") or []]
+    if not rows:
+        print("(no guest sockets)")
+        return 0
+    _emit_table(rows, [("instance", "INSTANCE"), ("serving", "SERVING")])
+    print(f"in the guest: {result.get('mount')}/api.sock")
     return 0
 
 
@@ -1806,14 +2044,16 @@ def build_parser() -> argparse.ArgumentParser:
             "  mvm create dev1 --profile standard --volume data:/workspace\n"
             "  mvm create dev1 --profile gpu --gpu nvidia-gpu0 --dry-run\n"
             "  mvm create gpu2 --profile gpu --gpu amd-igpu0 --gpu-mode shared\n"
+            "  mvm create llm1 --profile gpu --gpu-mode shared --gpu-mem 6G\n"
+            "  mvm gpu usage            # VRAM per instance, reserved vs used\n"
             "  mvm list\n"
             "  mvm enter 301            # mvm instance name or VMID\n"
             "  mvm exec my-container -- hostname\n"
             "  mvm volume create data && mvm volume attach data dev1\n"
             "  mvm dns sync             # name -> address in every instance's"
             " /etc/hosts\n"
-            "  mvm expose add dev1 8080 # publish an instance port on the bridge"
-            " (internal)\n"
+            "  mvm expose add dev1 8080 --bind 127.0.0.1"
+            " # publish on the host only\n"
             "  mvm operator add alice   # let a local user run mvm without sudo\n"
             "  mvm reconcile --fix\n"
         ),
@@ -1850,6 +2090,11 @@ def build_parser() -> argparse.ArgumentParser:
     create.add_argument(
         "--gpu-mode", default=None, choices=["exclusive", "shared"],
         help="lease mode for --gpu (default: gpu.mode in the config)",
+    )
+    create.add_argument(
+        "--gpu-mem", default=None, metavar="SIZE",
+        help="VRAM to reserve on a shared GPU, e.g. 6G or 1536M (default: the"
+             " profile's gpu_mem)",
     )
     create.add_argument("--cores", type=int, default=None)
     create.add_argument("--memory", type=int, default=None, metavar="MB")
@@ -1925,6 +2170,34 @@ def build_parser() -> argparse.ArgumentParser:
     gpu_mode.add_argument("lease_mode", metavar="MODE",
                           choices=["shared", "exclusive"])
     gpu_mode.set_defaults(func=cmd_gpu_mode)
+    gpu_attach = gpu_sub.add_parser(
+        "attach", parents=[common],
+        help="attach a GPU to a stopped instance")
+    gpu_attach.add_argument("instance")
+    gpu_attach.add_argument("gpu", nargs="?", default=None, metavar="GPU",
+                            help="GPU id or node:id (default: first online"
+                                 " GPU on the instance's node)")
+    gpu_attach.add_argument("--gpu-mode", dest="lease_mode",
+                            choices=["shared", "exclusive"], default=None,
+                            help="lease mode (default: gpu.mode)")
+    gpu_attach.add_argument("--gpu-mem", default=None, metavar="SIZE",
+                            help="VRAM reservation, e.g. 6G")
+    gpu_attach.set_defaults(func=cmd_gpu_attach)
+    gpu_detach = gpu_sub.add_parser(
+        "detach", parents=[common],
+        help="detach the GPU from a stopped instance")
+    gpu_detach.add_argument("instance")
+    gpu_detach.set_defaults(func=cmd_gpu_detach)
+    gpu_usage = gpu_sub.add_parser(
+        "usage", parents=[common],
+        help="VRAM per instance: reserved vs measured right now")
+    gpu_usage.set_defaults(func=cmd_gpu_usage)
+    gpu_mem = gpu_sub.add_parser(
+        "mem", parents=[common],
+        help="set an instance's VRAM reservation (0 drops it)")
+    gpu_mem.add_argument("instance")
+    gpu_mem.add_argument("size", metavar="SIZE", help="e.g. 6G, 1536M, or 0")
+    gpu_mem.set_defaults(func=cmd_gpu_mem)
 
     volume = sub.add_parser("volume", help="persistent volume management")
     volume_sub = volume.add_subparsers(dest="volume_action", metavar="ACTION")
@@ -2076,15 +2349,19 @@ def build_parser() -> argparse.ArgumentParser:
     dns_sync.set_defaults(func=cmd_dns)
 
     expose = sub.add_parser(
-        "expose", help="publish an instance port on the bridge (instance-to-instance only)")
+        "expose", help="publish an instance port on a host address")
     expose_sub = expose.add_subparsers(dest="expose_action", metavar="ACTION")
     expose_ls = expose_sub.add_parser("ls", parents=[common], aliases=["list"],
-                                      help="published internal ports")
+                                      help="published ports")
     expose_ls.set_defaults(func=cmd_expose)
     expose_add = expose_sub.add_parser("add", parents=[common],
-                                       help="publish INSTANCE:PORT on the bridge")
+                                       help="publish INSTANCE:PORT on --bind ADDR")
     expose_add.add_argument("instance")
     expose_add.add_argument("guest_port", type=int)
+    expose_add.add_argument("--bind", required=True, metavar="ADDR",
+                            help="host address to listen on: 127.0.0.1 for the"
+                                 " host only, or an address on an outside"
+                                 " network to publish it there (never 0.0.0.0)")
     expose_add.add_argument("--as", dest="as_port", type=int, default=None,
                             metavar="PORT", help="port to listen on (default: auto)")
     expose_add.add_argument("--name", default=None,
@@ -2094,6 +2371,23 @@ def build_parser() -> argparse.ArgumentParser:
                                       help="stop publishing")
     expose_rm.add_argument("name")
     expose_rm.set_defaults(func=cmd_expose)
+
+    gsock = sub.add_parser(
+        "guest-socket", help="per-instance API socket for native-tool attach")
+    gsock_sub = gsock.add_subparsers(dest="socket_action", metavar="ACTION")
+    gsock_ls = gsock_sub.add_parser("ls", parents=[common], aliases=["list"],
+                                    help="instances with their own socket")
+    gsock_ls.set_defaults(func=cmd_guest_socket)
+    gsock_on = gsock_sub.add_parser("enable", parents=[common],
+                                    help="bind-mount an API socket into INSTANCE")
+    gsock_on.add_argument("instance")
+    gsock_on.add_argument("--restart", action="store_true",
+                          help="restart a running instance so the mount appears now")
+    gsock_on.set_defaults(func=cmd_guest_socket)
+    gsock_off = gsock_sub.add_parser("disable", parents=[common],
+                                     help="remove INSTANCE's socket mount")
+    gsock_off.add_argument("instance")
+    gsock_off.set_defaults(func=cmd_guest_socket)
 
     operations = sub.add_parser("operations", parents=[common],
                                 help="show the operations log")

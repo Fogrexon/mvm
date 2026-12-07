@@ -239,10 +239,10 @@ again (PVE cannot hot-remove a mountpoint). `--no-restart` refuses instead.
 ## 7. Networking: instance to instance, and one way out
 
 Every container gets a bridged address; containers reach each other directly
-over the bridge, which covers pipelines and internal APIs. mvm does not publish
-ports or proxy traffic - by design.
+over the bridge, which covers pipelines and internal APIs. mvm does not proxy
+traffic or touch firewall / NAT rules - by design.
 
-To expose something to another machine, run a **gateway container** (Caddy,
+To reach something from another machine, run a **gateway container** (Caddy,
 nginx, Traefik) that terminates TLS and forwards to guest addresses, and let
 that gateway own the outward-facing address. Only the gateway is reachable from
 outside, so certificates and access control live in one place:
@@ -250,30 +250,35 @@ outside, so certificates and access control live in one place:
 ```yaml
 # gateway instance's Caddyfile, inside the container
 app.example.com {
-    reverse_proxy 192.0.2.31:8080
+    reverse_proxy dsh-cast.mvm:8080
 }
 api.example.com {
-    reverse_proxy 192.0.2.32:3000
+    reverse_proxy dsh-llm.mvm:3000
 }
 ```
 
-Inside the cluster, mvm can do the bookkeeping for you:
+mvm does the bookkeeping for you:
 
 ```bash
 mvm dns sync                        # write name -> address into every instance's /etc/hosts
 mvm dns ls                          # dsh-cast -> 10.0.0.32
-mvm expose add dsh-cast 7861        # stable bridge address for one instance port
+mvm expose add dsh-cast 7861 --bind 127.0.0.1   # stable host address for one instance port
 mvm expose ls
 ```
 
 `mvm dns sync` runs automatically on create/start and from `reconcile --fix`.
-`mvm expose` binds the bridge interface only (instance-to-instance); pubishing to another
-machine is the gateway's job.
+
+`mvm expose` opens a listener on the host address you pass to `--bind`, which is
+required: `127.0.0.1` keeps it on the host (a proxy or an SSH tunnel in front),
+a host address on an outside network publishes it there. `0.0.0.0` is refused.
+mvm adds **no** firewall rule, so how far that listener reaches is your host's
+own network and firewall configuration; publishing to another machine is still
+best done by the gateway.
 
 Find the current address of a instance with `mvm inspect <name> -o json` (field
 `guest_ip`), or `mvm exec <name> -- hostname -I`. When a instance is recreated with a
-new address, update the gateway config and reload it - nothing on the host has
-to change.
+new address, the names in the gateway's config resolve again after the next
+`mvm dns sync`, so nothing in the gateway config has to change.
 
 ## 8. Web panel (optional but recommended)
 

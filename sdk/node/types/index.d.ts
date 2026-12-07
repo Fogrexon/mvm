@@ -86,7 +86,8 @@ export declare class InstancesResource {
   get(name: string): Promise<Instance>;
   create(name: string, profile?: string, options?: {
     template?: string; volumes?: Array<VolumeAttachment | string | Json>;
-    gpu?: string | boolean; gpu_mode?: string; ip?: string; onboot?: boolean;
+    gpu?: string | boolean; gpu_mode?: string; gpu_mem?: string | number;
+    ip?: string; onboot?: boolean;
     tags?: string[]; cores?: number; memory?: number; start?: boolean; dry_run?: boolean;
   }): Promise<Instance>;
   start(name: string, options?: { retry?: boolean | null }): Promise<Json>;
@@ -102,6 +103,13 @@ export declare class InstancesResource {
   destroy(name: string, options?: { force?: boolean; dry_run?: boolean; dryRun?: boolean }): Promise<Json>;
   agent(name: string): Promise<Json>;
   gpu_mode(name: string, mode: string): Promise<Json>;
+  /** VRAM reservation: "6G", MiB as a number, or 0 to drop it. */
+  gpu_mem(name: string, mem: string | number): Promise<Json>;
+  /** Attach a GPU to a stopped instance; refused while it runs. */
+  gpu_attach(name: string, gpu?: string | null,
+    options?: { mode?: 'shared' | 'exclusive'; mem?: string | number }): Promise<Json>;
+  /** Detach the GPU from a stopped instance; refused while it runs. */
+  gpu_detach(name: string): Promise<Json>;
 }
 export declare class VolumesResource {
   list(): Promise<Volume[]>;
@@ -123,8 +131,8 @@ export declare class TokensResource {
 }
 export declare class ExposesResource {
   list(): Promise<Exposure[]>;
-  create(name: string, instance: string, port: number,
-    options?: { listen_port?: number }): Promise<Exposure>;
+  create(name: string, instance: string, port: number, bind: string,
+    options?: { listen_port?: number; listenPort?: number }): Promise<Exposure>;
   remove(name: string): Promise<Json>;
 }
 export declare class OperationsResource {
@@ -134,7 +142,7 @@ export declare class NamesResource {
   list(): Promise<Json>; sync(name?: string | null): Promise<Json>;
 }
 export declare class NodesResource { list(): Promise<Json>; }
-export declare class GpusResource { list(): Promise<Json>; }
+export declare class GpusResource { list(options?: { usage?: boolean }): Promise<Json>; }
 export declare class ProfilesResource { list(): Promise<Json>; }
 export declare class IpPoolResource { report(): Promise<Json>; }
 export declare class TemplatesResource {
@@ -176,7 +184,7 @@ export declare class MvmClient {
   logs(guest: string, options?: { lines?: number }): Promise<Json>;
   /** Always throws MvmUnsupportedError: the console needs the unix socket. */
   console(): never;
-  reconcile(options?: { fix?: boolean }): Promise<Json>;
+  reconcile(options?: { fix?: boolean; prune?: boolean }): Promise<Json>;
   request(method: string, path: string, options?: RequestOptions): Promise<unknown>;
 }
 

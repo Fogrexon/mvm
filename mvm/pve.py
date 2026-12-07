@@ -76,6 +76,35 @@ PVESM = _resolve("pvesm", ["/usr/sbin/pvesm", "/usr/bin/pvesm"])
 PVESH = _resolve("pvesh", ["/usr/bin/pvesh", "/usr/sbin/pvesh"])
 PVE_VERSION = _resolve("pveversion", ["/usr/bin/pveversion", "/usr/sbin/pveversion"])
 JOURNALCTL = _resolve("journalctl", ["/usr/bin/journalctl", "/bin/journalctl"])
+LXC_ATTACH = _resolve("lxc-attach", ["/usr/bin/lxc-attach", "/usr/sbin/lxc-attach"])
+_SYSTEM_PCT = PCT
+
+#: Variables ``pct exec`` deletes before attaching (PVE's rust SSL probe sets
+#: them for the host; inside a guest they point at the wrong CA store).
+_PCT_CLEARED_ENV = ("SSL_CERT_FILE", "SSL_CERT_DIR")
+
+
+def guest_exec_argv(vmid: int, command: Sequence[str]) -> list[str]:
+    """argv that runs *command* in local container *vmid*, like ``pct exec``.
+
+    ``pct exec`` only loads the config, checks the guest is running and then
+    execs ``lxc-attach -n <vmid> --keep-env -- ...``; its Perl/PVE start-up
+    alone costs ~0.35 s per call, while ``lxc-attach`` takes ~10 ms.  Calling
+    ``lxc-attach`` directly keeps the same semantics (environment kept, the
+    two SSL variables dropped).  Falls back to ``pct exec`` when lxc-attach is
+    not installed, or when ``PCT`` was replaced (tests point it at a stub).
+    """
+    parts = [str(part) for part in command]
+    if PCT != _SYSTEM_PCT or not os.path.isfile(LXC_ATTACH):
+        return [PCT, "exec", str(int(vmid)), "--", *parts]
+    argv = [LXC_ATTACH, "-n", str(int(vmid)), "--keep-env", "--", *parts]
+    unset = [name for name in _PCT_CLEARED_ENV if name in os.environ]
+    if unset:
+        prefix = ["env"]
+        for name in unset:
+            prefix += ["-u", name]
+        argv = prefix + argv
+    return argv
 
 
 def shell_join(argv: Sequence[str]) -> str:
@@ -634,6 +663,12 @@ class Pve:
         self.invalidate()
         return out
 
+    def pending_keys(self, node: str, vmid: int) -> list[str]:
+        """Config keys with a change PVE could not apply live (needs a restart)."""
+        rows = self.pvesh_get(f"/nodes/{node}/lxc/{int(vmid)}/pending") or []
+        return [str(row.get("key")) for row in rows
+                if isinstance(row, dict) and ("pending" in row or row.get("delete"))]
+
     def snapshot(self, node: str, vmid: int, snapname: str) -> str:
         if self.is_local(node):
             return self.run([PCT, "snapshot", str(int(vmid)), snapname]).stdout
@@ -655,7 +690,7 @@ class Pve:
     def exec(self, node: str, vmid: int, command: Sequence[str], *,
              timeout: int = 120, stdin: bytes | None = None) -> dict[str, Any]:
         self._require_local(node, "pct exec")
-        argv = [PCT, "exec", str(int(vmid)), "--", *[str(part) for part in command]]
+        argv = guest_exec_argv(vmid, command)
         if stdin is None:
             # 0.7.1 behaviour, byte-for-byte: keep the existing text path.
             proc = self.run(argv, check=False, timeout=timeout)
@@ -666,6 +701,16 @@ class Pve:
             returncode = raw.returncode
             stdout = _decode_output(raw.stdout)
             stderr = _decode_output(raw.stderr)
+        if (returncode != 0 and argv[0] != PCT and not stdout
+                and "Failed to get init pid" in (stderr or "")):
+            # Keep pct's wording/status for a stopped or missing guest instead
+            # of lxc-attach's internal "Connection refused" trace.
+            if os.path.exists(f"/etc/pve/lxc/{int(vmid)}.conf"):
+                stderr = f"container '{int(vmid)}' not running!\n"
+            else:
+                stderr = (f"Configuration file 'nodes/{node}/lxc/{int(vmid)}.conf'"
+                          " does not exist\n")
+            returncode = 255
         return {
             "vmid": int(vmid),
             "node": node,
@@ -727,7 +772,12 @@ class Pve:
             groups: dict[tuple[Any, ...], list[str]] = {}
             for row in rows:
                 name = str(row["storage"])
-                config = self.pvesh_get(f"/storage/{name}")
+                try:
+                    config = self.pvesh_get(f"/storage/{name}")
+                except PveError:
+                    # Only used to fold aliases; an unreadable definition must
+                    # not make the whole node look storage-less to placement.
+                    config = None
                 row["path"] = (str(config.get("path") or "")
                                if isinstance(config, dict) else "")
                 if not isinstance(config, dict) or not config.get("path"):
@@ -764,13 +814,15 @@ class Pve:
         return None
 
     def node_pci(self, node: str) -> list[dict[str, Any]]:
-        """PCI devices of a node (used for remote GPU presence detection)."""
+        """PCI devices of a node (used for remote GPU presence detection).
+
+        A node whose inventory cannot be read raises: "no PCI devices" and "the
+        node did not answer" are different facts, and GPU placement must not
+        read the second as the first.
+        """
 
         def fetch() -> list[dict[str, Any]]:
-            try:
-                data = self.pvesh_get(f"/nodes/{node}/hardware/pci")
-            except PveError:
-                return []
+            data = self.pvesh_get(f"/nodes/{node}/hardware/pci")
             return data if isinstance(data, list) else []
 
         return self._cached(f"pci:{node}", 10.0, fetch)

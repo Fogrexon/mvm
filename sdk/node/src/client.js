@@ -85,7 +85,13 @@ export class MvmClient {
     const required = versionTuple(minApiVersion);
     if (required.length) {
       const actual = versionTuple(info.version);
-      const older = required.some((part, index) => (actual[index] ?? -1) < part);
+      // Lexicographic, like Python's tuple comparison: 3.1.0 >= 0.9.0 even
+      // though 1 < 9 in the second place.
+      let older = false;
+      for (let index = 0; index < required.length; index += 1) {
+        const have = actual[index] ?? -1;
+        if (have !== required[index]) { older = have < required[index]; break; }
+      }
       if (older)
         throw new MvmVersionError(
           `mvm API ${info.version} is older than required ${minApiVersion}`,
@@ -118,7 +124,7 @@ export class MvmClient {
 
   reconcile(options = {}) {
     return this.request('POST', '/v1/reconcile', {
-      body: { fix: Boolean(options.fix) },
+      body: { fix: Boolean(options.fix), prune: Boolean(options.prune) },
     });
   }
 
@@ -152,13 +158,19 @@ export class MvmClient {
               }, timeoutMs)
           : await this._fetch(actualMethod, fullPath, raw, headers, timeoutMs);
       } catch (exc) {
-        if (exc instanceof MvmError && exc.status < 500) throw exc;
+        if (exc instanceof MvmError && !(exc instanceof MvmTransportError)) throw exc;
         if (attempt + 1 >= attempts) {
           if (exc instanceof MvmError) throw exc;
           throw new MvmTransportError(String(exc?.message ?? exc), {
             cause: exc, method: actualMethod, path: fullPath,
           });
         }
+        await sleep(100 * 2 ** attempt);
+        continue;
+      }
+      if (response.status >= 500 && attempt + 1 < attempts) {
+        // A retryable request (GET, start/stop, or retry: true) may meet a
+        // transient server error, e.g. a busy database.
         await sleep(100 * 2 ** attempt);
         continue;
       }

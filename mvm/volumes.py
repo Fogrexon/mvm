@@ -33,6 +33,7 @@ import shutil
 import subprocess
 from typing import Any
 
+from . import gpu as gpu_mod
 from .config import volumes_settings
 from .db import Database, DbError
 from .pve import Pve, PveError, shell_join
@@ -211,15 +212,26 @@ class Volumes:
                 "refusing to adopt a path outside the allowed roots"
                 f" ({', '.join(adopt_roots)}): {path}"
             )
+        if path in adopt_roots:
+            # The root holds every volume: adopting it would let one attachment
+            # reach all of them, and `volume rm --force` would wipe them all.
+            raise VolumeError(f"refusing to adopt a volumes root itself: {path}")
         if not os.path.isdir(path):
             raise VolumeError(f"not a directory: {path}")
         vol_name = validate_name(name or os.path.basename(path))
         if self.db.get_volume(vol_name):
             raise VolumeError(f"volume already exists in database: {vol_name}")
         for existing in self.db.list_volumes():
-            if os.path.realpath(existing["path"]) == path:
+            other = os.path.realpath(existing["path"])
+            if other == path:
                 raise VolumeError(
                     f"path already registered as volume '{existing['name']}'"
+                )
+            if self._under(path, other) or self._under(other, path):
+                # Nested volumes alias each other's data (and removing the
+                # outer one deletes the inner one).
+                raise VolumeError(
+                    f"{path} overlaps volume '{existing['name']}' ({other})"
                 )
         node = self.owner_node()
         self.db.insert_volume(name=vol_name, path=path, node=node)
@@ -311,7 +323,10 @@ class Volumes:
         path = volume["path"]
         removed_directory = False
         managed = self._managed(path)
-        if not keep_directory and managed and os.path.isdir(path):
+        # Never delete a root itself, even if an older release let it be adopted.
+        is_root = os.path.realpath(path) in {
+            os.path.realpath(r) for r in self._adopt_roots()}
+        if not keep_directory and managed and not is_root and os.path.isdir(path):
             if os.listdir(path) and not force:
                 raise VolumeError(
                     f"volume directory {path} is not empty; re-run with --force to delete data"
@@ -373,18 +388,20 @@ class Volumes:
         if not gpu_id:
             return None
         name = str(inst["name"])
-        lease = self.db.get_lease(gpu_id)
-        if lease is not None:
-            if str(lease.get("instance")) == name:
-                return gpu_id
-            raise VolumeError(
-                f"cannot restart {name}: GPU {gpu_id} is leased to"
-                f" {lease['instance']} (since {lease.get('acquired_at')});"
-                " stop or destroy that instance first"
-            )
+        if self.db.has_lease(gpu_id, name):
+            return gpu_id
+        # The instance gets back the lease it had, reservation included, under
+        # the same rules as Provisioner.start(): another exclusive holder, or a
+        # reservation that no longer fits, is a refusal.
+        mode = gpu_mod.lease_mode(self.cfg, inst.get("gpu_mode"))
+        mem_mb = int(inst.get("gpu_mem_mb") or 0)
         try:
-            self.db.acquire_lease(gpu_id, name, str(inst.get("gpu_mode") or "exclusive"))
-        except DbError as exc:
+            self.db.acquire_lease(
+                gpu_id, name, mode, mem_mb=mem_mb,
+                validate=gpu_mod.lease_validator(self.cfg, self.pve, gpu_id, name,
+                                                 mode, mem_mb),
+            )
+        except (DbError, gpu_mod.GpuError) as exc:
             raise VolumeError(f"cannot restart {name}: {exc}") from exc
         self.db.record_op(
             "gpu.lease.acquire", gpu_id, "ok", f"instance={name} (on auto-start)"

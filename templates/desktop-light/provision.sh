@@ -18,7 +18,8 @@ apt-get update -qq
 apt-get install -y --no-install-recommends \
     xvfb openbox x11vnc novnc websockify xdotool x11-apps imagemagick \
     fonts-noto-cjk chromium python3 python3-venv python3-pip \
-    openssh-server openssh-client rsync openssl curl ca-certificates
+    openssh-server openssh-client rsync openssl curl ca-certificates \
+    xclip
 
 say "preparing /etc/mvm-desktop"
 mkdir -p /etc/mvm-desktop

@@ -1,6 +1,6 @@
 # mvm — managed virtual environment control plane
 
-`mvm` (v3.0.0) manages unprivileged LXC containers across a Proxmox VE cluster.
+`mvm` (v4.0.0) manages unprivileged LXC containers across a Proxmox VE cluster.
 
 An **instance** is an LXC container owned and tracked by mvm. Commands name the
 instance directly; `mvm exec`, `mvm enter` and `mvm logs` also accept a VMID when
@@ -13,9 +13,10 @@ It also gives you a keyless way into the containers it manages with
 `mvm enter` / `mvm exec` (no sshd, no guest keys).
 On a node, operators use the CLI over a unix socket: **no `sudo`, no group and no
 shared secret** ([Access model](#access-model)). instances find each other by name
-(`mvm dns`, a managed `/etc/hosts` block) and a instance port can be published on the
-bridge for the other instances (`mvm expose`) — both **cluster-internal only**: mvm
-publishes nothing to the outside world, a gateway instance does that
+(`mvm dns`, a managed `/etc/hosts` block). An operator can publish an instance
+port on a host address of their choosing (`mvm expose --bind`) — mvm opens no
+firewall or NAT rule itself, so how far that reaches is the host network's
+decision, and a gateway instance is the way out of the host
 ([Networking](#networking-and-exposure)). It also ships a **graphical web
 panel** (`mvm panel`, boat.dev-style mission control).
 
@@ -55,7 +56,7 @@ config files.
     ├── volumes.py            persistent volumes, move/restart semantics
     ├── provision.py          placement, lifecycle, guest resolution
     ├── dns.py                instance names: the managed /etc/hosts block
-    ├── expose.py             internal port publishing (bridge -> instance)
+    ├── expose.py             port publishing (host address -> instance)
     ├── reconcile.py          cluster-wide DB ↔ Proxmox drift report and --fix
     ├── api.py                REST API (TCP + operator unix socket)
     ├── panel.py              web panel server (static + token-injecting proxy)
@@ -130,7 +131,7 @@ with mvm.Database.open(cfg["db_path"]) as db:   # ~/.local/share/mvm/mvm.db
 Pin a revision if you want reproducibility:
 
 ```bash
-pip install "git+https://github.com/Fogrexon/mvm.git@v3.0.0"
+pip install "git+https://github.com/Fogrexon/mvm.git@v4.0.0"
 ```
 
 Anything that actually mutates the cluster still has to run on a node (it shells
@@ -203,10 +204,11 @@ whether placement will use it.
 
 ```sql
 instances(name PK, vmid UNIQUE, profile, template, gpu_id, gpu_mode,
-          created_at, state, tags, node)
+          gpu_mem_mb, created_at, state, tags, node)
 volumes(name PK, path, created_at, node)
 volume_attachments(volume, instance, mount_path, PRIMARY KEY(volume, instance))
-gpu_leases(gpu_id PK, instance, mode, acquired_at)
+gpu_leases(gpu_id, instance, mode, acquired_at, mem_mb,
+           PRIMARY KEY(gpu_id, instance))
 operations(id PK, ts, action, target, result, detail)
 ```
 
@@ -250,10 +252,11 @@ of removed features are dropped. GPU lease ids are `<node>:<gpu-id>` (e.g.
    for `exclusive` while shared holders exist is refused. `create --no-start`
    does not park a GPU either.
 
-9. **Nothing is exposed outside the cluster.** `mvm expose` binds the bridge
-   address (`api.agent_host`) only, never `0.0.0.0`, and mvm never edits
-   firewall or NAT rules. Publishing to another machine is a gateway instance's job;
-   instances reach each other over the bridge
+9. **mvm opens no port by accident.** `mvm expose` needs an explicit
+   `--bind` address (never `0.0.0.0`), and mvm never edits firewall or NAT
+   rules. Whether that address is reachable from outside the host is the host
+   network's own configuration. Publishing to another machine is a gateway
+   instance's job; instances reach each other by name
    ([Networking](#networking-and-exposure)).
 
 ### PVE 9 device passthrough note
@@ -304,12 +307,17 @@ important ones:
 | `gpu.mode` | `exclusive` | default lease mode: `exclusive` or `shared` |
 | `api.expose.range` | `17000-17999` | port range for `mvm expose` |
 | `gpu.allow_shared` | `true` | allow `--gpu-mode shared` even when `gpu.mode` is exclusive |
+| `gpu.require_reservation` | `false` | refuse a shared lease without `--gpu-mem` |
+| `gpu.usage` / `gpu.usage_timeout` | `true` / `5` | measure VRAM per instance (`nvidia-smi`, amdgpu fdinfo) |
+| `gpu.vendors.*.vram` | measured | VRAM capacity reservations may add up to (e.g. `16G`) |
+| `gpu.vendors.amd.memory` | `unified` | `unified` (APU: VRAM + GTT) or `vram` (discrete card) |
 | `gpu.device_mode` | `0666` | device node mode inside the container |
 | `gpu.vendors.*.candidates` / `globs` | — | local inventory sources (stat'ed) |
 
 Profiles (`profiles:`): `lightweight` 2c/2G, `standard` 4c/8G, `heavy` 8c/24G,
 `gpu` 8c/24G + 1 GPU, `xl` 16c/48G. Each defines `cores`, `memory_mb`,
-`swap_mb`, `disk_gb`, `gpu`, `unprivileged`, `features`, `description`.
+`swap_mb`, `disk_gb`, `gpu`, `unprivileged`, `features`, `description`, and
+optionally `gpu_mem` (default VRAM reservation, e.g. `6G`).
 
 ### Token
 
@@ -393,12 +401,16 @@ Responses are JSON; errors use a non-200 status and `{"error": "..."}`.
 | --- | --- | --- |
 | GET | `/v1/health` | service, nodes, PVE reachability, DB counts |
 | GET | `/v1/nodes` | per-node capacity, guests, GPUs, storages (with `aliases` for the same Proxmox storage), placement flag |
-| GET | `/v1/gpus` | GPU inventory (per node) + leases |
+| GET | `/v1/gpus` | GPU inventory (per node) + leases, VRAM capacity / reservations / live use (`?usage=0` skips the probe) |
 | GET | `/v1/profiles` | resource profiles |
 | POST | `/v1/exec` | exec in any guest (`{"guest":"301","command":["hostname"]}`) |
 | POST | `/v1/logs` | guest journal (`{"guest":"301","lines":200}`) |
 | POST | `/v1/console` | interactive console - **unix socket only** (terminal fds via `SCM_RIGHTS`) |
 | POST | `/v1/instances/{name}/agent` | (re)install the in-guest CLI |
+| POST | `/v1/instances/{name}/gpu-mode` | switch the GPU lease mode (`{"mode":"shared"}`) |
+| POST | `/v1/instances/{name}/gpu-mem` | set the VRAM reservation (`{"mem":"6G"}`, `0` drops it) |
+| POST | `/v1/instances/{name}/gpu` | attach a GPU to a stopped instance (`{"gpu":"nvidia-gpu0","mode":"shared","mem":"6G"}`, all optional) |
+| DELETE | `/v1/instances/{name}/gpu` | detach the GPU from a stopped instance |
 | POST | `/v1/tokens` | issue a token (`"install": true` writes it into the running guest) |
 | GET | `/v1/operators` | who may use the operator socket |
 | POST | `/v1/operators` | add an operator (`{"user": "alice"}`) |
@@ -421,8 +433,8 @@ Responses are JSON; errors use a non-200 status and `{"error": "..."}`.
 | POST | `/v1/templates/build` | bake a builtin (`{"name":...,"source":{"kind":"builtin","template":"desktop-light"}}`; operator or `templates` action) |
 | GET | `/v1/names` | instance name -> address (the `/etc/hosts` block) |
 | POST | `/v1/names/sync` | rewrite the block (`{"name": "..."}` for one guest) |
-| GET | `/v1/exposures` | published internal ports |
-| POST | `/v1/exposures` | publish (`{"name","instance","guest_port","listen_port"?}`) |
+| GET | `/v1/exposures` | published ports |
+| POST | `/v1/exposures` | publish (`{"name","instance","guest_port","bind","listen_port"?}`; operator only) |
 | DELETE | `/v1/exposures/{name}` | stop publishing |
 | POST | `/v1/reconcile` | drift report (`{"fix": true}` for fixes); the response adds `ok` and `errors` when a follow-up action fails |
 | GET | `/v1/operations?limit=N` | operations log |
@@ -501,6 +513,11 @@ mvm create dev1 --profile standard
 mvm create gpu1 --profile gpu --gpu nvidia-gpu0
 mvm create gpu2 --profile gpu --gpu amd-igpu0 --gpu-mode shared   # share one GPU
 mvm gpu mode gpu1 shared     # switch an existing instance, no restart
+mvm create llm1 --profile gpu --gpu-mode shared --gpu-mem 6G   # reserve VRAM
+mvm gpu usage                 # VRAM per instance: reserved vs used now
+mvm gpu mem llm1 8G           # change the reservation
+mvm stop dev1 && mvm gpu attach dev1 nvidia-gpu0 --gpu-mem 6G   # only while stopped
+mvm gpu detach dev1           # likewise refused while dev1 is running
 mvm create dev2 --profile lightweight --dry-run   # placement + argv, no changes
 mvm inspect dev1
 mvm start dev1
@@ -526,8 +543,8 @@ mvm volume rm data --force
 
 mvm dns ls                               # instance name -> address
 mvm dns sync                             # rewrite the managed /etc/hosts block
-mvm expose add dsh-cast 7861             # publish on the bridge (instance-to-instance only)
-mvm expose add dsh-llm 8080 --as 18080
+mvm expose add dsh-cast 7861 --bind 127.0.0.1        # host only
+mvm expose add dsh-llm 8080 --bind 10.0.0.9 --as 18080
 mvm expose ls                            # PUBLISHED-AT -> ROUTES-TO, guest ip
 mvm expose rm dsh-cast-7861
 
@@ -568,7 +585,7 @@ Options below are the long form; `--help` on any action shows the same list.
 
 | Command | Options |
 | --- | --- |
-| `create NAME` | `--profile`, `--volume NAME:PATH` (repeatable), `--gpu ID`, `--gpu-mode {exclusive,shared}`, `--cores`, `--memory MB`, `--ip CIDR`, `--tags`, `--template`, `--onboot`, `--no-start`, `--dry-run` |
+| `create NAME` | `--profile`, `--volume NAME:PATH` (repeatable), `--gpu ID`, `--gpu-mode {exclusive,shared}`, `--gpu-mem SIZE`, `--cores`, `--memory MB`, `--ip CIDR`, `--tags`, `--template`, `--onboot`, `--no-start`, `--dry-run` |
 | `ls` / `list` / `instances` | — |
 | `inspect NAME` | — |
 | `start` / `stop` / `restart NAME` | — |
@@ -579,6 +596,10 @@ Options below are the long form; `--help` on any action shows the same list.
 | `nodes` / `ip pool` / `profile list` | — |
 | `gpu list` | — (shows every holder: `LEASED_TO` is a list) |
 | `gpu mode INSTANCE {shared,exclusive}` | switch one instance's lease mode |
+| `gpu usage` | — (VRAM per instance: reservation, measured use, `over` / `unreserved`) |
+| `gpu mem INSTANCE SIZE` | set the VRAM reservation (`6G`, `1536M`, `0` drops it) |
+| `gpu attach INSTANCE [GPU]` | `--gpu-mode {shared,exclusive}`, `--gpu-mem SIZE` (stopped instance only; the lease is taken at start) |
+| `gpu detach INSTANCE` | — (stopped instance only; other passthrough devices stay) |
 | `volume create NAME` | — |
 | `volume adopt PATH` | `--name` |
 | `volume attach NAME [INSTANCE]` | `--path`, `--shared`, `--no-restart` |
@@ -590,7 +611,7 @@ Options below are the long form; `--help` on any action shows the same list.
 | `token issue NAME` | `--actions`, `--target`, `--ttl`, `--spawn-profile`, `--spawn-gpu`, `--spawn-volume`, `--spawn-template REF`, `--max-children`, `--note`, `--install` |
 | `operator ls` / `add USER` / `rm USER` | — |
 | `dns ls` / `dns sync [INSTANCE]` | — |
-| `expose add INSTANCE PORT` | `--as PORT`, `--name LABEL` |
+| `expose add INSTANCE PORT` | `--bind ADDR` (required), `--as PORT`, `--name LABEL` |
 | `expose ls` / `expose rm NAME` | — |
 | `template ls` | — (name/path/size_bytes in the cache) |
 | `template build --builtin NAME` | `--name FILE.tar.zst` (default `mvm-NAME.tar.zst`); runs on the API host, no sudo for the caller |
@@ -636,7 +657,45 @@ mvm gpu mode cast1 exclusive  # refused while llm1 still shares it
   `create` would be refused - pass `--gpu-mode shared` (or set the default).
 - mvm does not schedule around the contention inside the GPU: two inference
   servers on one iGPU simply share VRAM/queueing. Use `shared` only where that
-  is acceptable (an iGPU with a small model, or a GPU with MPS/MIG).
+  is acceptable (an iGPU with a small model, or a GPU with MPS/MIG). VRAM
+  reservations (below) keep the *sizes* honest, not the compute time.
+
+#### VRAM reservations and usage
+
+A shared lease can reserve VRAM, and mvm measures what each instance really
+holds:
+
+```bash
+mvm create llm1 --profile gpu --gpu nvidia-gpu0 --gpu-mode shared --gpu-mem 10G
+mvm create img1 --profile gpu --gpu nvidia-gpu0 --gpu-mode shared --gpu-mem 8G
+# -> refused: 16G GPU, 10G reserved, 8G would overcommit it (free: 6G)
+mvm gpu usage
+# fogrex-pve:nvidia-gpu0: ...  used 5.7G / 15.9G  reserved 10G  free to reserve 5.9G
+# GPU                     INSTANCE  MODE    RESERVED  USED  STATUS
+# fogrex-pve:nvidia-gpu0  llm1      shared  10G       5.7G  ok
+mvm gpu mem llm1 6G          # shrink (or grow, if it still fits)
+```
+
+- **Reservations are bookkeeping.** The reservations of a GPU's shared holders
+  may not add up to more than its memory: `create`, `start` and `gpu mem` are
+  refused when they would. Nothing inside the GPU enforces the number - a
+  process can still allocate past it - so `mvm gpu list` / `gpu usage` flag an
+  instance that does (`over`). Tell the workload its budget too (e.g. vLLM
+  `--gpu-memory-utilization`, PyTorch `set_per_process_memory_fraction`).
+- An exclusive lease owns the whole GPU; its `--gpu-mem` is only remembered
+  for a later switch to shared. A shared lease without a reservation is not
+  counted (`unreserved`); `gpu.require_reservation: true` refuses it.
+- The reservation lives on the instance: `stop` releases the lease, `start`
+  re-takes it with the same size (refused if the GPU filled up meanwhile).
+- **Capacity** is measured (`nvidia-smi` memory.total; amdgpu
+  `mem_info_vram_total`, plus GTT for `memory: unified` APUs) unless
+  `gpu.vendors.<vendor>.vram` sets it. A GPU on another node needs `vram` in
+  the config; without a capacity a reservation is recorded but not checked.
+- **Usage** is per process, attributed to an instance through its cgroup
+  (`/lxc/<vmid>/`): `nvidia-smi --query-compute-apps` (CUDA processes; a
+  graphics-only client counts in the board total only) or amdgpu `fdinfo`
+  (needs root, as the API runs). Memory used by the host or by containers mvm
+  does not own is listed separately. `gpu.usage: false` turns the probe off.
 - The devices are attached at container start, so a mode switch on a running
   instance is a bookkeeping change - both instances already have `/dev/kfd` etc.
 
@@ -724,7 +783,7 @@ mvm-remote DELETE /v1/instances/agent-t1
 | `volumes`: create/adopt/attach/detach/remove host volumes | attaching to a volume's target it does not own |
 | `templates`: build a builtin LXC template server-side (`mvm template build`) - node root | custom provision scripts; deleting cached templates (host admin only) |
 | `tokens`: mint/revoke tokens **for instances it owns**, clamped to its own rights | minting for an instance it does not own, or granting more than it holds |
-| `expose`: publish a port for **its own** instance (instance-to-instance) | publishing another instance's port |
+| — | publishing a port (`mvm expose` is operator-only: it opens a host address) |
 | read-only `nodes` / `gpus` / `profiles` / `guests` / `operations` / read-only `reconcile` | |
 | `--spawn-gpu` when `api.spawn.allow_gpu` is on | a GPU without the grant, or with the config gate off |
 | `--spawn-volume NAME` for names in `api.spawn.allowed_volumes` | any other volume, and any volume not granted to the token |
@@ -980,7 +1039,7 @@ answering on the LAN, and it persists the address on the instance so
 
 Every instance gets a bridged interface on `network.bridge` (`vmbr0`) and an
 address (DHCP, `--ip`, or the static pool). instances talk to each other over that
-bridge; mvm adds two conveniences on top of it, both **inside** the cluster:
+bridge; mvm adds names on top of it, and one operator-controlled way out:
 
 ### Names (`/etc/hosts`)
 
@@ -1028,33 +1087,39 @@ client ──terminal fds (SCM_RIGHTS) over the operator socket──► mvm-api
   console.
 - `mvm enter --dry-run` only resolves the guest and prints the `pct enter` argv.
 
-### Internal ports (`mvm expose`)
+### Published ports (`mvm expose`)
 
-A instance that serves something gets a stable address on the host's bridge
-interface; the listener re-resolves the guest address for every connection, so a
-recreated instance keeps its published port:
+An operator gives an instance port a stable address on the host; the listener
+re-resolves the guest address for every connection, so a recreated instance keeps
+its published port:
 
 ```bash
-mvm expose add dsh-cast 7861              # -> 10.0.0.9:17861 (auto from the range)
-mvm expose add dsh-llm  8080 --as 18080   # pick the port yourself
-mvm expose ls                             # PUBLISHED-AT -> ROUTES-TO, guest ip
+mvm expose add dsh-cast 7861 --bind 127.0.0.1               # -> 127.0.0.1:17000
+mvm expose add dsh-llm  8080 --bind 10.0.0.9 --as 18080     # pick the port yourself
+mvm expose ls                                               # PUBLISHED-AT -> ROUTES-TO, guest ip
 mvm expose rm dsh-cast-7861
 ```
 
-- The listener binds `api.agent_host` (the bridge IP) only - never `0.0.0.0` -
-  so it is reachable from instances, not from outside. For traffic leaving the
-  cluster use a gateway instance.
+- `--bind` is required and names who may reach the listener: `127.0.0.1` for a
+  proxy on the host, or a host address on an outside network to publish it
+  there. There is no default, and `0.0.0.0` (and any IPv6 address) is refused.
+- **mvm adds no firewall or NAT rule.** An exposure only opens a socket on the
+  host; whether other machines can reach it is decided by the host's own
+  network and firewall. For traffic leaving the host, put a gateway instance in
+  front.
+- Instances do not need an exposure to reach each other: `dsh-cast:7861` through
+  the managed `/etc/hosts` block works directly.
 - Ports are allocated from `api.expose.range` (default `17000-17999`).
 - Exposures are stored in the database and restored when `mvm-api` starts;
   `mvm destroy` removes an instance's exposures.
-- An agent token needs the `expose` action and may only publish its own
-  instances.
+- Operator only. An agent token cannot publish a port: choosing which host
+  address to open is a decision about the host's network, not the instance.
 
 Typical layout:
 
 ```
 instance-a ──► dsh-cast:7861          (names, direct)
-instance-b ──► 10.0.0.9:17861         (mvm expose, stable across instance recreation)
+host proxy ──► 127.0.0.1:17000        (mvm expose, stable across instance recreation)
 outside ──► gateway instance (Caddy) ──► instance addresses   (the only public thing)
 ```
 

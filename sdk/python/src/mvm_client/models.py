@@ -21,6 +21,12 @@ T = TypeVar("T")
 def _build(cls: type[T], data: dict[str, Any]) -> T:
     known = {item.name for item in fields(cls)} - {"extra"}
     values = {name: data.get(name) for name in known}
+    # Fields whose API name differs (e.g. Instance.gpu <- gpu_id): fill them
+    # from the API key when the SDK name itself is absent.  The API key also
+    # stays in ``extra``, so nothing is hidden.
+    for name, api_key in getattr(cls, "_ALIASES", {}).items():
+        if data.get(name) is None and api_key in data:
+            values[name] = data[api_key]
     values["extra"] = {key: value for key, value in data.items() if key not in known}
     return cls(**values)  # type: ignore[call-arg]
 
@@ -76,6 +82,8 @@ class Instance(Model):
     created: str | None = None
     extra: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
 
+    _ALIASES = {"gpu": "gpu_id", "created": "created_at"}
+
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ExecResult(Model):
@@ -120,6 +128,8 @@ class Volume(Model):
     instances: Any = None
     extra: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
 
+    _ALIASES = {"host_path": "path", "instances": "attached_to"}
+
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Node(Model):
@@ -150,6 +160,8 @@ class Profile(Model):
     disk: int | None = None
     extra: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
 
+    _ALIASES = {"memory": "memory_mb", "disk": "disk_gb"}
+
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Token(Model):
@@ -172,6 +184,8 @@ class Exposure(Model):
     listening: Any = None
     extra: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
 
+    _ALIASES = {"address": "listen_address"}
+
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Operation(Model):
@@ -182,6 +196,8 @@ class Operation(Model):
     status: str | None = None
     detail: str | None = None
     extra: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
+
+    _ALIASES = {"time": "ts", "status": "result"}
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

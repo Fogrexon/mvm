@@ -15,11 +15,16 @@ python3 "$REPO/scripts/gen-contract.py" --check
 echo "==> Python SDK conformance"
 python3 "$REPO/sdk/python/tests/conformance.py" "$REPO"
 
+echo "==> Python SDK unit tests"
+python3 -m unittest "$REPO/sdk/python/tests/test_resources.py"
+
 if command -v node >/dev/null 2>&1; then
     major=$(node -v | sed 's/^v//; s/\..*//')
     if [ "$major" -ge 20 ] 2>/dev/null; then
         echo "==> Node SDK conformance"
         node "$REPO/sdk/node/test/conformance.mjs" "$REPO"
+        echo "==> Node SDK unit tests"
+        node "$REPO/sdk/node/test/unit.mjs"
     else
         echo "==> Node SDK conformance skipped (Node $(node -v) < 20)"
     fi

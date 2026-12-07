@@ -1,11 +1,31 @@
 {
-  "name": "instances.get parses the instance shape",
-  "call": {"method": "instances.get", "args": ["pod"], "kwargs": {}},
-  "request": {"method": "GET", "path": "/v1/instances/pod"},
+  "name": "instances.get flattens the inspect shape and maps API field names",
+  "call": {
+    "method": "instances.get",
+    "args": [
+      "pod"
+    ],
+    "kwargs": {}
+  },
+  "request": {
+    "method": "GET",
+    "path": "/v1/instances/pod"
+  },
   "expect": {
     "status": 200,
-    "keys": ["name", "vmid", "state"],
-    "equals": {"name": "pod", "state": "running"},
-    "extra_equals": {"future_field": "keep-me"}
+    "keys": [
+      "name",
+      "vmid",
+      "state"
+    ],
+    "equals": {
+      "name": "pod",
+      "state": "running",
+      "vmid": 123,
+      "created": "2026-01-01T00:00:00Z"
+    },
+    "extra_equals": {
+      "future_field": "keep-me"
+    }
   }
 }

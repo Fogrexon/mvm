@@ -22,9 +22,10 @@ node they were placed on, and ``/v1/exec`` accepts any guest reference (mvm
 instance name, PVE hostname, or VMID).
 
 Pod-to-pod networking: ``/v1/names`` (name -> address, the managed
-``/etc/hosts`` block), ``/v1/names/sync`` and ``/v1/exposures`` (a listener on
-the bridge address that forwards into one pod).  Both are cluster-internal; the
-API never publishes anything to the outside world.
+``/etc/hosts`` block) and ``/v1/names/sync``.  ``/v1/exposures`` is the
+operator's way out: a listener on a host address they name that forwards into
+one instance.  mvm never edits firewall or NAT rules, so how far that listener
+reaches is the host network's decision.
 """
 
 from __future__ import annotations
@@ -56,6 +57,7 @@ from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse
 
 from . import __version__, agent as agent_mod, gpu as gpu_mod
+from . import attach as attach_mod
 from . import tokens as tokens_mod
 from .config import (
     ConfigError,
@@ -110,8 +112,10 @@ class Api:
         self.token_path = str(cfg["token_file"])
         self.token = ensure_token_file(self.token_path)
         self.socket = socket_settings(cfg)
-        # Internal port listeners live in this process (see mvm/expose.py).
+        # Exposure listeners live in this process (see mvm/expose.py).
         self._exposures: Exposures | None = None
+        #: Per-instance sockets (mvm/attach.py); set up by serve().
+        self.guest_sockets: attach_mod.GuestSockets | None = None
         self.router = Router()
         self._register_routes()
 
@@ -153,10 +157,36 @@ class Api:
             rf"/v1/instances/(?P<name>{_REF})/agent",
             self.instance_agent,
         )
+        # Native-tool attach (mvm/attach.py).  ``/spawn`` is an upgraded
+        # stream served by the handler itself; this entry only exists so the
+        # router and classify() know the route.
+        routes.add("POST", rf"/v1/instances/(?P<name>{_REF})/fs", self.instance_fs)
+        routes.add("POST", rf"/v1/instances/(?P<name>{_REF})/spawn",
+                   self.spawn_needs_upgrade)
+        routes.add("GET", r"/v1/guest-sockets", self.guest_sockets_list)
+        routes.add("POST", rf"/v1/instances/(?P<name>{_REF})/guest-socket",
+                   self.guest_socket_enable)
+        routes.add("DELETE", rf"/v1/instances/(?P<name>{_REF})/guest-socket",
+                   self.guest_socket_disable)
         routes.add(
             "POST",
             rf"/v1/instances/(?P<name>{_REF})/gpu-mode",
             self.instance_gpu_mode,
+        )
+        routes.add(
+            "POST",
+            rf"/v1/instances/(?P<name>{_REF})/gpu-mem",
+            self.instance_gpu_mem,
+        )
+        routes.add(
+            "POST",
+            rf"/v1/instances/(?P<name>{_REF})/gpu",
+            self.instance_gpu_attach,
+        )
+        routes.add(
+            "DELETE",
+            rf"/v1/instances/(?P<name>{_REF})/gpu",
+            self.instance_gpu_detach,
         )
         routes.add("POST", r"/v1/volumes", self.volume_create)
         routes.add("POST", r"/v1/volumes/adopt", self.volume_adopt)
@@ -242,31 +272,56 @@ class Api:
         return tokens_mod.Principal(admin=True, via="socket", uid=uid,
                                     user=account.pw_name)
 
+    def authenticate(
+        self, db: Database, *, method: str, path: str, params: dict[str, str],
+        body: dict[str, Any], bearer: str = "",
+        peer: tuple[int, int, int] | None = None, guest: str | None = None,
+    ) -> Any:
+        """Resolve and authorize the caller; raises TokenError.
+
+        ``guest`` is set when the request came in on an instance's own socket
+        (mvm/attach.py): only that instance's tokens are accepted there - not
+        the admin token, not another pod's token - so the socket is the
+        caller's identity and a leaked token is useless from anywhere else.
+        """
+        principal = self.peer_principal(peer) if guest is None else None
+        if principal is None:
+            admin_token = read_token_file(self.token_path) or self.token
+            principal = tokens_mod.resolve(db, self.cfg, bearer, admin_token)
+        if principal is None and peer is not None and not bearer:
+            raise tokens_mod.TokenError(
+                self.operator_reason(int(peer[1]), _account_name(int(peer[1]))),
+                status=403, code="unauthenticated",
+            )
+        if guest is not None:
+            if principal is None:
+                raise tokens_mod.TokenError("missing or invalid bearer token",
+                                            status=401, code="unauthenticated")
+            if principal.admin or principal.instance != guest:
+                raise tokens_mod.TokenError(
+                    f"this socket belongs to {guest}; only its own tokens are"
+                    " accepted here", status=403, code="wrong_socket")
+        # Default deny: the admin token passes, an agent token must carry the
+        # action for this route and own the instance it names.
+        tokens_mod.authorize(
+            principal, method=method, path=path, params=params, body=body,
+            db=db, cfg=self.cfg,
+        )
+        return principal
+
     def handle(
         self, method: str, path: str, query: dict[str, list[str]],
         body: dict[str, Any], bearer: str = "",
-        peer: tuple[int, int, int] | None = None,
+        peer: tuple[int, int, int] | None = None, guest: str | None = None,
     ) -> tuple[int, Any]:
         matched = self.router.match(method, path)
         if not matched:
             raise ApiError(404, f"no route for {method} {path}")
         func, params = matched
         with Database.open(str(self.cfg["db_path"])) as db:
-            principal = self.peer_principal(peer)
-            if principal is None:
-                admin_token = read_token_file(self.token_path) or self.token
-                principal = tokens_mod.resolve(db, self.cfg, bearer, admin_token)
-            if principal is None and peer is not None and not bearer:
-                raise tokens_mod.TokenError(
-                    self.operator_reason(int(peer[1]), _account_name(int(peer[1]))),
-                    status=403, code="unauthenticated",
-                )
-            # Default deny: the admin token passes, an agent token must carry the
-            # action for this route and own the instance it names.
-            tokens_mod.authorize(
-                principal, method=method, path=path, params=params, body=body,
-                db=db, cfg=self.cfg,
-            )
+            principal = self.authenticate(
+                db, method=method, path=path, params=params, body=body,
+                bearer=bearer, peer=peer, guest=guest)
             if method == "POST" and path == "/v1/instances":
                 tokens_mod.constrain_create(principal, body, db=db, cfg=self.cfg)
             if method == "POST" and path == "/v1/tokens":
@@ -296,6 +351,7 @@ class Api:
                 and not principal.admin
                 and isinstance(result, tuple)
                 and isinstance(result[1], dict)
+                and not result[1].get("dry_run")
             ):
                 created = result[1].get("name")
                 if created:
@@ -376,6 +432,7 @@ class Api:
             instance=instance,
             actions=body.get("actions"),
             targets=body.get("targets"),
+            exec_targets=body.get("exec_targets"),
             ttl=body.get("ttl"),
             spawn_profiles=body.get("spawn_profiles"),
             spawn_gpu=body.get("spawn_gpu") or False,
@@ -438,8 +495,13 @@ class Api:
     def nodes(self, *, provisioner: Provisioner, **_kwargs: Any) -> tuple[int, dict[str, Any]]:
         return 200, provisioner.nodes_overview()
 
-    def gpus(self, *, provisioner: Provisioner, **_kwargs: Any) -> tuple[int, dict[str, Any]]:
-        return 200, provisioner.gpus()
+    def gpus(
+        self, *, provisioner: Provisioner, query: dict[str, list[str]] | None = None,
+        **_kwargs: Any,
+    ) -> tuple[int, dict[str, Any]]:
+        # ?usage=0 skips the live VRAM probe (nvidia-smi / amdgpu fdinfo).
+        measure = self._bool(((query or {}).get("usage") or ["true"])[0], True)
+        return 200, provisioner.gpus(measure=measure)
 
     def profiles(self, *, provisioner: Provisioner, **_kwargs: Any) -> tuple[int, dict[str, Any]]:
         return 200, {"profiles": provisioner.profiles()}
@@ -606,6 +668,34 @@ class Api:
         mode = str(self._require(body, "mode"))
         return 200, provisioner.set_gpu_mode(params["name"], mode)
 
+    def instance_gpu_mem(
+        self, *, provisioner: Provisioner, params: dict[str, str],
+        body: dict[str, Any], **_kwargs: Any,
+    ) -> tuple[int, dict[str, Any]]:
+        """Set an instance's VRAM reservation: ``{"mem": "6G"}`` (0 drops it)."""
+        if "mem" not in body:
+            raise ApiError(400, "missing required field: mem")
+        return 200, provisioner.set_gpu_mem(params["name"], body.get("mem"))
+
+    def instance_gpu_attach(
+        self, *, provisioner: Provisioner, params: dict[str, str],
+        body: dict[str, Any], **_kwargs: Any,
+    ) -> tuple[int, dict[str, Any]]:
+        """Attach a GPU to a stopped instance.
+
+        ``{"gpu": "auto" | id | "node:id", "mode": "shared"|"exclusive",
+        "mem": "6G"}``, all optional.  Refused (400) while the instance is running.
+        """
+        return 200, provisioner.attach_gpu(
+            params["name"], body.get("gpu") or None,
+            mode=body.get("mode") or None, mem=body.get("mem"))
+
+    def instance_gpu_detach(
+        self, *, provisioner: Provisioner, params: dict[str, str], **_kwargs: Any,
+    ) -> tuple[int, dict[str, Any]]:
+        """Detach the GPU from a stopped instance (refused while it is running)."""
+        return 200, provisioner.detach_gpu(params["name"])
+
     def instance_agent(
         self, *, db: Database, pve: Pve, params: dict[str, str], **_kwargs: Any
     ) -> tuple[int, dict[str, Any]]:
@@ -685,6 +775,7 @@ class Api:
             dry_run=self._bool(body.get("dry_run"), False),
             created_by_token=int(getattr(principal, "token_id", 0) or 0),
             gpu_mode=body.get("gpu_mode"),
+            gpu_mem=body.get("gpu_mem"),
         )
         return 200, result
 
@@ -716,7 +807,12 @@ class Api:
     ) -> tuple[int, dict[str, Any]]:
         dry_run = self._bool((query.get("dry_run") or ["false"])[0], False)
         force = self._bool((query.get("force") or ["false"])[0], False)
-        return 200, provisioner.destroy(params["name"], dry_run=dry_run, force=force)
+        result = provisioner.destroy(params["name"], dry_run=dry_run, force=force)
+        if not dry_run and self._exposures is not None:
+            # destroy() dropped the instance's exposure rows; close their
+            # listeners too, or they keep the ports until mvm-api restarts.
+            result["exposures_closed"] = self._exposures.prune()
+        return 200, result
 
     def instance_power(
         self,
@@ -756,6 +852,164 @@ class Api:
             params["name"], argv, timeout=int(body.get("timeout", 120)),
             stdin=stdin,
         )
+
+    # -- native-tool attach (mvm/attach.py) ------------------------------
+    def attach_target(self, provisioner: Provisioner, pve: Pve, name: str) -> dict[str, Any]:
+        """The guest behind ``/fs`` and ``/spawn``: an mvm instance on this node."""
+        guest = provisioner.resolve_guest(name)
+        provisioner._require_instance(name, guest)
+        if not pve.is_local(guest["node"]):
+            raise ApiError(409, f"{name} runs on node {guest['node']}; attach works"
+                                f" on the node mvm-api runs on ({pve.local_node})")
+        return guest
+
+    def _attach_cfg(self) -> tuple[int, str]:
+        api_cfg = self.cfg.get("api") or {}
+        return (int(api_cfg.get("fs_max_read_bytes", 8 * 1024 * 1024)),
+                str(api_cfg.get("agent_user") or ""))
+
+    def instance_fs(
+        self,
+        *,
+        db: Database,
+        pve: Pve,
+        provisioner: Provisioner,
+        params: dict[str, str],
+        body: dict[str, Any],
+        principal: Any = None,
+        **_kwargs: Any,
+    ) -> tuple[int, dict[str, Any]]:
+        guest = self.attach_target(provisioner, pve, params["name"])
+        max_read, agent_user = self._attach_cfg()
+        op = str(body.get("op") or "")
+        try:
+            result = attach_mod.run_fs_op(guest["vmid"], body, max_read_bytes=max_read,
+                                          agent_user=agent_user)
+        except attach_mod.AttachError as exc:
+            raise ApiError(409, str(exc)) from exc
+        except attach_mod.FsError as exc:
+            return 422, {"error": exc.message, "code": exc.code}
+        if op in ("write", "writeBytes", "edit", "delete", "move", "mkdir"):
+            detail = f"op={op} path={body.get('path')}"
+            if op == "move":
+                detail += f" destination={body.get('destination')}"
+            if principal is not None:
+                detail += f" by={principal.actor()}"
+            db.record_op("guest.fs", str(guest["name"]), "ok", detail)
+        return 200, result
+
+    def spawn_needs_upgrade(self, **_kwargs: Any) -> tuple[int, dict[str, Any]]:
+        raise ApiError(426, "spawn is a stream: send 'Connection: Upgrade' and"
+                            " 'Upgrade: mvm-stream'")
+
+    def guest_sockets_list(self, **_kwargs: Any) -> tuple[int, dict[str, Any]]:
+        sockets = self.guest_sockets
+        if sockets is None:
+            return 200, {"enabled": [], "serving": [], "dir": "", "mount": attach_mod.GUEST_MOUNT}
+        return 200, {"enabled": sockets.enabled(), "serving": sorted(sockets.servers),
+                     "dir": sockets.root, "mount": attach_mod.GUEST_MOUNT}
+
+    def guest_socket_enable(
+        self,
+        *,
+        db: Database,
+        pve: Pve,
+        provisioner: Provisioner,
+        params: dict[str, str],
+        body: dict[str, Any],
+        **_kwargs: Any,
+    ) -> tuple[int, dict[str, Any]]:
+        """Give an instance its own API socket at GUEST_MOUNT/api.sock.
+
+        The bind mount is a container config change: on a running container it
+        only takes effect after a restart (``restart: true`` does it now).
+        """
+        name = params["name"]
+        sockets = self.guest_sockets
+        if sockets is None:
+            raise ApiError(503, "guest sockets are not running in this mvm-api")
+        inst = db.get_instance(name)
+        if inst is None:
+            raise ApiError(404, f"no such instance: {name}")
+        node = str(inst.get("node") or pve.local_node)
+        if not pve.is_local(node):
+            raise ApiError(409, f"{name} runs on node {node}; guest sockets are local")
+        vmid = int(inst["vmid"])
+        existed = os.path.isdir(sockets.path_for(name))
+        host_dir = sockets.prepare_dir(name)
+        option = f"{host_dir},mp={attach_mod.GUEST_MOUNT},backup=0"
+        conf = pve.config(node, vmid)
+        slot = None
+        for key, raw in conf.items():
+            if re.fullmatch(r"mp\d+", str(key)) and str(raw).split(",")[0] == host_dir:
+                slot = str(key)
+        changed = False
+        state = pve.status(node, vmid)
+        try:
+            if slot is None:
+                slot = next((f"mp{i}" for i in range(32) if f"mp{i}" not in conf), None)
+                if slot is None:
+                    raise ApiError(409, f"{name} has no free mount point (mp0..mp31)")
+                if state == "running":
+                    # PVE hotplugs a bind mount into a running container, but
+                    # only onto an existing directory.
+                    attach_mod.fs_call(vmid, {"op": "mkdir", "path": attach_mod.GUEST_MOUNT})
+                pve.set(node, vmid, [(f"--{slot}", option)])
+                changed = True
+            sockets.serve(name)
+        except (ApiError, PveError, OSError, attach_mod.AttachError, attach_mod.FsError):
+            if not existed:
+                sockets.stop(name)
+                shutil.rmtree(host_dir, ignore_errors=True)
+            raise
+        # Hotplugged mounts show up at once; anything left pending needs a restart.
+        pending = bool(changed and state == "running"
+                       and slot in pve.pending_keys(node, vmid))
+        restarted = False
+        if pending and self._bool(body.get("restart")):
+            provisioner.restart(name)
+            restarted = True
+        db.record_op("guest.socket", name, "ok",
+                     f"enable {slot} {option} changed={changed} restarted={restarted}")
+        return 200, {
+            "instance": name, "vmid": vmid, "mp": slot, "host_dir": host_dir,
+            "guest_socket": f"{attach_mod.GUEST_MOUNT}/{attach_mod.SOCKET_NAME}",
+            "changed": changed, "restarted": restarted,
+            "pending_restart": pending and not restarted,
+        }
+
+    def guest_socket_disable(
+        self,
+        *,
+        db: Database,
+        pve: Pve,
+        params: dict[str, str],
+        **_kwargs: Any,
+    ) -> tuple[int, dict[str, Any]]:
+        name = params["name"]
+        sockets = self.guest_sockets
+        if sockets is None:
+            raise ApiError(503, "guest sockets are not running in this mvm-api")
+        inst = db.get_instance(name)
+        removed = None
+        if inst is not None:
+            node = str(inst.get("node") or pve.local_node)
+            vmid = int(inst["vmid"])
+            host_dir = sockets.path_for(name)
+            for key, raw in pve.config(node, vmid).items():
+                if re.fullmatch(r"mp\d+", str(key)) and str(raw).split(",")[0] == host_dir:
+                    pve.set(node, vmid, [], delete=[str(key)])
+                    removed = str(key)
+        sockets.stop(name)
+        # Keep the directory while a running container still mounts it (its
+        # mount only goes away on restart); remove it otherwise.
+        still_mounted = removed is not None and inst is not None and \
+            pve.status(str(inst.get("node") or pve.local_node), int(inst["vmid"])) == "running"
+        if not still_mounted:
+            shutil.rmtree(sockets.path_for(name), ignore_errors=True)
+        db.record_op("guest.socket", name, "ok", f"disable mp={removed}")
+        return 200, {"instance": name, "removed_mp": removed,
+                     "pending_restart": still_mounted}
 
     def volume_create(
         self, *, volumes: Volumes, body: dict[str, Any], **_kwargs: Any
@@ -842,7 +1096,7 @@ class Api:
             body.get("name"), source.get("template"))
 
 
-    # -- pod-to-pod names and internal ports ---------------------------
+    # -- pod-to-pod names and published ports --------------------------
     def names_list(
         self, *, provisioner: Provisioner, **_kwargs: Any
     ) -> tuple[int, dict[str, Any]]:
@@ -889,6 +1143,7 @@ class Api:
         if listen_port is not None and not (1 <= listen_port <= 65535):
             raise ApiError(400, "listen_port must be 1-65535")
         return 200, registry.add(name, instance, guest_port,
+                                 bind=self._require(body, "bind"),
                                  listen_port=listen_port)
 
     def exposure_delete(
@@ -903,8 +1158,8 @@ class Api:
         fix = self._bool(body.get("fix"), False)
         report = reconciler.run(fix=fix)
         errors: list[dict[str, str]] = []
+        provisioner = Provisioner(self.cfg, db, pve)
         if fix:
-            provisioner = Provisioner(self.cfg, db, pve)
             # A failed follow-up action is a failure, not a note.  Keep the
             # per-action field for compatibility and report the error once.
             for label, action in (("names", provisioner.sync_names),
@@ -963,6 +1218,9 @@ def make_handler(api: Api) -> type[BaseHTTPRequestHandler]:
         # -- plumbing --------------------------------------------------
         def log_message(self, fmt: str, *args: Any) -> None:  # noqa: A003
             LOG.info("%s - %s", self.address_string(), fmt % args)
+
+        #: Instance whose own socket this request came in on (GuestHandler).
+        guest_name: str | None = None
 
         def _peer(self) -> tuple[int, int, int] | None:
             """Kernel-reported (pid, uid, gid) of the caller; None over TCP."""
@@ -1030,7 +1288,7 @@ def make_handler(api: Api) -> type[BaseHTTPRequestHandler]:
                 query = parse_qs(parsed.query)
                 body_cap = None
                 if method == "POST" and (path == "/v1/exec" or
-                                         re.fullmatch(r"/v1/instances/[^/]+/exec", path)):
+                                         re.fullmatch(r"/v1/instances/[^/]+/(exec|fs)", path)):
                     # max_stdin_bytes counts decoded bytes; base64 expands them
                     # by 4/3, plus a small margin for the JSON envelope.  The
                     # handler still checks the decoded length itself.
@@ -1042,8 +1300,14 @@ def make_handler(api: Api) -> type[BaseHTTPRequestHandler]:
                 if method == "POST" and path == "/v1/console" and peer is not None:
                     self._console(peer, body)
                     return
+                spawn = re.fullmatch(rf"/v1/instances/({_REF})/spawn", path)
+                if (method == "POST" and spawn and
+                        "upgrade" in self.headers.get("Connection", "").lower()):
+                    self._spawn(path, spawn.group(1), body, peer)
+                    return
                 status, payload = api.handle(method, path, query, body,
-                                             bearer=self._bearer(), peer=peer)
+                                             bearer=self._bearer(), peer=peer,
+                                             guest=self.guest_name)
                 self._send(status, payload)
             except tokens_mod.TokenError as exc:
                 self._send(exc.status, {"error": str(exc), "code": exc.code})
@@ -1069,6 +1333,53 @@ def make_handler(api: Api) -> type[BaseHTTPRequestHandler]:
                     self.path,
                     (time.time() - started) * 1000,
                 )
+
+        # -- native-tool spawn (upgraded stream, mvm/attach.py) ------------
+        def _spawn(self, path: str, name: str, body: dict[str, Any],
+                   peer: tuple[int, int, int] | None) -> None:
+            params = {"name": name}
+            with Database.open(str(api.cfg["db_path"])) as db:
+                principal = api.authenticate(
+                    db, method="POST", path=path, params=params, body=body,
+                    bearer=self._bearer(), peer=peer, guest=self.guest_name)
+                pve = Pve(timeout=180)
+                provisioner = Provisioner(api.cfg, db, pve)
+                guest = api.attach_target(provisioner, pve, name)
+            _max_read, agent_user = api._attach_cfg()
+            try:
+                spec = attach_mod.prepare_spawn(guest["vmid"], body, agent_user=agent_user)
+            except attach_mod.AttachError as exc:
+                raise ApiError(409, str(exc)) from exc
+            except attach_mod.FsError as exc:
+                raise ApiError(400, exc.message) from exc
+            label = f"{guest['name']}@{guest['node']}"
+            argv_text = shlex.join(spec["argv"])[:500]
+            LOG.info("spawn in %s as %s by %s: %s", label, spec["user"],
+                     principal.actor(), argv_text)
+            self.send_response(101)
+            self.send_header("Upgrade", "mvm-stream")
+            self.send_header("Connection", "Upgrade")
+            self.end_headers()
+            self.wfile.flush()
+            self.close_connection = True
+            conn = self.connection
+            conn.settimeout(None)
+
+            def finished(code: int) -> None:
+                try:
+                    with Database.open(str(api.cfg["db_path"])) as db:
+                        db.record_op("guest.spawn", label, "ok" if code == 0 else "failed",
+                                     f"vmid={guest['vmid']} rc={code} user={spec['user']}"
+                                     f" by={principal.actor()} argv={argv_text}")
+                except (DbError, OSError) as exc:
+                    LOG.warning("could not record spawn of %s: %s", label, exc)
+
+            session = attach_mod.SpawnSession(
+                conn, guest["vmid"], spec["argv"], uid=spec["uid"], gid=spec["gid"],
+                env=spec["env"], cwd=spec["cwd"], setsid=spec["setsid"],
+                pty=spec["pty"], cols=spec["cols"], rows=spec["rows"],
+                on_exit=finished)
+            session.run()
 
         # -- interactive console (unix socket only) ----------------------
         def _console(self, peer: tuple[int, int, int], body: dict[str, Any]) -> None:
@@ -1325,6 +1636,29 @@ def make_unix_handler(api: Api) -> type[BaseHTTPRequestHandler]:
     return UnixHandler
 
 
+def make_guest_handler(api: Api, name: str) -> type[BaseHTTPRequestHandler]:
+    """Handler for one instance's own socket (mvm/attach.py).
+
+    ``SO_PEERCRED`` is deliberately ignored: a guest process's uid is a mapped
+    host uid and must never be mistaken for a local operator.
+    """
+    base = make_handler(api)
+
+    class GuestHandler(base):  # type: ignore[valid-type,misc]
+        guest_name = name
+
+        def address_string(self) -> str:
+            return f"guest:{name}"
+
+    return GuestHandler
+
+
+def bind_guest_socket(api: Api, name: str, path: str) -> "UnixHTTPServer":
+    """Socket for one instance: 0666, since inside an unprivileged guest
+    every user maps to a host uid that is not ours; the token decides."""
+    return bind_unix_socket(path, make_guest_handler(api, name), group="", mode=0o666)
+
+
 class UnixHTTPServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     daemon_threads = True
     allow_reuse_address = False
@@ -1411,7 +1745,7 @@ def serve(cfg: dict[str, Any], *, host: str | None = None, port: int | None = No
     )
     extra_servers: list[Any] = []
 
-    # Internal port listeners belong to this process: restore them now.
+    # Exposure listeners belong to this process: restore them now.
     try:
         registry = Exposures(cfg, str(cfg["db_path"]), Pve(timeout=60))
         restored = registry.start_all()
@@ -1457,6 +1791,20 @@ def serve(cfg: dict[str, Any], *, host: str | None = None, port: int | None = No
             background(extra)
             LOG.info("mvm-api also listening on http://%s:%d for agent tokens",
                      agent_host, port)
+    # One socket per instance that has been given one (mvm/attach.py).
+    guest_dir = str(api_cfg.get("guest_socket_dir") or attach_mod.DEFAULT_SOCKET_DIR)
+    api.guest_sockets = attach_mod.GuestSockets(
+        guest_dir, lambda name, path: bind_guest_socket(api, name, path))
+    try:
+        with Database.open(str(cfg["db_path"])) as db:
+            known = {str(row["name"]) for row in db.list_instances()}
+        enabled = api.guest_sockets.enabled()
+        for orphan in sorted(set(enabled) - known):
+            LOG.warning("guest socket dir %s has no instance; not serving it",
+                        api.guest_sockets.path_for(orphan))
+        api.guest_sockets.serve_all(name for name in enabled if name in known)
+    except (DbError, OSError) as exc:
+        LOG.error("cannot start guest sockets: %s", exc)
     try:
         server.serve_forever(poll_interval=0.5)
     except KeyboardInterrupt:
@@ -1473,5 +1821,8 @@ def serve(cfg: dict[str, Any], *, host: str | None = None, port: int | None = No
                 pass
         if api._exposures is not None:
             api._exposures.stop_all()
+        if api.guest_sockets is not None:
+            for name in list(api.guest_sockets.servers):
+                api.guest_sockets.stop(name)
         server.server_close()
         LOG.info("mvm-api stopped")

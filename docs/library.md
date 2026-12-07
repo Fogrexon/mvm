@@ -122,7 +122,7 @@ with mvm.Database.open(cfg["db_path"]) as db:
 | `mvm.tokens` | scoped API tokens |
 | `mvm.reconcile` | drift detection between the DB and Proxmox |
 | `mvm.dns` | `Hosts`: the managed `/etc/hosts` block that names the instances |
-| `mvm.expose` | `Exposures`: bridge listeners that forward into a instance |
+| `mvm.expose` | `Exposures`: host listeners that forward into an instance |
 
 **Submodules are imported lazily.** `import mvm` is cheap and side-effect free;
 `mvm.volumes` (or any other) is imported on first attribute access, so you pay

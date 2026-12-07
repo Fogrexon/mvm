@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from ._base import Resource
+from ._base import Resource, seg
 
 
 class OperatorsResource(Resource):
@@ -24,4 +24,4 @@ class OperatorsResource(Resource):
 
     def remove(self, user: str) -> dict[str, Any]:
         """Remove ``user`` from the allowlist."""
-        return self._delete(f"/v1/operators/{user}")
+        return self._delete(f"/v1/operators/{seg(user)}")

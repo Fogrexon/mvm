@@ -21,6 +21,7 @@ sys.path.insert(0, REPO)
 from mvm import cli as cli_mod          # noqa: E402
 from mvm import provision as prov_mod   # noqa: E402
 from mvm.api import Api                 # noqa: E402
+from mvm.db import Database             # noqa: E402
 
 CHECKS = 0
 
@@ -55,7 +56,8 @@ class StubPve:
     local_node = "node1"
 
 
-prov = prov_mod.Provisioner(cfg, None, StubPve())
+db = Database.open(cfg["db_path"])
+prov = prov_mod.Provisioner(cfg, db, StubPve())
 prov.resolve_guest = lambda reference: {  # type: ignore[method-assign]
     "kind": "infra", "node": "node1", "vmid": 900,
     "name": "mvm-base", "instance": None, "state": "stopped",

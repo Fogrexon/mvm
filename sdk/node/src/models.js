@@ -11,6 +11,19 @@ export const FIELDS = {
   template: ['name', 'path', 'size_bytes'],
 };
 
+/** SDK field <- API field, where the names differ (filled when absent). */
+export const ALIASES = {
+  instance: { gpu: 'gpu_id', created: 'created_at' },
+  volume: { host_path: 'path', instances: 'attached_to' },
+  exposure: { address: 'listen_address' },
+  operation: { time: 'ts', status: 'result' },
+};
+
+const aliasesFor = (known) =>
+  Object.values(FIELDS).includes(known)
+    ? ALIASES[Object.keys(FIELDS).find((key) => FIELDS[key] === known)] ?? {}
+    : {};
+
 export function fromDict(data, known = []) {
   const allowed = new Set(known);
   const out = {};
@@ -19,6 +32,9 @@ export function fromDict(data, known = []) {
     if (allowed.has(key)) out[key] = value;
     else extra[key] = value;
   }
+  for (const [name, apiKey] of Object.entries(aliasesFor(known)))
+    if ((out[name] === undefined || out[name] === null) && data && apiKey in data)
+      out[name] = data[apiKey];
   for (const key of known) if (!(key in out)) out[key] = null;
   // Unknown fields stay on the object as well as in `extra`, so an API
   // addition is visible immediately and never breaks parsing.

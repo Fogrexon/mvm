@@ -1,5 +1,8 @@
 import { Resource } from './base.js';
 
 export class GpusResource extends Resource {
-  list() { return this.client.request('GET', '/v1/gpus'); }
+  list(options = {}) {
+    return this.client.request('GET', '/v1/gpus',
+      options.usage === false ? { params: { usage: '0' } } : {});
+  }
 }

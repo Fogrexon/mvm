@@ -49,9 +49,14 @@ class StubProvisioner:
                  "created": "2026-01-01T00:00:00Z", "future_field": "keep-me"}]
 
     def inspect(self, name: str) -> dict[str, Any]:
-        return {"name": name, "vmid": 123, "node": "node1",
-                "profile": "lightweight", "state": "running",
-                "future_field": "keep-me"}
+        # The real Provisioner.inspect() shape: the row nested under
+        # "instance", live state and config beside it.
+        return {"instance": {"name": name, "vmid": 123, "node": "node1",
+                             "profile": "lightweight", "state": "running",
+                             "gpu_id": None, "created_at": "2026-01-01T00:00:00Z",
+                             "future_field": "keep-me"},
+                "node": "node1", "state": "running", "live": None,
+                "config": {}, "gpu_lease": None, "gpu_leases": [], "volumes": []}
 
     def exec(self, name: str, command: Any, *, timeout: int = 120,
              stdin: bytes | None = None) -> dict[str, Any]:
@@ -95,7 +100,7 @@ class StubProvisioner:
     def nodes_overview(self) -> dict[str, Any]:
         return {"nodes": [{"node": "node1", "status": "online"}]}
 
-    def gpus(self) -> dict[str, Any]:
+    def gpus(self, measure: bool = True) -> dict[str, Any]:
         return {"gpus": [], "leases": []}
 
     def profiles(self) -> dict[str, Any]:

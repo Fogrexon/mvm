@@ -1,4 +1,4 @@
-import { Resource } from './base.js';
+import { Resource, seg } from './base.js';
 
 /** The local operator allow-list (unix socket, or an admin token over HTTP). */
 export class OperatorsResource extends Resource {
@@ -9,6 +9,6 @@ export class OperatorsResource extends Resource {
   }
 
   remove(user) {
-    return this.client.request('DELETE', `/v1/operators/${user}`);
+    return this.client.request('DELETE', `/v1/operators/${seg(user)}`);
   }
 }

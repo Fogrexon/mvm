@@ -57,9 +57,11 @@ DEFAULTS: dict[str, Any] = {
         # Extra address the API also listens on, so containers can reach it
         # (the bridge IP on the host). The admin token still only works from
         # wherever the caller already had it; agent tokens are scoped.
-        # `mvm expose` binds its listeners here too (pod-to-pod only).
+        # The API's second listener; `mvm expose` does not use it (an exposure
+        # names its own bind address, see mvm/expose.py).
         "agent_host": "",
-        # Published (internal) ports are allocated from this range.
+        # `mvm expose` allocates its listening port from this range.  Which
+        # address it listens on is the operator's choice per exposure.
         "expose": {"range": [17000, 17999]},
         # Default actions handed to a token issued without --actions.
         "agent_actions": ["inspect", "exec", "start", "stop", "restart", "logs"],
@@ -153,6 +155,12 @@ DEFAULTS: dict[str, Any] = {
         # Allow a per-instance `--gpu-mode shared` even when gpu.mode is
         # exclusive. False pins every lease to exclusive mode.
         "allow_shared": True,
+        # Refuse a shared lease that does not reserve VRAM (--gpu-mem).
+        "require_reservation": False,
+        # Measure VRAM per instance for `mvm gpu list/usage` (nvidia-smi,
+        # amdgpu fdinfo); usage_timeout bounds each probe in seconds.
+        "usage": True,
+        "usage_timeout": 5,
         "device_mode": "0666",
         "vendors": {
             "nvidia": {
@@ -174,6 +182,9 @@ DEFAULTS: dict[str, Any] = {
                 "globs": ["/dev/dri/card*", "/dev/dri/renderD*"],
                 "model_sources": ["/sys/class/drm/card*/device/product_name"],
                 "pci_vendor": "1002",
+                # An APU allocates system RAM through GTT, so its GPU memory is
+                # VRAM + GTT ("unified"); a discrete card is "vram".
+                "memory": "unified",
             },
         },
     },

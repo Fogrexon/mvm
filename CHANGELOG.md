@@ -4,6 +4,187 @@ All notable changes to mvm are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.0.0] - 2026-12-05
+
+### Changed
+
+- BREAKING: `mvm expose` no longer binds `api.agent_host`. The address is now
+  given per exposure and is **required**: `mvm expose add INSTANCE PORT --bind
+  ADDR` (`POST /v1/exposures` takes `bind`; SDK `exposes.create(..., bind=)` /
+  `create(name, instance, port, bind)`). `127.0.0.1` keeps the listener on the
+  host; a host address on an outside network publishes it there. There is no
+  default, and `0.0.0.0`, any IPv6 address and anything that is not an address
+  are refused, so a port is never opened on every interface by omission.
+- BREAKING: publishing a port is operator-only. The `expose` token action is
+  gone (`RETIRED_ACTIONS`), `POST` / `DELETE /v1/exposures` are no longer
+  classified for agent tokens, and the `expose` block in `authorize()` is
+  removed. Choosing which host address to open is a decision about the host's
+  network reachability, not about an instance. `GET /v1/exposures` stays
+  readable with any token.
+- The documentation no longer claims that exposures are cluster-internal.
+  `network.bridge` is usually a bridge on an outside network, so an exposure
+  was reachable from every machine on it. mvm still adds no firewall or NAT
+  rule: how far a listener reaches is the host network's configuration.
+
+### Removed
+
+- Three hidden fallbacks that turned a failure into a plausible-looking
+  success:
+  - A state migration that could not run was swallowed, so every later read
+    used a node nobody had chosen. `Provisioner` now propagates it.
+  - A node whose GPU inventory could not be read was reported as having no
+    GPUs, which is the claim GPU placement acts on. `gpu.inventory_for_node`
+    and `pve.node_pci` now raise; `gpu.inventory_all(cfg, pve,
+    unreachable=...)` reports the nodes it could not read instead of dropping
+    them, and `place()` excludes such a node with the reason "GPU inventory
+    unreachable" rather than "no matching GPU". `mvm nodes` shows
+    `gpu_inventory: unreachable` for it.
+  - `sync_names()` reshaped a failed names sync into `{"entries": {},
+    "updated": []}`. It now propagates; a guest whose block could not be
+    written is still reported per guest in `skipped` by `dns.Hosts.sync`.
+
+### Fixed
+
+- `mvm nodes` no longer hides a GPU discovery error behind an empty GPU list.
+
+### Migration
+
+- Existing exposures keep their stored `listen_address` and are restored on
+  `mvm-api` start. Re-create them (`mvm expose rm NAME` then `mvm expose add
+  ... --bind ADDR`) to change the address; re-registering is also the way to
+  move an exposure onto a loopback listener.
+- A stored agent token that still carries the `expose` action is now refused
+  loudly (`action_forbidden`), like the retired `update` action. Revoke it
+  (`mvm token revoke ID`) and issue a new token without `expose`.
+- Scripts calling `mvm expose add INSTANCE PORT` without `--bind`, or the SDK's
+  `exposes.create()` without `bind`, now fail instead of listening on
+  `api.agent_host`. Add the address you meant.
+
+## [3.1.0] - 2026-12-03
+
+### Added
+
+- Attach and detach GPUs on an existing instance: `mvm gpu attach INSTANCE
+  [GPU] [--gpu-mode] [--gpu-mem]` / `mvm gpu detach INSTANCE`, and
+  `POST` / `DELETE /v1/instances/{name}/gpu`. Both are refused unless Proxmox
+  reports the container as stopped. Attach adds the GPU's device nodes as
+  `devN` entries after any already there; the lease is taken at the next
+  start as usual. Detach removes only GPU device nodes (other passthrough
+  devices stay) and clears the GPU, mode and VRAM reservation. Agent tokens
+  need `create` and may only do this on their own children; attaching also
+  needs `api.spawn.allow_gpu` and a token issued with `--spawn-gpu`. SDK:
+  `instances.gpu_attach()` / `gpu_detach()` (Python and Node).
+
+- desktop-light control API (`desktop-ctl.py`) covers what a screen-driving
+  agent needs: `scroll`, `drag`, `triple` and modifier-held (`modifiers`)
+  pointer actions; `GET /cursor`; screenshot crop (`x,y,w,h`), `scale` and
+  JPEG via `GET /screenshot`; `GET/POST /clipboard` (xclip, now installed);
+  window ids and geometry in `GET /windows` (`items`, `active`) and
+  `POST /window` (activate, close, kill, minimize, move, resize);
+  `POST /launch` to start GUI programs detached with a log; key `repeat`,
+  `keys` sequences, `hold` and `down`/`up`; and `features` in `/health` so a
+  client can detect an older baked template. Rebake the template to get them.
+- VRAM reservations for shared GPU leases. `mvm create --gpu-mem 6G`, the
+  profile key `gpu_mem`, `mvm gpu mem INSTANCE SIZE` and
+  `POST /v1/instances/{name}/gpu-mem` record how much VRAM an instance needs.
+  The reservations of a GPU's shared holders may not exceed its memory:
+  `create`, `start` and `gpu mem` are refused when they would overcommit it
+  (checked atomically with the lease write). `gpu.require_reservation: true`
+  refuses shared leases without one. Reservations are bookkeeping; nothing
+  inside the GPU enforces them.
+- Live VRAM usage per instance. `nvidia-smi` (per-process compute memory) and
+  amdgpu sysfs/`fdinfo` are probed and each process is attributed to its
+  container through its cgroup. `GET /v1/gpus` now carries `capacity_mb`,
+  `reserved_mb`, `reservable_mb`, `usage` and, per lease, `mem_mb`, `used_mb`
+  and `status` (`ok` / `over` / `unreserved` / `exclusive`); `?usage=0` skips
+  the probe. `mvm gpu list` gains `VRAM_USED` / `RESERVED` columns, the new
+  `mvm gpu usage` lists reserved vs used per instance, and the panel's GPU
+  cards show a VRAM bar and every holder's use.
+- Config: `gpu.usage`, `gpu.usage_timeout`, `gpu.vendors.<vendor>.vram`
+  (capacity override) and `gpu.vendors.amd.memory` (`unified` APU memory =
+  VRAM + GTT, or `vram`).
+- SDKs: `instances.gpu_mem()`, `gpu_mem` on `instances.create()` and
+  `gpus.list(usage=False)`.
+
+### Fixed
+
+- A pod whose token mvm re-mints (a recreated guest under the same name, or a
+  fresh token after its old ones were revoked) no longer stays admin of the
+  child pods its earlier token spawned. The earlier tokens are marked
+  `detached` and left out of the pod's token family; the children keep
+  `created_by_token` for audit and fall to the operator. Destroying an
+  instance detaches its tokens too. An operator rotation with
+  `mvm token issue --install` still keeps the pod's children.
+
+- desktop-light: `/exec` held the X lock for the whole command (up to 300 s),
+  freezing screenshots and input; it no longer takes the lock. `/type` passed
+  the text as an argument, so text starting with `-` was parsed as an xdotool
+  option; it is now read from stdin, and the controller runs under
+  `C.UTF-8` instead of `C` for non-ASCII input.
+- `create --no-start` and a failed create on a shared GPU released every
+  holder's lease instead of only the new instance's.
+- Security: an agent token whose `exec_targets` named another instance could
+  change that instance's GPU lease mode (and VRAM reservation). Changing a
+  lease now needs ownership.
+- Security: a spawn token without the GPU grant could still get a GPU by
+  choosing a profile with `gpu: true`. A GPU profile now passes the same
+  `api.spawn.allow_gpu` + `--spawn-gpu` gate as `"gpu"` in the body.
+- Security: any agent token could ask `POST /v1/reconcile` for `prune`
+  (destroying orphan guests). `prune`, like `fix`, is now admin-only. A
+  `prune` without `fix` also crashed with a NameError.
+- `POST /v1/tokens` silently dropped `exec_targets` (the SDKs send it).
+- Data loss: `mvm volume adopt .` (or the root's own path) registered the whole
+  volumes root as one volume, and `mvm volume rm --force` on it deleted every
+  volume. Adopting a root or a path that overlaps another volume is refused,
+  and a root is never deleted.
+- `reconcile --fix` marked every instance LOST when Proxmox could not be
+  listed (pvesh down, or an empty guest list). It now reports only, and
+  explains why in `fix_refused`.
+- A failed start right after `create` kept the GPU lease of a stopped
+  instance. A failed `restart` did the same, and a failed `start` on a
+  running instance dropped the lease it was still using.
+- Volume attach/detach on a running GPU instance re-took its lease without
+  the VRAM reservation check and without `gpu.mode` defaults.
+- The IP pool treated `10.0.0.5` as taken when a guest used `10.0.0.50`.
+- An exposure whose listener could not start stayed registered. Destroying an
+  instance left its exposure listeners open until mvm-api restarted.
+- Migrating node-less GPU leases failed on a shared GPU (several rows).
+- One unreadable storage definition made placement think the node had no
+  storage at all.
+- A spawn token's dry-run create was logged as a real `instance.spawn`.
+- Security: a spawn token could give its child any fixed address (e.g. the
+  gateway's). It may now only use `ip: pool`, `dhcp` or the default.
+- Two creates running at once could both be handed the same `ip_pool`
+  address. Addresses are now claimed atomically (`ip_reservations`), like
+  vmids.
+- vmids reserved by a create that crashed were never released
+  (`clear_stale_reservations` had no caller). Claims older than six hours are
+  now dropped when vmids are allocated.
+
+### SDK 0.10.0 (Python and Node)
+
+- Security: names were put into the URL unencoded, so a name such as
+  `pod?force=true#` turned `destroy(..., dry_run=True)` into a real, forced
+  destroy. Every name is now one encoded path segment.
+- `instances.get()` returned an object with `name` / `vmid` unset: the API
+  nests the row under `instance`. It is now flattened.
+- `Instance.gpu` / `created`, `Operation.time` / `status`,
+  `Exposure.address` and `Volume.host_path` / `instances` were always empty
+  because the API names them differently. They are now filled from
+  `gpu_id` / `created_at`, `ts` / `result`, `listen_address` and
+  `path` / `attached_to`.
+- 5xx responses were never retried (the retry code was unreachable), and the
+  Node client did not even retry connection errors. Both now retry retryable
+  requests.
+- `restart` is no longer retried by default: a retry after a timeout rebooted
+  the guest twice.
+- Node: `min_api_version` compared versions place by place, so API 3.1.0
+  was rejected as older than 0.9.0. `reconcile()` dropped `prune`.
+  `exposes.create` accepts `listenPort`.
+- Python: a non-JSON error page (e.g. a proxy's 502) is reported with its
+  HTTP status instead of `invalid_json`.
+- The README's install line pointed at the v0.9.0 tag.
+
 ## [3.0.0] - 2026-11-29
 
 ### Removed

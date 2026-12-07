@@ -1,0 +1,21 @@
+{
+  "name": "a name is one path segment: '?' and '#' cannot add query parameters",
+  "call": {
+    "method": "instances.get",
+    "args": [
+      "pod?force=true#"
+    ],
+    "kwargs": {}
+  },
+  "request": {
+    "method": "GET",
+    "path": "/v1/instances/pod%3Fforce%3Dtrue%23"
+  },
+  "expect": {
+    "status": 404,
+    "error": {
+      "type": "MvmError",
+      "status": 404
+    }
+  }
+}

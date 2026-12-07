@@ -39,8 +39,7 @@ tmp = tempfile.mkdtemp(prefix="mvm-net-")
 cfg = load_config(os.path.join(REPO, "config.example.yaml"))
 cfg["db_path"] = os.path.join(tmp, "mvm.db")
 cfg["nodes"] = ["node1"]
-cfg["api"] = dict(cfg["api"], agent_host="127.0.0.1",
-                  expose={"range": [47100, 47199]})
+cfg["api"] = dict(cfg["api"], expose={"range": [47100, 47199]})
 db = Database.open(cfg["db_path"])
 # pod-a uses a static address (the socket tests connect over it); pod-b is
 # resolved through `hostname -I`, which is the DHCP path.
@@ -73,7 +72,9 @@ class StubPve:
                 "stderr": "", "returncode": 0 if address else 1}
 
     def run(self, argv, timeout=30, check=True, input_text=None, env=None):
-        vmid = int(argv[argv.index(str(int) if False else "exec") + 1]) if "exec" in argv else 0
+        # `pct exec <vmid> --` or `lxc-attach -n <vmid> --keep-env --`
+        flag = "exec" if "exec" in argv else "-n" if "-n" in argv else None
+        vmid = int(argv[argv.index(flag) + 1]) if flag else 0
         class R:
             returncode = 0
             stdout = ""
@@ -160,11 +161,26 @@ def serve():
 
 threading.Thread(target=serve, daemon=True).start()
 
-added = registry.add("pod-a-echo", "pod-a", guest_port)
-check(added["listen_address"] == "127.0.0.1", "the listener binds the bridge address")
+added = registry.add("pod-a-echo", "pod-a", guest_port, bind="127.0.0.1")
+check(added["listen_address"] == "127.0.0.1", "the listener binds the given address")
 check(47100 <= int(added["listen_port"]) <= 47199,
       "the port comes from the configured range")
 check(added["listening"] is True, "the listener is up immediately")
+
+# -- bind is mandatory and never "everywhere" -------------------------------
+for bad, what in ((None, "a missing bind address is refused"),
+                  ("", "an empty bind address is refused"),
+                  ("0.0.0.0", "0.0.0.0 is refused"),
+                  ("::", ":: is refused"),
+                  ("::1", "an IPv6 bind address is refused"),
+                  ("not-an-ip", "a non-address is refused")):
+    try:
+        registry.add("bad-bind", "pod-a", guest_port, bind=bad)
+        check(False, what)
+    except ExposeError:
+        check(True, what)
+check(db.get_exposure("bad-bind") is None,
+      "a refused bind address leaves no registration behind")
 
 def roundtrip(port, payload):
     client = socket.create_connection(("127.0.0.1", port), timeout=5)
@@ -185,13 +201,14 @@ check([row["name"] for row in listed] == ["pod-a-echo"], "the registry lists it"
 check(listed[0]["listening"] is True, "and reports it as listening")
 
 try:
-    registry.add("dup", "pod-a", guest_port, listen_port=added["listen_port"])
+    registry.add("dup", "pod-a", guest_port, bind="127.0.0.1",
+                 listen_port=added["listen_port"])
     check(False, "a taken port is refused")
 except ExposeError:
     check(True, "a taken port is refused")
 
 try:
-    registry.add("ghost", "does-not-exist", 80)
+    registry.add("ghost", "does-not-exist", 80, bind="127.0.0.1")
     check(False, "an unknown instance is refused")
 except ExposeError:
     check(True, "an unknown instance is refused")
@@ -202,7 +219,7 @@ check(roundtrip(added["listen_port"], b"again") == b"guest:again",
       "later connections still work")
 
 # a stopped guest fails loudly instead of hanging
-stopped = registry.add("pod-c-echo", "stopped", guest_port)
+stopped = registry.add("pod-c-echo", "stopped", guest_port, bind="127.0.0.1")
 check(roundtrip(stopped["listen_port"], b"x") == b"",
       "a stopped guest closes the connection")
 

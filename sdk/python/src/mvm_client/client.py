@@ -179,17 +179,25 @@ class MvmClient:
         for attempt in range(attempts):
             try:
                 status, data = self._send(method, full_path, raw, headers, limit)
-            except MvmTransportError as exc:
+            except MvmTransportError:
                 if attempt + 1 >= attempts:
                     raise
                 time.sleep(0.1 * (2 ** attempt))
                 continue
-            except MvmError as exc:
-                if exc.status >= 500 and attempt + 1 < attempts:
-                    time.sleep(0.1 * (2 ** attempt))
-                    continue
+            if status >= 500 and attempt + 1 < attempts:
+                # A retryable request (GET, start/stop, or retry=True) may
+                # meet a transient server error, e.g. a busy database.
+                time.sleep(0.1 * (2 ** attempt))
+                continue
+            try:
+                payload = self._decode(data)
+            except MvmError:
+                if status >= 400:
+                    # A proxy's non-JSON error page: keep the HTTP status.
+                    raise MvmError.from_response(
+                        status, data[:512].decode("utf-8", "replace"),
+                        method=method, path=path) from None
                 raise
-            payload = self._decode(data)
             if status >= 400:
                 raise MvmError.from_response(status, payload,
                                              method=method, path=path)

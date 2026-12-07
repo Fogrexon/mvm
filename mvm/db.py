@@ -15,7 +15,7 @@ import os
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS instances (
@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS instances (
     template   TEXT NOT NULL,
     gpu_id     TEXT,
     gpu_mode   TEXT,
+    gpu_mem_mb INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     state      TEXT NOT NULL,
     tags       TEXT NOT NULL DEFAULT '',
@@ -52,11 +53,21 @@ CREATE TABLE IF NOT EXISTS gpu_leases (
     instance   TEXT NOT NULL,
     mode       TEXT NOT NULL,
     acquired_at TEXT NOT NULL,
+    mem_mb     INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (gpu_id, instance)
 );
 
 CREATE TABLE IF NOT EXISTS vmid_reservations (
     vmid       INTEGER PRIMARY KEY,
+    name       TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+-- Addresses claimed by a create in flight (see Provisioner.create): the
+-- instance row takes over once it exists, so two concurrent creates can never
+-- be handed the same pool address.
+CREATE TABLE IF NOT EXISTS ip_reservations (
+    ip         TEXT PRIMARY KEY,
     name       TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
@@ -91,8 +102,9 @@ CREATE TABLE IF NOT EXISTS api_tokens (
     note           TEXT NOT NULL DEFAULT ''
 );
 
--- Internal port exposure (see mvm/expose.py): a listener on the bridge address
--- that forwards into one guest.  Not public exposure - the bridge only.
+-- Port exposure (see mvm/expose.py): a listener on a host address the operator
+-- named, forwarding into one guest.  How far it reaches is the host network's
+-- decision; mvm adds no firewall rule.
 CREATE TABLE IF NOT EXISTS exposures (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
     name           TEXT NOT NULL UNIQUE,
@@ -129,6 +141,14 @@ MIGRATIONS = (
     # Delegated tokens are clamped to their parent's rights; see
     # tokens.constrain_token_issue().
     ("api_tokens", "parent_token", "INTEGER NOT NULL DEFAULT 0"),
+    # Set when mvm re-mints a pod's token (recreated guest, or a fresh token
+    # after the old ones were revoked): the old token no longer counts as the
+    # pod's, so the new token gains no authority over the children it spawned.
+    ("api_tokens", "detached", "INTEGER NOT NULL DEFAULT 0"),
+    # VRAM reservation (MiB) an instance asks for on its GPU, kept across
+    # stop/start, and the copy its live lease holds (0 = no reservation).
+    ("instances", "gpu_mem_mb", "INTEGER NOT NULL DEFAULT 0"),
+    ("gpu_leases", "mem_mb", "INTEGER NOT NULL DEFAULT 0"),
 )
 
 # Columns dropped from the schema after their feature went away.  Dropping is
@@ -309,6 +329,7 @@ class Database:
         tags: str = "",
         ip: str = "",
         created_by_token: int = 0,
+        gpu_mem_mb: int = 0,
     ) -> None:
         if self.get_instance(name):
             raise DbError(f"instance already exists in database: {name}")
@@ -317,16 +338,24 @@ class Database:
         with self.transaction() as conn:
             conn.execute(
                 "INSERT INTO instances(name, vmid, profile, template, gpu_id, gpu_mode,"
-                " created_at, state, tags, node, ip, created_by_token)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                " created_at, state, tags, node, ip, created_by_token, gpu_mem_mb)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (name, int(vmid), profile, template, gpu_id, gpu_mode, utcnow(),
-                 state, tags, node, ip, int(created_by_token or 0)),
+                 state, tags, node, ip, int(created_by_token or 0),
+                 int(gpu_mem_mb or 0)),
             )
 
     def update_instance_gpu_mode(self, name: str, mode: str) -> None:
         with self.transaction() as conn:
             conn.execute(
                 "UPDATE instances SET gpu_mode = ? WHERE name = ?", (str(mode), name)
+            )
+
+    def update_instance_gpu_mem(self, name: str, mem_mb: int) -> None:
+        with self.transaction() as conn:
+            conn.execute(
+                "UPDATE instances SET gpu_mem_mb = ? WHERE name = ?",
+                (int(mem_mb), name),
             )
 
     def update_instance_state(self, name: str, state: str) -> None:
@@ -398,10 +427,14 @@ class Database:
         cur = self.conn.execute(
             "DELETE FROM vmid_reservations WHERE created_at < ?", (cutoff,)
         )
+        dropped = cur.rowcount
+        cur = self.conn.execute(
+            "DELETE FROM ip_reservations WHERE created_at < ?", (cutoff,)
+        )
         self.conn.commit()
-        return cur.rowcount
+        return dropped + cur.rowcount
 
-    # -- internal port exposure -----------------------------------------
+    # -- port exposure -------------------------------------------------
     def list_exposures(self) -> list[dict[str, Any]]:
         cur = self.conn.execute("SELECT * FROM exposures ORDER BY listen_port")
         return [dict(row) for row in cur.fetchall()]
@@ -438,11 +471,41 @@ class Database:
 
     # -- volumes -------------------------------------------------------
     def allocated_ips(self) -> dict[str, str]:
-        """Addresses handed out by the IP pool: {ip: instance}."""
+        """Addresses in use or claimed by a create in flight: {ip: instance}."""
+        out = {
+            str(row["ip"]): str(row["name"])
+            for row in self.conn.execute(
+                "SELECT name, ip FROM ip_reservations").fetchall()
+        }
         rows = self.conn.execute(
             "SELECT name, ip FROM instances WHERE ip IS NOT NULL AND ip != ''"
         ).fetchall()
-        return {str(row["ip"]): str(row["name"]) for row in rows}
+        out.update({str(row["ip"]): str(row["name"]) for row in rows})
+        return out
+
+    def reserve_ip(self, ip: str, name: str) -> bool:
+        """Atomically claim an address; False when an instance or another
+        create already has it."""
+        try:
+            self.conn.execute("BEGIN IMMEDIATE")
+            taken = self.conn.execute(
+                "SELECT 1 FROM instances WHERE ip = ?", (str(ip),)).fetchone()
+            if taken:
+                self.conn.rollback()
+                return False
+            self.conn.execute(
+                "INSERT INTO ip_reservations (ip, name, created_at) VALUES (?, ?, ?)",
+                (str(ip), str(name), utcnow()),
+            )
+            self.conn.commit()
+            return True
+        except sqlite3.IntegrityError:
+            self.conn.rollback()
+            return False
+
+    def release_ip(self, ip: str) -> None:
+        self.conn.execute("DELETE FROM ip_reservations WHERE ip = ?", (str(ip),))
+        self.conn.commit()
 
 
 
@@ -558,40 +621,69 @@ class Database:
             )
         return [dict(row) for row in cur.fetchall()]
 
-    def acquire_lease(self, gpu_id: str, instance: str, mode: str) -> None:
+    def acquire_lease(
+        self,
+        gpu_id: str,
+        instance: str,
+        mode: str,
+        mem_mb: int | None = None,
+        validate: Callable[[list[dict[str, Any]]], None] | None = None,
+    ) -> None:
         """Take (or refresh) ``mode`` on ``gpu_id`` for ``instance``.
 
         ``shared`` holders coexist; an ``exclusive`` holder blocks everyone, and
         asking for ``exclusive`` while someone else holds the GPU is refused
         (you cannot un-share a GPU that another pod is already using).
+
+        ``mem_mb`` is the VRAM reservation the lease records (``None`` keeps the
+        current one on a refresh).  ``validate`` sees the current holders and
+        may raise to refuse, e.g. when the reservations would overcommit the
+        GPU.  The check and the write run in one ``BEGIN IMMEDIATE``
+        transaction, so two concurrent requests cannot both fit into the last
+        free slot.
         """
         mode = "shared" if str(mode) == "shared" else "exclusive"
-        holders = [row for row in self.list_leases(gpu_id)
-                   if str(row.get("instance")) != str(instance)]
-        if holders:
-            exclusive = [row for row in holders if row.get("mode") == "exclusive"]
-            if exclusive:
-                raise DbError(
-                    f"GPU {gpu_id} is exclusively leased to"
-                    f" {exclusive[0]['instance']} since {exclusive[0]['acquired_at']}"
-                )
-            if mode == "exclusive":
-                raise DbError(
-                    f"GPU {gpu_id} is shared with "
-                    + ", ".join(str(row["instance"]) for row in holders)
-                    + "; it cannot be taken exclusively while they hold it"
-                )
         with self.transaction() as conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
+            current = [dict(row) for row in conn.execute(
+                "SELECT * FROM gpu_leases WHERE gpu_id = ? ORDER BY instance",
+                (gpu_id,),
+            ).fetchall()]
+            holders = [row for row in current
+                       if str(row.get("instance")) != str(instance)]
+            if holders:
+                exclusive = [row for row in holders if row.get("mode") == "exclusive"]
+                if exclusive:
+                    raise DbError(
+                        f"GPU {gpu_id} is exclusively leased to"
+                        f" {exclusive[0]['instance']} since {exclusive[0]['acquired_at']}"
+                    )
+                if mode == "exclusive":
+                    raise DbError(
+                        f"GPU {gpu_id} is shared with "
+                        + ", ".join(str(row["instance"]) for row in holders)
+                        + "; it cannot be taken exclusively while they hold it"
+                    )
+            if mem_mb is None:
+                mine = next((row for row in current
+                             if str(row.get("instance")) == str(instance)), None)
+                mem_mb = int((mine or {}).get("mem_mb") or 0)
+            if validate is not None:
+                validate(current)
             conn.execute(
-                "INSERT INTO gpu_leases(gpu_id, instance, mode, acquired_at)"
-                " VALUES (?,?,?,?) ON CONFLICT(gpu_id, instance) DO UPDATE SET"
-                " mode=excluded.mode, acquired_at=excluded.acquired_at",
-                (gpu_id, str(instance), mode, utcnow()),
+                "INSERT INTO gpu_leases(gpu_id, instance, mode, acquired_at, mem_mb)"
+                " VALUES (?,?,?,?,?) ON CONFLICT(gpu_id, instance) DO UPDATE SET"
+                " mode=excluded.mode, acquired_at=excluded.acquired_at,"
+                " mem_mb=excluded.mem_mb",
+                (gpu_id, str(instance), mode, utcnow(), int(mem_mb)),
             )
 
-    def set_lease_mode(self, gpu_id: str, instance: str, mode: str) -> None:
+    def set_lease_mode(self, gpu_id: str, instance: str, mode: str,
+                       validate: Callable[[list[dict[str, Any]]], None] | None = None,
+                       ) -> None:
         """Change the mode of an existing lease (see acquire_lease for the rules)."""
-        self.acquire_lease(gpu_id, instance, mode)
+        self.acquire_lease(gpu_id, instance, mode, validate=validate)
 
     def release_lease(self, gpu_id: str, instance: str | None = None) -> int:
         """Drop one instance's lease (or every holder when ``instance`` is None)."""
@@ -622,14 +714,20 @@ class Database:
             if ":" in gpu_id:
                 continue
             new_id = f"{default_node}:{gpu_id}"
+            instance = str(lease["instance"])
             with self.transaction() as conn:
-                existing = self.get_lease(new_id)
-                if existing:
-                    conn.execute("DELETE FROM gpu_leases WHERE gpu_id = ?", (gpu_id,))
+                # Per (gpu, instance): a shared GPU has several rows, and only
+                # the one that already exists under the new id is a duplicate.
+                if self.get_instance_lease(new_id, instance):
+                    conn.execute(
+                        "DELETE FROM gpu_leases WHERE gpu_id = ? AND instance = ?",
+                        (gpu_id, instance),
+                    )
                 else:
                     conn.execute(
-                        "UPDATE gpu_leases SET gpu_id = ? WHERE gpu_id = ?",
-                        (new_id, gpu_id),
+                        "UPDATE gpu_leases SET gpu_id = ? WHERE gpu_id = ?"
+                        " AND instance = ?",
+                        (new_id, gpu_id, instance),
                     )
             changed += 1
         return changed
@@ -683,6 +781,26 @@ class Database:
                 (int(token_id),),
             )
             return cur.rowcount > 0
+
+    def detach_tokens(self, instance: str) -> list[int]:
+        """Revoke every token of ``instance`` and drop it from the pod's family.
+
+        Returns the detached token ids.  Instances those tokens created keep
+        ``created_by_token`` (for audit), but no later token of ``instance``
+        owns them any more: they are left to the operator.
+        """
+        with self.transaction() as conn:
+            ids = [int(row["id"]) for row in conn.execute(
+                "SELECT id FROM api_tokens WHERE instance = ? AND detached = 0",
+                (str(instance),),
+            ).fetchall()]
+            if ids:
+                conn.execute(
+                    "UPDATE api_tokens SET revoked = 1, detached = 1"
+                    " WHERE instance = ? AND detached = 0",
+                    (str(instance),),
+                )
+            return ids
 
     def count_children(self, token_id: int) -> int:
         cur = self.conn.execute(

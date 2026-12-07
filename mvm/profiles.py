@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .config import ConfigError
+from .gpu import parse_mem
 
 _REQUIRED_KEYS = ("cores", "memory_mb")
 
@@ -22,6 +23,7 @@ class Profile:
     swap_mb: int = 512
     disk_gb: int = 8
     gpu: bool = False
+    gpu_mem_mb: int = 0
     unprivileged: bool = True
     features: str = "nesting=1,keyctl=1"
     description: str = ""
@@ -36,6 +38,7 @@ class Profile:
             "swap_mb": self.swap_mb,
             "disk_gb": self.disk_gb,
             "gpu": self.gpu,
+            "gpu_mem_mb": self.gpu_mem_mb,
             "unprivileged": self.unprivileged,
             "features": self.features,
             "description": self.description,
@@ -74,11 +77,12 @@ def load_profiles(cfg: dict[str, Any]) -> dict[str, Profile]:
             swap_mb=int(spec.get("swap_mb", defaults.get("swap_mb", 512))),
             disk_gb=_positive_int(spec.get("disk_gb", 8), f"profile {name}.disk_gb"),
             gpu=bool(spec.get("gpu", False)),
+            gpu_mem_mb=parse_mem(spec.get("gpu_mem"), f"profile {name}.gpu_mem"),
             unprivileged=bool(spec.get("unprivileged", True)),
             features=str(features),
             description=str(spec.get("description", "")),
             extra={k: v for k, v in spec.items() if k not in {
-                "cores", "memory_mb", "swap_mb", "disk_gb", "gpu",
+                "cores", "memory_mb", "swap_mb", "disk_gb", "gpu", "gpu_mem",
                 "unprivileged", "features", "description",
             }},
         )

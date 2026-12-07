@@ -3,7 +3,7 @@
     >>> from mvm_client import MvmClient
     >>> mvm = MvmClient(base_url="http://192.168.11.9:8787", token="...")
     >>> mvm.api_version
-    '0.9.0'
+    '4.0.0'
     >>> [i.name for i in mvm.instances.list()]
     ['dsh']
 """
@@ -31,7 +31,7 @@ from .models import (
     VolumeAttachment,
 )
 
-__version__ = "0.9.0"
+__version__ = "0.10.0"
 
 __all__ = [
     "MvmClient",

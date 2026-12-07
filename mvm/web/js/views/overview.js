@@ -174,11 +174,18 @@ function buildGpuCard() {
   const sub = el("div", { class: "gpu-sub" });
   const pill = el("span", { class: "state-pill" });
   const meta = el("div", { class: "gpu-meta" });
+  // VRAM: the thick bar is measured use, the hairline under it is what the
+  // shared holders reserved. Both share the GPU's capacity as their scale.
+  const vramLabel = el("div", { class: "gpu-vram-label" });
+  const used = buildPodBar("mem");
+  const reserved = buildPodBar("disk");
+  const vram = el("div", { class: "gpu-vram" }, [vramLabel, used.bar, reserved.bar]);
   card.append(
     el("div", { class: "gpu-head" }, [el("div", {}, [model, sub]), pill]),
+    vram,
     meta,
   );
-  card.__refs = { model, sub, pill, meta };
+  card.__refs = { model, sub, pill, meta, vram, vramLabel, used, reserved };
   return card;
 }
 
@@ -210,6 +217,46 @@ function volumeRows() {
 function gpuRows() {
   const payload = state.gpus;
   return payload && Array.isArray(payload.gpus) ? payload.gpus : [];
+}
+
+function mib(value) {
+  return value === null || value === undefined ? "?" : bytes(Number(value) * 1048576);
+}
+
+function renderVram(refs, gpu) {
+  const usage = gpu.usage || null;
+  const capacity = Number(gpu.capacity_mb) || Number(usage && usage.total_mb) || 0;
+  const reserved = Number(gpu.reserved_mb) || 0;
+  if (!usage && !capacity) {
+    refs.vram.hidden = true;
+    return;
+  }
+  refs.vram.hidden = false;
+  const parts = [];
+  if (usage && usage.error) parts.push("VRAM usage unavailable");
+  else if (usage) parts.push(`VRAM ${mib(usage.used_mb)} / ${capacity ? mib(capacity) : "?"}`);
+  if (reserved) parts.push(`reserved ${mib(reserved)}`);
+  setText(refs.vramLabel, parts.join(" · "));
+  refs.vramLabel.title = usage && usage.error ? String(usage.error) : String(usage && usage.source || "");
+  const usedFraction = capacity && usage && !usage.error ? ratio(usage.used_mb, capacity) : 0;
+  refs.used.fill.style.width = `${(clamp(usedFraction) * 100).toFixed(2)}%`;
+  refs.reserved.fill.style.width = `${(clamp(capacity ? reserved / capacity : 0) * 100).toFixed(2)}%`;
+}
+
+function holderChip(row) {
+  const used = row.used_mb;
+  const reservedText = Number(row.mem_mb) ? mib(row.mem_mb) : null;
+  let text = `→ ${row.instance}`;
+  if (used !== null && used !== undefined) {
+    text += ` ${mib(used)}${reservedText ? ` / ${reservedText}` : ""}`;
+  } else if (reservedText) {
+    text += ` (${reservedText})`;
+  }
+  const kind = row.status === "over" ? "chip-danger" : "chip-warn";
+  const chip = el("span", { class: `chip ${kind}`, text });
+  if (row.status === "over") chip.title = "using more VRAM than reserved";
+  else if (row.status === "unreserved") chip.title = "shared without a VRAM reservation";
+  return chip;
 }
 
 function leaseForGpu(gpu) {
@@ -722,15 +769,19 @@ export const overviewView = {
         setText(refs.model, gpu.model || gpu.id || "GPU");
         setText(refs.sub, String(gpu.lease_id || ""));
         const lease = leaseForGpu(gpu);
-        refs.pill.dataset.state = lease ? "running" : "stopped";
-        setText(refs.pill, lease ? "leased" : "free");
+        const holders = Array.isArray(gpu.leases) && gpu.leases.length
+          ? gpu.leases
+          : (lease ? [lease] : []);
+        refs.pill.dataset.state = holders.length ? "running" : "stopped";
+        setText(refs.pill, holders.length ? (lease ? "leased" : "shared") : "free");
+        renderVram(refs, gpu);
         const chips = [
           el("span", { class: "chip chip-gpu", text: String(gpu.vendor || "gpu") }),
           el("span", { class: "chip", text: `${num(gpu.device_count || 0)} dev` }),
-          el("span", { class: "chip chip-muted", text: String(lease ? lease.mode : gpu.mode || mode) }),
+          el("span", { class: "chip chip-muted", text: String(lease ? lease.mode : (holders[0] && holders[0].mode) || gpu.mode || mode) }),
         ];
-        if (lease) {
-          chips.push(el("span", { class: "chip chip-warn", text: `→ ${lease.instance}` }));
+        if (holders.length) {
+          for (const row of holders) chips.push(holderChip(row));
         } else if (gpu.available === false) {
           chips.push(el("span", { class: "chip chip-danger", text: "unavailable" }));
         } else {

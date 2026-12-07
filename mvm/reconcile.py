@@ -61,6 +61,14 @@ class Reconciler:
         instances = self.db.list_instances()
         db_by_vmid = {int(inst["vmid"]): inst for inst in instances}
 
+        if fix and (pve_error is not None or (instances and not guests)):
+            # Without a guest list every owned instance would look "db_only"
+            # and be marked LOST.  Report only; never repair from a blind spot.
+            fix = False
+            fix_refused = (pve_error or "Proxmox listed no guests at all")
+        else:
+            fix_refused = None
+
         report: dict[str, Any] = {
             "ts": utcnow(),
             "local_node": self.pve.local_node,
@@ -93,7 +101,8 @@ class Reconciler:
 
             "fixed": [],
             "pve_error": pve_error,
-            "ok": pve_error is None,
+            "fix_refused": fix_refused,
+            "ok": pve_error is None and fix_refused is None,
         }
 
         # DB-only: owned in the database but absent from the whole cluster.

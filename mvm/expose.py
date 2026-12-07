@@ -1,23 +1,26 @@
-"""Internal port exposure: one bridge address, forwarded into an instance.
+"""Port exposure: a listener on a chosen host address, forwarded into an instance.
 
-An instance that serves something (an inference API, a UI, a database) can be given a
-stable address *inside* the cluster without exposing it outside:
+An instance that serves something (an inference API, a UI, a database) can be
+given a stable host-side address:
 
-    mvm expose add dsh-cast 7861              # -> 10.0.0.9:17861 (auto)
-    mvm expose add dsh-llm  8080 --as 18080   # pick the port yourself
+    mvm expose add dsh-cast 7861 --bind 127.0.0.1        # host only
+    mvm expose add dsh-llm  8080 --bind 10.0.0.9 --as 18080
 
-Other instances then reach it as ``10.0.0.9:17861`` (or ``dsh-cast:7861`` directly,
-which the managed /etc/hosts block resolves).  What mvm adds is the stable part:
-the listener lives on the host's bridge address and re-resolves the guest
-address for every connection, so a recreated instance keeps its published port.
+The listener lives on the host and re-resolves the guest address for every
+connection, so a recreated instance keeps its published port.  ``--bind`` is
+mandatory and names exactly who may reach it: ``127.0.0.1`` for a proxy running
+on the host, or a host address on an outside network to publish it there.  There
+is no default and nothing binds ``0.0.0.0``.
 
-Deliberately *not* a public exposure feature: the listener binds the bridge
-address only (``api.agent_host`` by default), never 0.0.0.0, and nothing here
-deals with certificates or the outside world.  For traffic leaving the cluster
-use a gateway instance.
+Instances reach each other by name (``dsh-cast:7861`` through the managed
+/etc/hosts block) and do not need an exposure for that.  Whether the listener is
+reachable from outside the host is decided by the host's own network and
+firewall, not by mvm: mvm never edits firewall or NAT rules.  For traffic leaving
+the host, put a gateway instance in front.
 """
 from __future__ import annotations
 
+import ipaddress
 import socket
 import threading
 from typing import Any
@@ -29,18 +32,38 @@ DEFAULT_RANGE = (17000, 17999)
 
 
 class ExposeError(RuntimeError):
-    """Publishing or starting an internal listener failed."""
+    """Publishing or starting a listener failed."""
 
 
-def _bind_host(cfg: dict[str, Any]) -> str:
-    api_cfg = cfg.get("api") or {}
-    host = str(api_cfg.get("agent_host") or "").strip()
-    if not host:
+def validate_bind_address(bind: Any) -> str:
+    """The host address a listener may accept on.
+
+    Mandatory on purpose: an exposure that defaults to a public address is a
+    port opened by accident.  ``0.0.0.0`` is refused for the same reason - the
+    caller names who may reach it.  IPv6 is refused because the listener is an
+    IPv4 socket (``Exposure.start``); saying so here beats a bind error later.
+    """
+    address = str(bind or "").strip()
+    if not address:
         raise ExposeError(
-            "api.agent_host is not configured, so there is no bridge address to"
-            " publish on; set it to this node's bridge IP (e.g. 10.0.0.9)"
+            "an exposure needs a bind address: pass --bind 127.0.0.1 for the"
+            " host only, or --bind <host address> to publish it there"
         )
-    return host
+    try:
+        parsed = ipaddress.ip_address(address)
+    except ValueError as exc:
+        raise ExposeError(f"invalid bind address {address!r}: {exc}") from exc
+    if parsed.version != 4:
+        raise ExposeError(
+            f"bind address {address!r} is not IPv4; the listener is an IPv4"
+            " socket"
+        )
+    if parsed.is_unspecified or parsed.is_multicast:
+        raise ExposeError(
+            f"bind address {address!r} would accept from everywhere;"
+            " name the address to listen on (127.0.0.1 or a host address)"
+        )
+    return str(parsed)
 
 
 def _port_range(cfg: dict[str, Any]) -> tuple[int, int]:
@@ -50,9 +73,9 @@ def _port_range(cfg: dict[str, Any]) -> tuple[int, int]:
     return DEFAULT_RANGE
 
 
-def free_port(cfg: dict[str, Any], used: set[int]) -> int:
-    """First port in the configured range that nothing else holds."""
-    host = _bind_host(cfg)
+def free_port(cfg: dict[str, Any], bind: str, used: set[int]) -> int:
+    """First port in the configured range that nothing else holds on ``bind``."""
+    host = validate_bind_address(bind)
     start, end = _port_range(cfg)
     for port in range(start, end + 1):
         if port in used:
@@ -261,8 +284,9 @@ class Exposures:
         return dict(row)
 
     # -- mutations -----------------------------------------------------
-    def add(self, name: str, instance: str, guest_port: int, *,
+    def add(self, name: str, instance: str, guest_port: int, *, bind: str,
             listen_port: int | None = None) -> dict[str, Any]:
+        address = validate_bind_address(bind)
         with Database.open(self.db_path) as db:
             inst = db.get_instance(instance)
             if not inst:
@@ -270,8 +294,7 @@ class Exposures:
             if db.get_exposure(name):
                 raise ExposeError(f"exposure {name!r} already exists")
             used = {int(row["listen_port"]) for row in db.list_exposures()}
-        address = _bind_host(self.cfg)
-        port = int(listen_port or free_port(self.cfg, used))
+        port = int(listen_port or free_port(self.cfg, address, used))
         if port in used:
             raise ExposeError(f"port {port} is already published")
         with Database.open(self.db_path) as db:
@@ -280,7 +303,14 @@ class Exposures:
                 listen_address=address, listen_port=port,
             )
         exposure = Exposure(self.cfg, self.db_path, row, self.pve)
-        exposure.start()
+        try:
+            exposure.start()
+        except ExposeError:
+            # No listener, no registration: otherwise the name and port stay
+            # taken by an exposure that never served anything.
+            with Database.open(self.db_path) as db:
+                db.delete_exposure(name)
+            raise
         with self._lock:
             self._live[int(row["id"])] = exposure
         with Database.open(self.db_path) as db:
@@ -323,6 +353,18 @@ class Exposures:
                 self._live[int(row["id"])] = exposure
             started.append(str(row["name"]))
         return {"started": started, "failed": failed}
+
+    def prune(self) -> list[str]:
+        """Stop listeners whose registration is gone (e.g. instance destroyed)."""
+        with Database.open(self.db_path) as db:
+            ids = {int(row["id"]) for row in db.list_exposures()}
+        with self._lock:
+            gone = {key: exp for key, exp in self._live.items() if key not in ids}
+            for key in gone:
+                self._live.pop(key, None)
+        for exposure in gone.values():
+            exposure.stop()
+        return [f"{exp.address}:{exp.port}" for exp in gone.values()]
 
     def stop_all(self) -> None:
         with self._lock:

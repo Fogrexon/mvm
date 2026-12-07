@@ -30,18 +30,24 @@
       "method": "POST",
       "path": "/v1/exposures",
       "handler": "exposure_create",
-      "auth": "expose"
+      "auth": "operator"
     },
     {
       "method": "DELETE",
       "path": "/v1/exposures/{name}",
       "handler": "exposure_delete",
-      "auth": "expose"
+      "auth": "operator"
     },
     {
       "method": "GET",
       "path": "/v1/gpus",
       "handler": "gpus",
+      "auth": "any"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/guest-sockets",
+      "handler": "guest_sockets_list",
       "auth": "any"
     },
     {
@@ -88,9 +94,51 @@
     },
     {
       "method": "POST",
+      "path": "/v1/instances/{name}/fs",
+      "handler": "instance_fs",
+      "auth": "any"
+    },
+    {
+      "method": "DELETE",
+      "path": "/v1/instances/{name}/gpu",
+      "handler": "instance_gpu_detach",
+      "auth": "any"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/instances/{name}/gpu",
+      "handler": "instance_gpu_attach",
+      "auth": "any"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/instances/{name}/gpu-mem",
+      "handler": "instance_gpu_mem",
+      "auth": "inspect"
+    },
+    {
+      "method": "POST",
       "path": "/v1/instances/{name}/gpu-mode",
       "handler": "instance_gpu_mode",
       "auth": "inspect"
+    },
+    {
+      "method": "DELETE",
+      "path": "/v1/instances/{name}/guest-socket",
+      "handler": "guest_socket_disable",
+      "auth": "any"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/instances/{name}/guest-socket",
+      "handler": "guest_socket_enable",
+      "auth": "any"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/instances/{name}/spawn",
+      "handler": "spawn_needs_upgrade",
+      "auth": "any"
     },
     {
       "method": "POST",

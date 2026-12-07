@@ -13,7 +13,7 @@ from typing import Any, Sequence
 from . import __version__
 from . import tokens as tokens_mod
 from .db import Database
-from .pve import PCT, Pve
+from .pve import Pve, guest_exec_argv
 
 
 CLI_WRAPPER = """#!/bin/sh
@@ -58,7 +58,7 @@ def guest_user(cfg: dict[str, Any], vmid: int) -> str:
     if configured:
         return configured
     try:
-        done = subprocess.run([PCT, "exec", str(vmid), "--", "sh", "-c", USER_QUERY],
+        done = subprocess.run(guest_exec_argv(str(vmid), ["sh", "-c", USER_QUERY]),
                               capture_output=True, timeout=60, text=True)
     except (OSError, subprocess.SubprocessError):
         return "root"
@@ -71,7 +71,7 @@ def guest_user(cfg: dict[str, Any], vmid: int) -> str:
 def _guest_ok(vmid: int, argv: Sequence[str]) -> bool:
     """Run a command in the guest without raising; True on exit status 0."""
     try:
-        done = subprocess.run([PCT, "exec", str(vmid), "--", *argv],
+        done = subprocess.run(guest_exec_argv(str(vmid), [*argv]),
                               capture_output=True, timeout=180)
     except (OSError, subprocess.SubprocessError):
         return False
@@ -83,8 +83,8 @@ def _copy_into_guest(vmid: int, parent: str, name: str, dest: str) -> None:
     tar = subprocess.Popen(["tar", "-C", parent, "-cf", "-", name],
                            stdout=subprocess.PIPE)
     untar = subprocess.Popen(
-        [PCT, "exec", str(vmid), "--", "tar", "-C", dest,
-         "--no-same-owner", "-xf", "-"],
+        guest_exec_argv(str(vmid), ["tar", "-C", dest,
+         "--no-same-owner", "-xf", "-"]),
         stdin=tar.stdout)
     tar.stdout.close()
     untar_rc = untar.wait(timeout=180)
@@ -140,28 +140,28 @@ def install_cli(cfg: dict[str, Any], instance: str, *, db: Database | None = Non
         if pve.status(str(db.get_instance(instance).get("node") or pve.local_node),
                       vmid) != "running":
             raise AgentError(f"instance {instance} is not running; start it first")
-        pve.run([PCT, "exec", str(vmid), "--", "mkdir", "-p",
-                 "/usr/local/lib/mvm", "/etc/mvm"], timeout=60)
+        pve.run(guest_exec_argv(str(vmid), ["mkdir", "-p",
+                 "/usr/local/lib/mvm", "/etc/mvm"]), timeout=60)
         pkg_dir = os.path.dirname(os.path.abspath(__file__))
         parent, name = os.path.split(pkg_dir)
         _copy_into_guest(vmid, parent, name, "/usr/local/lib/mvm")
         owner = guest_user(cfg, vmid)
-        pve.run([PCT, "exec", str(vmid), "--", "sh", "-c",
+        pve.run(guest_exec_argv(str(vmid), ["sh", "-c",
                  f"id {owner} >/dev/null 2>&1 && chown {owner}:{owner}"
-                 f" {token_path} || true"], timeout=60)
-        pve.run([PCT, "exec", str(vmid), "--", "sh", "-c",
-                 "cat > /etc/mvm/config.yaml"], timeout=60,
+                 f" {token_path} || true"]), timeout=60)
+        pve.run(guest_exec_argv(str(vmid), ["sh", "-c",
+                 "cat > /etc/mvm/config.yaml"]), timeout=60,
                 input_text=CLI_CONFIG.format(host=host, port=port, token_path=token_path))
-        pve.run([PCT, "exec", str(vmid), "--", "sh", "-c",
-                 "cat > /usr/local/bin/mvm"], timeout=60, input_text=CLI_WRAPPER)
-        pve.run([PCT, "exec", str(vmid), "--", "chmod", "755",
-                 "/usr/local/bin/mvm"], timeout=60)
+        pve.run(guest_exec_argv(str(vmid), ["sh", "-c",
+                 "cat > /usr/local/bin/mvm"]), timeout=60, input_text=CLI_WRAPPER)
+        pve.run(guest_exec_argv(str(vmid), ["chmod", "755",
+                 "/usr/local/bin/mvm"]), timeout=60)
         # `pct exec ... -- sh -c` runs with a minimal PATH that does not include
         # /usr/local/bin; /usr/bin is in every PATH, so link it there too.
-        pve.run([PCT, "exec", str(vmid), "--", "ln", "-sf",
-                 "/usr/local/bin/mvm", "/usr/bin/mvm"], timeout=60)
-        pve.run([PCT, "exec", str(vmid), "--", "sh", "-c",
-                 f"cat > {VERSION_PATH}"], timeout=60,
+        pve.run(guest_exec_argv(str(vmid), ["ln", "-sf",
+                 "/usr/local/bin/mvm", "/usr/bin/mvm"]), timeout=60)
+        pve.run(guest_exec_argv(str(vmid), ["sh", "-c",
+                 f"cat > {VERSION_PATH}"]), timeout=60,
                 input_text=__version__ + "\n")
         if not _guest_ok(vmid, ["python3", "-c", "import yaml"]):
             # Fresh guests ship stale apt lists, so prefer vendoring the host's
@@ -171,8 +171,8 @@ def install_cli(cfg: dict[str, Any], instance: str, *, db: Database | None = Non
                 _copy_into_guest(vmid, os.path.dirname(yaml_dir),
                                  os.path.basename(yaml_dir), "/usr/local/lib/mvm")
         if not _guest_ok(vmid, ["python3", "-c", "import yaml"]):
-            pve.run([PCT, "exec", str(vmid), "--", "bash", "-lc",
-                     "apt-get update -qq && apt-get install -y -q python3-yaml"],
+            pve.run(guest_exec_argv(str(vmid), ["bash", "-lc",
+                     "apt-get update -qq && apt-get install -y -q python3-yaml"]),
                     timeout=300)
         db.record_op("token.install-cli", instance, "ok",
                      f"api=http://{host}:{port} version={__version__}")
@@ -189,17 +189,17 @@ def write_credentials(cfg: dict[str, Any], instance: str, token: str, *,
     """Write the token + env file into a guest (mode 600, owned by the user)."""
     host, port, token_path = _api_endpoint(cfg)
     env_path = str((cfg.get("api") or {}).get("agent_env_path") or "/etc/mvm/agent.env")
-    pve.run([PCT, "exec", str(vmid), "--", "mkdir", "-p", "/etc/mvm"], timeout=60)
-    pve.run([PCT, "exec", str(vmid), "--", "sh", "-c",
-             f"umask 077; cat > {token_path}"], timeout=60, input_text=token + "\n")
-    pve.run([PCT, "exec", str(vmid), "--", "sh", "-c",
-             f"cat > {env_path}"], timeout=60,
+    pve.run(guest_exec_argv(str(vmid), ["mkdir", "-p", "/etc/mvm"]), timeout=60)
+    pve.run(guest_exec_argv(str(vmid), ["sh", "-c",
+             f"umask 077; cat > {token_path}"]), timeout=60, input_text=token + "\n")
+    pve.run(guest_exec_argv(str(vmid), ["sh", "-c",
+             f"cat > {env_path}"]), timeout=60,
             input_text=AGENT_ENV.format(host=host, port=port,
                                         instance=instance, token_path=token_path))
     owner = guest_user(cfg, vmid)
-    pve.run([PCT, "exec", str(vmid), "--", "sh", "-c",
+    pve.run(guest_exec_argv(str(vmid), ["sh", "-c",
              f"id {owner} >/dev/null 2>&1 && chown {owner}:{owner}"
-             f" {token_path} || true"], timeout=60)
+             f" {token_path} || true"]), timeout=60)
     db.record_op("token.install", instance, "ok",
                  f"url=http://{host}:{port} path={token_path}")
     return {"token_path": token_path, "env_path": env_path,
@@ -248,7 +248,7 @@ def guest_cli_state(cfg: dict[str, Any], instance: str, *,
     script = (f"cat {VERSION_PATH} 2>/dev/null; "
               "[ -x /usr/bin/mvm ] && echo LINKED")
     try:
-        result = pve.run([PCT, "exec", str(vmid), "--", "sh", "-c", script],
+        result = pve.run(guest_exec_argv(str(vmid), ["sh", "-c", script]),
                          timeout=30)
     except Exception:  # noqa: BLE001 - an unreadable guest is "unknown"
         return "", False
@@ -316,6 +316,13 @@ def provision(cfg: dict[str, Any], db: Database, instance: str, *,
         existing = []
     result: dict[str, Any] = {"token_issued": False}
     if not existing:
+        # mvm is (re)creating this pod's token.  Any earlier token of the same
+        # name - a recreated guest's, or one the operator revoked - is cut off
+        # from the family, so the new token is not admin of the old children.
+        detached = db.detach_tokens(instance)
+        if detached:
+            db.record_op("token.detach", instance, "ok",
+                         "token_ids=" + ",".join(str(i) for i in detached))
         grant, creator_id = _creator_grant(cfg, db, row)
         token_row, plaintext = tokens_mod.issue(
             db, instance=instance,
@@ -337,6 +344,7 @@ def provision(cfg: dict[str, Any], db: Database, instance: str, *,
         result["token_id"] = token_row["id"]
         result["token_issued"] = True
         result["parent_token"] = creator_id
+        result["detached_tokens"] = detached
     result.update(install_cli(cfg, instance, db=db, pve=pve))
     return result
 

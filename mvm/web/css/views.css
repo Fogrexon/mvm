@@ -377,6 +377,23 @@
   margin-top: 8px;
 }
 
+.gpu-vram {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin-top: 8px;
+}
+
+.gpu-vram[hidden] {
+  display: none;
+}
+
+.gpu-vram-label {
+  font-size: 11px;
+  color: var(--ink-subtle);
+  font-variant-numeric: tabular-nums;
+}
+
 .activity {
   display: flex;
   flex-direction: column;

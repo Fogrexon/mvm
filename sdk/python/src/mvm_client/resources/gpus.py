@@ -8,5 +8,6 @@ from ._base import Resource
 
 
 class GpusResource(Resource):
-    def list(self) -> dict[str, Any]:
-        return self._get("/v1/gpus")
+    def list(self, *, usage: bool = True) -> dict[str, Any]:
+        """GPUs, leases, VRAM capacity/reservations and (``usage``) live use."""
+        return self._get("/v1/gpus", params=None if usage else {"usage": "0"})

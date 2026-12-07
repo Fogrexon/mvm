@@ -131,7 +131,7 @@ class FakePve:
 
 gpu = gpu_mod.GpuInventory(id="amd-igpu0", vendor="amd", model="AMD GPU",
                            devices=[], online=True, node="node1")
-gpu_mod.inventory_all = lambda cfg, pve: [gpu]
+gpu_mod.inventory_all = lambda cfg, pve, unreachable=None: [gpu]
 entries = gpu_mod.describe(cfg, FakePve(),
                            {GPU: [{"instance": "pod-a", "mode": "shared",
                                    "acquired_at": "now"},

@@ -37,7 +37,7 @@ import secrets
 from datetime import datetime, timezone
 from typing import Any
 
-from .config import template_volid
+from .config import ConfigError, template_volid
 
 # Actions an agent token may carry.
 KNOWN_ACTIONS = (
@@ -56,14 +56,12 @@ KNOWN_ACTIONS = (
     "templates",
     # Mint/revoke tokens for instances this token owns (delegation).
     "tokens",
-    # Publish an internal port for an instance this token owns (mvm expose).
-    "expose",
 )
 
 # Actions that older releases could store in api_tokens.  They no longer name a
 # route, and a token that still carries one is refused instead of silently
 # keeping (or losing) a grant nobody can revoke.
-RETIRED_ACTIONS = frozenset({"update"})
+RETIRED_ACTIONS = frozenset({"update", "expose"})
 
 # ``*`` grants every action, including actions added in a later release.  It is
 # meant for a single operator-trusted sandbox, not for every guest.
@@ -159,7 +157,8 @@ class Principal:
         self.token = token or {}
         #: Every token id that ever belonged to this sandbox (``instance``),
         #: revoked ones included.  A sandbox keeps ownership of the children it
-        #: created even after its agent token is rotated.
+        #: created even after its agent token is rotated by the operator, but
+        #: not after mvm re-mints its token (``detached`` tokens are left out).
         self.family = {int(item) for item in (family or ())}
         self.instance = str(self.token.get("instance") or "")
         self.token_id = int(self.token.get("id") or 0)
@@ -299,6 +298,9 @@ def resolve(db: Any, cfg: dict[str, Any], supplied: str, admin_token: str) -> Pr
         int(item["id"])
         for item in db.list_tokens(include_revoked=True)
         if str(item.get("instance") or "") == str(row.get("instance") or "")
+        # A token mvm replaced on re-provisioning is no longer this pod's:
+        # its children stay with the operator (see Database.detach_tokens).
+        and not int(item.get("detached") or 0)
     }
     return Principal(admin=False, token=row, family=family)
 
@@ -452,12 +454,34 @@ def classify(method: str, path: str, params: dict[str, str]) -> tuple[str, str |
         return "inspect", params.get("name")
     if method == "POST" and path == "/v1/instances":
         return "create", None
+    if method in ("POST", "DELETE") and path.startswith("/v1/instances/") and (
+            path.endswith("/gpu")):
+        # Before the instance DELETE rule: detaching is not deleting.
+        # Attaching/detaching a GPU rewrites the container's device
+        # passthrough: a lifecycle change, so it needs ``create`` (the grant
+        # that can bring a GPU into existence) plus ownership; attach also
+        # needs the spawn GPU grant (checked in authorize()).
+        return "create", params.get("name")
+    if path.startswith("/v1/instances/") and path.endswith("/guest-socket"):
+        # Bind-mounts a host directory into the container: operator-only, and
+        # it must not fall through to the instance DELETE rule below.
+        raise TokenError(
+            f"{method} {path} is not available to an agent token",
+            status=403, code="action_forbidden",
+        )
     if method == "DELETE" and path.startswith("/v1/instances/"):
         return "delete", params.get("name")
     if method == "POST" and path.startswith("/v1/instances/") and path.endswith("/exec"):
         return "exec", params.get("name")
-    if method == "POST" and path.startswith("/v1/instances/") and path.endswith("/gpu-mode"):
-        # Changing the lease mode of an instance the token owns.
+    if method == "POST" and path.startswith("/v1/instances/") and (
+            path.endswith("/fs") or path.endswith("/spawn")):
+        # Native-tool attach (mvm/attach.py): the same files-and-commands
+        # grant as exec, so ``exec_targets`` is what attaches a bot to a pod.
+        return "exec", params.get("name")
+    if method == "POST" and path.startswith("/v1/instances/") and (
+            path.endswith("/gpu-mode") or path.endswith("/gpu-mem")):
+        # Changing the lease mode / VRAM reservation of an instance the token
+        # owns (the reservation check still guards the other holders).
         return "inspect", params.get("name")
     if method == "POST" and path.startswith("/v1/instances/") and path.endswith("/agent"):
         # (Re)install the in-guest CLI: a credential operation on an instance
@@ -471,15 +495,20 @@ def classify(method: str, path: str, params: dict[str, str]) -> tuple[str, str |
         return "exec", None
     if method == "POST" and path == "/v1/logs":
         return "logs", None
-    # ---- pod-to-pod names and internal ports -------------------------
+    # ---- pod-to-pod names and published ports ------------------------
     if method == "GET" and path in {"/v1/names", "/v1/exposures"}:
         return "read", None
     if method == "POST" and path == "/v1/names/sync":
         return "read", None      # it only rewrites mvm's own /etc/hosts block
-    if method == "POST" and path == "/v1/exposures":
-        return "expose", None
-    if method == "DELETE" and path.startswith("/v1/exposures/"):
-        return "expose", None
+    if path == "/v1/exposures" or path.startswith("/v1/exposures/"):
+        # An exposure opens a port on a host address the caller chooses, which
+        # is a decision about the host's network reachability, not about the
+        # instance.  Operator-only, and it must not fall through to any rule
+        # below that would hand an agent token a way to open a port.
+        raise TokenError(
+            f"{method} {path} is not available to an agent token",
+            status=403, code="action_forbidden",
+        )
 
     # ---- read-only, cluster-wide introspection -----------------------
     # Nothing here mutates state, so any live token may look.
@@ -551,9 +580,9 @@ def authorize(
     if method == "POST" and path == "/v1/reconcile":
         # A read-only reconcile is just a report; repairing the database from
         # live Proxmox state (``--fix``) stays with the operator.
-        if body.get("fix"):
+        if body.get("fix") or body.get("prune"):
             raise TokenError(
-                "reconcile --fix is admin-only", status=403,
+                "reconcile --fix / --prune is admin-only", status=403,
                 code="action_forbidden",
             )
         return
@@ -568,6 +597,32 @@ def authorize(
         if row is None:
             raise TokenError(f"no such instance: {target}", status=404,
                              code="not_found")
+        if action == "create" and path.endswith("/gpu"):
+            # Like spawning a GPU child: only on the token's own children, and
+            # attaching needs the same GPU grant ``constrain_create`` asks for.
+            if not principal.created(row):
+                raise TokenError(
+                    f"token for {principal.instance} did not create {target};"
+                    " GPUs can only be attached to or detached from its own"
+                    " children",
+                    status=403, code="target_forbidden",
+                )
+            if method == "POST":
+                spawn_cfg = (cfg.get("api") or {}).get("spawn") or {}
+                if not (bool(spawn_cfg.get("allow_gpu", False)) and principal.spawn_gpu):
+                    raise TokenError(
+                        "a token cannot attach a GPU (api.spawn.allow_gpu and a"
+                        " token issued with --spawn-gpu are both required)",
+                        status=403, code="action_forbidden",
+                    )
+                requested_mode = str(body.get("mode") or "").strip().lower()
+                if requested_mode == "shared" and not bool(
+                        (cfg.get("gpu") or {}).get("allow_shared", True)):
+                    raise TokenError(
+                        "gpu.allow_shared is false: GPUs are only handed out"
+                        " exclusively", status=403, code="action_forbidden",
+                    )
+            return
         if action == "delete":
             # Deleting is narrower than operating: a token may delete only the
             # children it created itself. `targets` grants operate rights, not
@@ -592,7 +647,10 @@ def authorize(
                 "a token cannot stop or restart its own instance",
                 status=403, code="target_forbidden",
             )
-        if action in ("exec", "inspect") and principal.may_exec(row):
+        # gpu-mode / gpu-mem are classified "inspect" but change the lease:
+        # they need ownership, not just the file/command grant of exec_targets.
+        changes_gpu = method == "POST" and path.endswith(("/gpu-mode", "/gpu-mem"))
+        if action in ("exec", "inspect") and not changes_gpu and principal.may_exec(row):
             return
         if not principal.owns(row):
             raise TokenError(
@@ -613,30 +671,6 @@ def authorize(
         if row is not None and not principal.may_exec(row):
             raise TokenError(
                 f"token for {principal.instance} cannot {action} {guest}",
-                status=403, code="target_forbidden",
-            )
-        return
-
-    if action == "expose":
-        # A token may publish its own instance (or a child it created), never
-        # somebody else's pod.
-        target = ""
-        if method == "POST":
-            target = str(body.get("instance") or "")
-        else:
-            name = path.rstrip("/").split("/")[-1]
-            row = db.get_exposure(name)
-            target = str((row or {}).get("instance") or "")
-        if not target:
-            raise TokenError("expose needs an instance", status=400,
-                             code="invalid_argument")
-        owner = db.get_instance(target)
-        if owner is None:
-            raise TokenError(f"no such instance: {target}", status=404,
-                             code="not_found")
-        if not principal.owns(owner):
-            raise TokenError(
-                f"token for {principal.instance} cannot publish {target}",
                 status=403, code="target_forbidden",
             )
         return
@@ -811,7 +845,16 @@ def constrain_create(
             status=429, code="limit_exceeded",
         )
 
-    if body.get("gpu") not in (None, False, "", "none"):
+    wants_gpu = body.get("gpu") not in (None, False, "", "none")
+    if not wants_gpu and profile:
+        # A profile with `gpu: true` attaches a GPU without any "gpu" field in
+        # the body; it must pass the same gate.
+        try:
+            from .profiles import get_profile  # noqa: PLC0415 - avoids a cycle
+            wants_gpu = bool(get_profile(cfg, profile).gpu)
+        except ConfigError:
+            wants_gpu = False   # an unknown profile is refused by create itself
+    if wants_gpu:
         if not (bool(spawn_cfg.get("allow_gpu", False)) and principal.spawn_gpu):
             raise TokenError(
                 "a spawn token cannot request a GPU (api.spawn.allow_gpu and a"
@@ -881,6 +924,16 @@ def constrain_create(
     if max_memory and body.get("memory") and int(body["memory"]) > max_memory:
         raise TokenError(f"memory above the spawn cap ({max_memory} MiB)",
                          status=403, code="limit_exceeded")
+
+    requested_ip = str(body.get("ip") or "").strip().lower()
+    if requested_ip and requested_ip not in {"pool", "dhcp"}:
+        # A fixed address is the operator's call: a pod that may pick any IP
+        # could take the gateway's or another host's address on the bridge.
+        raise TokenError(
+            f"a spawn token cannot choose a fixed address ({body.get('ip')!r});"
+            " use 'pool' or 'dhcp', or leave ip unset",
+            status=403, code="action_forbidden",
+        )
 
     prefix = f"{principal.instance}-"
     name = str(body.get("name") or "")

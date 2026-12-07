@@ -93,6 +93,70 @@ class ResourceWiringTests(unittest.TestCase):
         self.assertFalse(hasattr(client, "guests"))
         self.assertFalse(hasattr(client, "prune"))
 
+    def test_names_are_one_encoded_path_segment(self) -> None:
+        client, recorder = self.client({})
+        client.instances.destroy("pod?force=true#", dry_run=True)
+        method, path, kwargs = recorder.calls[0]
+        self.assertEqual(path, "/v1/instances/pod%3Fforce%3Dtrue%23")
+        self.assertEqual(kwargs["params"]["dry_run"], "true")
+        client.volumes.detach("a/b")
+        self.assertEqual(recorder.calls[1][1], "/v1/volumes/a%2Fb/detach")
+
+    def test_restart_is_not_retried_but_start_is(self) -> None:
+        client, recorder = self.client({"name": "pod"})
+        client.instances.start("pod")
+        client.instances.restart("pod")
+        self.assertTrue(recorder.calls[0][2]["idempotent"])
+        self.assertFalse(recorder.calls[1][2]["idempotent"])
+
+    def test_model_fields_follow_the_api_names(self) -> None:
+        from mvm_client.models import Exposure, Instance, Operation, Volume
+        inst = Instance.from_dict({"name": "p", "gpu_id": "n:g", "created_at": "t"})
+        self.assertEqual((inst.gpu, inst.created), ("n:g", "t"))
+        self.assertEqual(inst.extra["gpu_id"], "n:g")
+        op = Operation.from_dict({"id": 1, "ts": "t", "result": "ok"})
+        self.assertEqual((op.time, op.status), ("t", "ok"))
+        self.assertEqual(Exposure.from_dict({"listen_address": "a"}).address, "a")
+        vol = Volume.from_dict({"path": "/v", "attached_to": ["p"]})
+        self.assertEqual((vol.host_path, vol.instances), ("/v", ["p"]))
+
+    def test_instances_get_flattens_the_inspect_payload(self) -> None:
+        client, _ = self.client({"instance": {"name": "p", "vmid": 3},
+                                 "state": "running", "live": None})
+        inst = client.instances.get("p")
+        self.assertEqual((inst.name, inst.vmid, inst.state), ("p", 3, "running"))
+
+
+class RetryTests(unittest.TestCase):
+    def test_a_5xx_is_retried_for_get_but_not_for_post(self) -> None:
+        client = MvmClient(base_url="http://example.invalid", check=False)
+        replies = [(500, b'{"error":"database is locked"}'), (200, b'{"ok":1}')]
+        sent: list[str] = []
+
+        def fake_send(method: str, *_args: Any) -> tuple[int, bytes]:
+            sent.append(method)
+            return replies.pop(0)
+
+        client._send = fake_send  # type: ignore[method-assign]
+        import mvm_client.client as client_mod
+        client_mod.time.sleep = lambda _s: None  # type: ignore[assignment]
+        self.assertEqual(client.request("GET", "/v1/x"), {"ok": 1})
+        self.assertEqual(sent, ["GET", "GET"])
+        replies[:] = [(500, b'{"error":"boom"}')]
+        from mvm_client import MvmError
+        with self.assertRaises(MvmError) as caught:
+            client.request("POST", "/v1/x", body={})
+        self.assertEqual(caught.exception.status, 500)
+        self.assertEqual(sent, ["GET", "GET", "POST"])
+
+    def test_a_non_json_error_page_keeps_its_status(self) -> None:
+        client = MvmClient(base_url="http://example.invalid", check=False)
+        client._send = lambda *_a: (502, b"<html>Bad Gateway</html>")  # type: ignore
+        from mvm_client import MvmError
+        with self.assertRaises(MvmError) as caught:
+            client.request("POST", "/v1/x", body={})
+        self.assertEqual(caught.exception.status, 502)
+
 
 if __name__ == "__main__":
     unittest.main()

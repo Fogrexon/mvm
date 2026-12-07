@@ -6,7 +6,7 @@ import base64
 from typing import Any, Iterable
 
 from ..models import ExecResult, Instance, VolumeAttachment
-from ._base import Resource
+from ._base import Resource, seg
 
 
 class InstancesResource(Resource):
@@ -15,7 +15,14 @@ class InstancesResource(Resource):
         return [Instance.from_dict(row) for row in payload["instances"]]
 
     def get(self, name: str) -> Instance:
-        return Instance.from_dict(self._get(f"/v1/instances/{name}"))
+        """One instance.  The API answers with ``{"instance": {...}, "state",
+        "live", "config", "gpu_lease", ...}``; the row is flattened so
+        ``.name`` / ``.vmid`` work, and the rest stays in ``extra``."""
+        payload = self._get(f"/v1/instances/{seg(name)}")
+        row = payload.get("instance") if isinstance(payload, dict) else None
+        if isinstance(row, dict):
+            payload = {**row, **{k: v for k, v in payload.items() if k != "instance"}}
+        return Instance.from_dict(payload)
 
     def create(
         self,
@@ -26,6 +33,7 @@ class InstancesResource(Resource):
         volumes: Iterable[VolumeAttachment | dict[str, Any] | str] | None = None,
         gpu: str | bool | None = None,
         gpu_mode: str | None = None,
+        gpu_mem: str | int | None = None,
         ip: str | None = None,
         onboot: bool | None = None,
         tags: list[str] | None = None,
@@ -47,7 +55,7 @@ class InstancesResource(Resource):
             body["volumes"] = specs
         for key, value in (
             ("template", template), ("gpu", gpu), ("gpu_mode", gpu_mode),
-            ("ip", ip), ("onboot", onboot), ("tags", tags), ("cores", cores),
+            ("gpu_mem", gpu_mem), ("ip", ip), ("onboot", onboot), ("tags", tags), ("cores", cores),
             ("memory", memory), ("start", start), ("dry_run", dry_run),
         ):
             if value is not None:
@@ -62,12 +70,15 @@ class InstancesResource(Resource):
         return Instance.from_dict(self._power(name, "stop", retry=retry))
 
     def restart(self, name: str, *, retry: bool | None = None) -> Instance:
-        return Instance.from_dict(self._power(name, "restart", retry=retry))
+        # Not idempotent: retrying after a timeout would reboot the guest again.
+        return Instance.from_dict(self._power(name, "restart", retry=retry,
+                                              idempotent=False))
 
-    def _power(self, name: str, action: str, *, retry: bool | None) -> dict[str, Any]:
-        # start/stop/restart are idempotent and therefore retryable by default.
-        return self._post(f"/v1/instances/{name}/{action}", idempotent=True,
-                          retry=retry)
+    def _power(self, name: str, action: str, *, retry: bool | None,
+               idempotent: bool = True) -> dict[str, Any]:
+        # start/stop are idempotent and therefore retryable by default.
+        return self._post(f"/v1/instances/{seg(name)}/{action}",
+                          idempotent=idempotent, retry=retry)
 
     def exec(
         self,
@@ -86,7 +97,7 @@ class InstancesResource(Resource):
         }
         if stdin is not None:
             body["stdin_b64"] = base64.b64encode(bytes(stdin)).decode("ascii")
-        path = "/v1/exec" if generic else f"/v1/instances/{name}/exec"
+        path = "/v1/exec" if generic else f"/v1/instances/{seg(name)}/exec"
         if generic:
             body["guest"] = name
         # exec is not retried by default: it may have side effects.
@@ -99,12 +110,33 @@ class InstancesResource(Resource):
     def destroy(
         self, name: str, *, force: bool = False, dry_run: bool = False
     ) -> dict[str, Any]:
-        return self._delete(f"/v1/instances/{name}",
+        return self._delete(f"/v1/instances/{seg(name)}",
                             params={"force": str(force).lower(),
                                     "dry_run": str(dry_run).lower()})
 
     def agent(self, name: str) -> dict[str, Any]:
-        return self._post(f"/v1/instances/{name}/agent")
+        return self._post(f"/v1/instances/{seg(name)}/agent")
 
     def gpu_mode(self, name: str, mode: str) -> dict[str, Any]:
-        return self._post(f"/v1/instances/{name}/gpu-mode", body={"mode": mode})
+        return self._post(f"/v1/instances/{seg(name)}/gpu-mode", body={"mode": mode})
+
+    def gpu_mem(self, name: str, mem: str | int) -> dict[str, Any]:
+        """Set the VRAM reservation (``"6G"``, MiB as an int, or 0 to drop it)."""
+        return self._post(f"/v1/instances/{seg(name)}/gpu-mem", body={"mem": mem})
+
+    def gpu_attach(
+        self, name: str, gpu: str | None = None, *, mode: str | None = None,
+        mem: str | int | None = None,
+    ) -> dict[str, Any]:
+        """Attach a GPU to a *stopped* instance (refused while it runs).
+
+        ``gpu`` is an id or ``node:id``; omitted, the first online GPU on the
+        instance's node.  The lease is taken at the next start.
+        """
+        body = {key: value for key, value in
+                (("gpu", gpu), ("mode", mode), ("mem", mem)) if value not in (None, "")}
+        return self._post(f"/v1/instances/{seg(name)}/gpu", body=body)
+
+    def gpu_detach(self, name: str) -> dict[str, Any]:
+        """Detach the GPU from a *stopped* instance (refused while it runs)."""
+        return self._delete(f"/v1/instances/{seg(name)}/gpu")

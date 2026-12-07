@@ -49,13 +49,16 @@ _AUTH = {
     "POST /v1/logs": "logs",
     "POST /v1/instances/{name}/agent": "tokens",
     "POST /v1/instances/{name}/gpu-mode": "inspect",
+    "POST /v1/instances/{name}/gpu-mem": "inspect",
     "POST /v1/volumes": "volumes",
     "POST /v1/volumes/adopt": "volumes",
     "DELETE /v1/volumes/{name}": "volumes",
     "POST /v1/volumes/{name}/attach": "volumes",
     "POST /v1/volumes/{name}/detach": "volumes",
-    "POST /v1/exposures": "expose",
-    "DELETE /v1/exposures/{name}": "expose",
+    # Not an agent action: an exposure opens a port on a host address the
+    # caller names, so it needs the operator (admin token or operator socket).
+    "POST /v1/exposures": "operator",
+    "DELETE /v1/exposures/{name}": "operator",
     "GET /v1/templates": "read",
     "POST /v1/templates/build": "templates",
     "GET /v1/tokens": "tokens",

@@ -10,7 +10,7 @@
 配布は当面 git 直参照（PyPI / npm は API 1.0 以降）。
 
 ```
-pip install "git+https://github.com/Fogrexon/mvm.git@v0.9.0#subdirectory=sdk/python"
+pip install "git+https://github.com/Fogrexon/mvm.git@v4.0.0#subdirectory=sdk/python"
 npm i github:Fogrexon/mvm#sdk/node
 ```
 
@@ -71,7 +71,9 @@ await mvm.instances.destroy(inst.name);
 - **未知フィールドは保持する**: 各モデルは `extra` に未認識のキーを残す。API がフィールドを足しても SDK は壊れない。
 - **バイナリ stdout**: API は `stdout` を JSON 文字列で返すため現在はロスy。`stdout_b64` が将来追加されれば `stdout_bytes` / `stdoutBytes` が正確なバイトを返す。
 - **エラー**: 失敗はすべて `MvmError(status, code, message, payload)` に正規化。ネットワーク断・タイムアウトは `MvmTransportError(status=0)`。API が古ければ `MvmVersionError`（`min_api_version` 指定時、`check=False` で抑止可）。
-- **リトライ**: `GET` と `start` / `stop` / `restart` は冪等なので既定で最大 3 回（指数バックオフ）。`exec` / `create` / `destroy` は既定でリトライしない。`retry=` で上書き可。
+- **リトライ**: `GET` と `start` / `stop` は冪等なので既定で最大 3 回（指数バックオフ）。接続エラーとタイムアウトに加え、5xx 応答もリトライする。`restart` / `exec` / `create` / `destroy` は既定でリトライしない（`restart` はタイムアウト後に再送すると二重に再起動するため）。`retry=` で上書き可。
+- **名前は URL エンコードされる**: インスタンス名・ボリューム名などはパスの 1 セグメントとして送られる。`?` や `#` を含む名前がクエリを書き換えることはない。
+- **フィールド名**: モデルの `Instance.gpu` / `created`、`Operation.time` / `status`、`Exposure.address`、`Volume.host_path` / `instances` は API の `gpu_id` / `created_at`、`ts` / `result`、`listen_address`、`path` / `attached_to` から埋まる（元のキーも `extra` に残る）。`instances.get()` は API の `{"instance": {...}, ...}` を平らにして返す。
 - **`size_hint` は持たない**: 0.8.0 で API から削除済み。ボリューム作成・adopt に渡さない。
 - **`stdin_b64` は加算的**: 0.8.0 で追加。`exec(..., stdin=b"...")` が自動で base64 化する。省略時は 0.7.1 と同一挙動。
 - **operator socket 専用**: `console()` は HTTP では使えない（terminal fd 受け渡しのため socket 専用）。SDK から呼ぶと `MvmUnsupportedError` / `MvmUnsupportedError` が即座に返る。

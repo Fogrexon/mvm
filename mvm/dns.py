@@ -19,7 +19,7 @@ import ipaddress
 import re
 from typing import Any, Iterable
 
-from .pve import PCT, Pve, PveError
+from .pve import Pve, PveError, guest_exec_argv
 
 BEGIN = "# >>> mvm names (managed by mvm, edits are overwritten) >>>"
 END = "# <<< mvm names <<<"
@@ -128,7 +128,7 @@ class Hosts:
             return False
         try:
             result = self.pve.run(
-                [PCT, "exec", str(vmid), "--", "cat", "/etc/hosts"],
+                guest_exec_argv(str(vmid), ["cat", "/etc/hosts"]),
                 timeout=30,
             )
         except PveError as exc:
@@ -139,8 +139,8 @@ class Hosts:
             return False          # already current
         try:
             written = self.pve.run(
-                [PCT, "exec", str(vmid), "--", "sh", "-c",
-                 "cat > /etc/hosts.mvm.tmp && mv /etc/hosts.mvm.tmp /etc/hosts"],
+                guest_exec_argv(str(vmid), ["sh", "-c",
+                 "cat > /etc/hosts.mvm.tmp && mv /etc/hosts.mvm.tmp /etc/hosts"]),
                 timeout=30, input_text=merged,
             )
         except PveError as exc:

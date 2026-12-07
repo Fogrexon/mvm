@@ -1,4 +1,4 @@
-import { Resource } from './base.js';
+import { Resource, seg } from './base.js';
 import { fromDict, FIELDS } from '../models.js';
 
 const volume = (data) => fromDict(data, FIELDS.volume);
@@ -10,7 +10,7 @@ export class VolumesResource extends Resource {
   }
 
   async get(name) {
-    return volume(await this.client.request('GET', `/v1/volumes/${name}`));
+    return volume(await this.client.request('GET', `/v1/volumes/${seg(name)}`));
   }
 
   async create(name) {
@@ -24,7 +24,7 @@ export class VolumesResource extends Resource {
   }
 
   remove(name, options = {}) {
-    return this.client.request('DELETE', `/v1/volumes/${name}`, {
+    return this.client.request('DELETE', `/v1/volumes/${seg(name)}`, {
       params: {
         force: String(Boolean(options.force)),
         keep_directory: String(Boolean(options.keep_directory ?? options.keepDirectory)),
@@ -33,7 +33,7 @@ export class VolumesResource extends Resource {
   }
 
   attach(name, instance, path = '/workspace', options = {}) {
-    return this.client.request('POST', `/v1/volumes/${name}/attach`, {
+    return this.client.request('POST', `/v1/volumes/${seg(name)}/attach`, {
       body: { instance, mount_path: path, shared: Boolean(options.shared),
         no_restart: Boolean(options.no_restart ?? options.noRestart) },
     });
@@ -42,6 +42,6 @@ export class VolumesResource extends Resource {
   detach(name, instance = null, options = {}) {
     const body = { no_restart: Boolean(options.no_restart ?? options.noRestart) };
     if (instance) body.instance = instance;
-    return this.client.request('POST', `/v1/volumes/${name}/detach`, { body });
+    return this.client.request('POST', `/v1/volumes/${seg(name)}/detach`, { body });
   }
 }

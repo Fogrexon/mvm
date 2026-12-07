@@ -108,6 +108,21 @@ jobs:
       - name: Shared GPU leases (mode resolution, migration, inventory)
         run: sh tests/gpu_shared_smoke.sh
 
+      - name: VRAM reservations and usage (capacity check, parsers)
+        run: sh tests/gpu_mem_smoke.sh
+
+      - name: GPU attach/detach on stopped instances only
+        run: sh tests/gpu_attach_smoke.sh
+
+      - name: Review regressions (token scope, volume roots, blind reconcile)
+        run: sh tests/bugfix_smoke.sh
+
+      - name: No hidden fallbacks (migration, GPU inventory, names sync)
+        run: sh tests/no_fallback_smoke.sh
+
+      - name: Re-minted pod tokens lose authority over old children
+        run: sh tests/token_detach_smoke.sh
+
       - name: Orphan prune (mvm-named guests missing from the database)
         run: sh tests/prune_smoke.sh
 

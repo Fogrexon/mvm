@@ -3,9 +3,17 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
+from urllib.parse import quote
 
 if TYPE_CHECKING:  # pragma: no cover
     from ..client import MvmClient
+
+
+def seg(value: Any) -> str:
+    """One URL path segment.  ``?``, ``#`` and ``/`` in a name are encoded, so
+    e.g. ``destroy("pod?force=true#", dry_run=True)`` cannot turn into a real,
+    forced destroy."""
+    return quote(str(value), safe="")
 
 
 class Resource:
