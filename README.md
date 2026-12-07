@@ -12,22 +12,30 @@ live Proxmox state, a SQLite state database and a small REST API.
 It also gives you a keyless way into the containers it manages with
 `mvm enter` / `mvm exec` (no sshd, no guest keys).
 On a node, operators use the CLI over a unix socket: **no `sudo`, no group and no
-shared secret** ([Access model](#access-model)). instances find each other by name
+shared secret** ([Access model](docs/access.md)). instances find each other by name
 (`mvm dns`, a managed `/etc/hosts` block). An operator can publish an instance
 port on a host address of their choosing (`mvm expose --bind`) — mvm opens no
 firewall or NAT rule itself, so how far that reaches is the host network's
 decision, and a gateway instance is the way out of the host
-([Networking](#networking-and-exposure)). It also ships a **graphical web
+([Networking](docs/networking.md)). It also ships a **graphical web
 panel** (`mvm panel`, boat.dev-style mission control).
 
 **Contents:** [Install](#install) · [Architecture](#architecture) ·
-[Security invariants](#security-invariants) · [Configuration](#configuration) ·
-[Access model](#access-model) · [REST API](#rest-api) · [Usage](#usage) ·
-[Agent tokens](#agent-tokens-letting-a-container-drive-other-containers) ·
-[Address allocation](#address-allocation-dhcp-vs-static-pool) ·
-[Networking](#networking-and-exposure) ·
-[Reconciliation](#reconciliation-semantics) · [Service management](#service-management) ·
-[Web panel](#web-panel)
+[Configuration](#configuration) · [Usage](#usage) · [Web panel](#web-panel)
+
+**Reference** (in `docs/`): [Security invariants](docs/security.md) ·
+[Access model](docs/access.md) · [REST API](docs/rest-api.md) ·
+[Agent tokens](docs/agent-tokens.md) ·
+[Address allocation](docs/address-allocation.md) ·
+[Networking and exposure](docs/networking.md) ·
+[Reconciliation](docs/reconciliation.md) ·
+[Operations](docs/operations.md) ·
+[Design principles](docs/design-principles.md) ·
+[Library](docs/library.md) · [Panel](docs/panel.md)
+
+This README covers what you need to install mvm and use it day to day. The
+reference documents above go deeper into one area each — read the one you need,
+not all of them.
 
 The implementation is Python 3 standard library only; PyYAML is the single
 third-party dependency. It talks to Proxmox exclusively through `pct`, `pvesm`
@@ -100,7 +108,7 @@ upgrade path (`git pull && sudo ./deploy.sh --restart`).
 
 `deploy.sh` also records the user who ran it through `sudo` as an **operator**,
 so they use `mvm` **without sudo** from the next command on - no group to join, no
-re-login (see [Access model](#access-model)).
+re-login (see [Access model](docs/access.md)).
 
 Then build one base template (see [INSTALL.md §4](INSTALL.md#4-build-the-base-lxc-template-required))
 and `mvm create demo --profile lightweight`.
@@ -217,61 +225,6 @@ rows are backfilled with the configured/only node on first use, and the columns
 of removed features are dropped. GPU lease ids are `<node>:<gpu-id>` (e.g.
 `pve1:nvidia-gpu0`); pre-multi-node leases are prefixed automatically.
 
-## Security invariants
-
-1. **Unprivileged containers by default.** Every profile sets
-   `unprivileged: true`; `pct create` always receives `--unprivileged 1`.
-2. **Never a wildcard device allow.** GPU attachment produces one
-   `lxc.cgroup2.devices.allow: c <major>:<minor> rwm` line per device node and
-   one bind mount per device node; `gpu.assert_allowlist_safe()` rejects anything
-   that is not an exact device pair, so `a` or `*:*` can never be emitted.
-3. **Destroy is ownership-checked.** `destroy` requires a row in `instances` and
-   re-checks that the live container at that VMID/node still has the `mvm-`
-   hostname prefix (protects against VMID reuse). `reconcile --fix` never
-   destroys anything.
-4. **Volume locality is enforced.** A directory volume can only be attached to a
-   container on the node that owns the directory. Cross-node attach fails with a
-   clear error unless `volumes_shared: true` declares a shared filesystem at the
-   same path on every node. mvm never copies or moves volume data.
-5. **No shell.** All Proxmox invocations receive argv lists.
-6. **No sshd requirement for access.** `enter`/`exec` use `pct enter`/`pct exec`
-   through the privileged local socket; no guest ssh, keys or password needed.
-7. **No shared secret for local operators.** On the host the CLI talks to
-   `mvm-api` over `/run/mvm/mvm.sock`; the kernel tells the daemon the caller's
-   uid (`SO_PEERCRED`), and the daemon checks that uid against
-   `/etc/mvm/operators` (or `api.socket_groups`) on every request. The admin
-   token never has to leave `root 0600`. See [Access model](#access-model).
-8. **GPU leases** are `exclusive` by default (one holder at a time, per node
-   id) and follow the **running** state: `stop` releases this instance's lease
-   so a parked instance cannot block every other GPU instance, and `start` re-acquires it
-   (refusing with a clear error when an exclusive holder got there first).
-   `shared` mode lets several instances hold the same GPU: the hardware is then
-   contended by them, which is the operator's decision (`gpu.mode: shared` as
-   the default, or `create --gpu-mode shared` / `gpu mode NAME shared` per
-   instance). An exclusive lease always wins: it blocks new holders, and asking
-   for `exclusive` while shared holders exist is refused. `create --no-start`
-   does not park a GPU either.
-
-9. **mvm opens no port by accident.** `mvm expose` needs an explicit
-   `--bind` address (never `0.0.0.0`), and mvm never edits firewall or NAT
-   rules. Whether that address is reachable from outside the host is the host
-   network's own configuration. Publishing to another machine is a gateway
-   instance's job; instances reach each other by name
-   ([Networking](#networking-and-exposure)).
-
-### PVE 9 device passthrough note
-
-On PVE 9, `pct create`/`pct set` validate options against the PVE API schema and
-reject raw `lxc.mount.entry` / `lxc.cgroup2.*` options, and `/etc/pve` is outside
-this component's write scope. mvm therefore applies GPU devices with PVE 9's
-native `--devN path=/dev/...,mode=...` passthrough, which internally writes
-exactly the per-device allowlist and binds the device node into the container at
-startup. `gpu.plan_attach()` still produces the canonical `lxc.mount.entry` /
-allowlist lines and every dry run prints them, so the intended configuration is
-auditable. Volume attachment uses `mp[n]` with a host directory, which PVE renders
-as an `lxc.mount.entry` bind mount at start; volume directories are chowned to
-`volume_uid:volume_gid` (default `100000:100000`) for unprivileged containers.
-
 ## Configuration
 
 `/etc/mvm/config.yaml` — every key is optional; defaults live in
@@ -287,7 +240,7 @@ important ones:
 | `token_file` | `/etc/mvm/token` | API bearer token, `0600` |
 | `api.host` / `api.port` | `127.0.0.1` / `8787` | API bind address |
 | `api.socket` | `/run/mvm/mvm.sock` | operator socket (`''` disables it) |
-| `api.socket_operators_file` | `/etc/mvm/operators` | who may use it ([Access model](#access-model)) |
+| `api.socket_operators_file` | `/etc/mvm/operators` | who may use it ([Access model](docs/access.md)) |
 | `api.socket_groups` | `[]` | optional: also accept these groups |
 | `api.socket_mode` | `0666` | `0666` = authorise per request, `0660` = group gate |
 | `storage.rootfs` | `local-lvm` | storage for instance rootfs |
@@ -326,167 +279,13 @@ On API startup (and on `mvm api serve`) `/etc/mvm/token` is generated with
 the file and restarting `mvm-api`. Local operators do not need it (they use the
 socket); it is for the web panel, scripts over TCP and remote callers.
 
-## Access model
-
-Who may do what, and how they prove it:
-
-| Caller | Transport | Credential | Rights |
-| --- | --- | --- | --- |
-| root, or a user in `/etc/mvm/operators` (or `api.socket_groups`) on the host | `/run/mvm/mvm.sock` | none - the kernel reports the uid (`SO_PEERCRED`) | operator (everything) |
-| a script / the web panel / a remote mvm | TCP `api.host:api.port` | admin token (`/etc/mvm/token`, root 0600) | operator |
-| an agent inside a guest | TCP `api.agent_host:api.port` | scoped agent token | what the token allows ([Agent tokens](#agent-tokens-letting-a-container-drive-other-containers)) |
-
-There is nothing to join and nothing to log out of. `deploy.sh` records the
-user who ran it; after that:
-
-```bash
-mvm token whoami            # kind=admin via=socket uid=... user=alice
-mvm ls && mvm enter dev1    # no sudo, no group, no re-login
-
-mvm operator ls             # who is allowed right now
-mvm operator add bob        # ... or: sudo mvm operator add bob
-mvm operator rm bob         # effective immediately
-```
-
-Why this instead of a `docker`-style group:
-
-* **No group means no re-login.** A group is only read at login, so a fresh
-  grant seems broken until the user logs out and back in, and every new machine
-  needs `groupadd` + `usermod`. Here the daemon reads one small text file per
-  request, so `mvm operator add` works in the current shell, on every machine,
-  without touching `/etc/group`.
-* **Auditable and copyable.** `/etc/mvm/operators` is one name per line next to
-  the config; it goes into your provisioning (Ansible, cloud-init, a dotfiles
-  script) as a file, not as a side effect of running `usermod`.
-* **Groups still work** if you want them: `api.socket_groups: [mvm]` accepts
-  members of those groups too (checked against the account database, so
-  `gpasswd -d` is immediate). `socket_mode: '0660'` makes the socket file itself
-  the gate instead.
-
-Design notes:
-
-* **Being listed is equivalent to the admin token.** An operator can exec as
-  root inside any guest, attach host directories under the volume roots and
-  pass GPUs through. Only add people you would give root on a guest.
-* **The socket is connectable but not usable by everyone.** `api.socket_mode:
-  '0666'` lets any local user *connect* - authorisation happens per request and
-  a rejected peer gets 403 and is closed. That is the same exposure as the
-  loopback TCP port, which every local user can already reach (and is refused
-  without a token). Set `0660` if you prefer the filesystem to gate it too.
-* **Nothing needs `direct` mode any more.** Every command goes through the API:
-  `logs` is `POST /v1/logs`, `token issue --install` / `token install-cli` are
-  done by the daemon, and the interactive
-  console (`mvm enter`/`shell`) hands the caller's terminal to the daemon with
-  `SCM_RIGHTS`, which runs `pct enter` on a pty it relays (resizes are relayed,
-  exit codes come back). `--mode direct` remains as a break-glass path **for
-  root only** when the API is down; a non-root user gets the precise reason
-  instead (API not running, or not listed as an operator).
-* **Audit.** Every mutating request is logged in the `mvm-api` journal with its
-  caller (`by uid=1000(alice) via socket`, `by token #12 (worker)`); the console
-  records `guest.enter` in the operations log.
-* **Agents never get the socket.** A guest has no path to `/run/mvm`, its
-  installed CLI config pins `socket: ''`, and agent tokens cannot reach the
-  console or operator routes at all.
-
-
-## REST API
-
-`mvm-api.service` runs `mvm api serve` as root on `127.0.0.1:8787` and on the
-operator socket `/run/mvm/mvm.sock`. Over TCP every endpoint requires
-`Authorization: Bearer <token>`; over the socket the caller's uid is the
-credential (see [Access model](#access-model)).
-Responses are JSON; errors use a non-200 status and `{"error": "..."}`.
-
-| Method | Path | Purpose |
-| --- | --- | --- |
-| GET | `/v1/health` | service, nodes, PVE reachability, DB counts |
-| GET | `/v1/nodes` | per-node capacity, guests, GPUs, storages (with `aliases` for the same Proxmox storage), placement flag |
-| GET | `/v1/gpus` | GPU inventory (per node) + leases, VRAM capacity / reservations / live use (`?usage=0` skips the probe) |
-| GET | `/v1/profiles` | resource profiles |
-| POST | `/v1/exec` | exec in any guest (`{"guest":"301","command":["hostname"]}`) |
-| POST | `/v1/logs` | guest journal (`{"guest":"301","lines":200}`) |
-| POST | `/v1/console` | interactive console - **unix socket only** (terminal fds via `SCM_RIGHTS`) |
-| POST | `/v1/instances/{name}/agent` | (re)install the in-guest CLI |
-| POST | `/v1/instances/{name}/gpu-mode` | switch the GPU lease mode (`{"mode":"shared"}`) |
-| POST | `/v1/instances/{name}/gpu-mem` | set the VRAM reservation (`{"mem":"6G"}`, `0` drops it) |
-| POST | `/v1/instances/{name}/gpu` | attach a GPU to a stopped instance (`{"gpu":"nvidia-gpu0","mode":"shared","mem":"6G"}`, all optional) |
-| DELETE | `/v1/instances/{name}/gpu` | detach the GPU from a stopped instance |
-| POST | `/v1/tokens` | issue a token (`"install": true` writes it into the running guest) |
-| GET | `/v1/operators` | who may use the operator socket |
-| POST | `/v1/operators` | add an operator (`{"user": "alice"}`) |
-| DELETE | `/v1/operators/{user}` | remove an operator |
-| POST | `/v1/instances` | create (`dry_run` supported; response includes node) |
-| GET | `/v1/instances` | list owned instances (includes node) |
-| GET | `/v1/instances/{name}` | inspect (DB + live config + node) |
-| DELETE | `/v1/instances/{name}` | destroy (`?dry_run=true`, `?force=true`) |
-| POST | `/v1/instances/{name}/start` | start |
-| POST | `/v1/instances/{name}/stop` | stop |
-| POST | `/v1/instances/{name}/restart` | restart |
-| POST | `/v1/instances/{name}/exec` | exec in a managed instance |
-| POST | `/v1/volumes` | create volume |
-| GET | `/v1/volumes` | list volumes |
-| GET | `/v1/volumes/{name}` | inspect volume (source, usage, attachments) |
-| DELETE | `/v1/volumes/{name}` | remove (`?force=true`, `?keep_directory=true`) |
-| POST | `/v1/volumes/{name}/attach` | attach (`instance`, optional `mount_path`, `no_restart`) |
-| POST | `/v1/volumes/{name}/detach` | detach (`instance` optional, `no_restart`) |
-| GET | `/v1/templates` | built templates in the cache (name/path/size_bytes) |
-| POST | `/v1/templates/build` | bake a builtin (`{"name":...,"source":{"kind":"builtin","template":"desktop-light"}}`; operator or `templates` action) |
-| GET | `/v1/names` | instance name -> address (the `/etc/hosts` block) |
-| POST | `/v1/names/sync` | rewrite the block (`{"name": "..."}` for one guest) |
-| GET | `/v1/exposures` | published ports |
-| POST | `/v1/exposures` | publish (`{"name","instance","guest_port","bind","listen_port"?}`; operator only) |
-| DELETE | `/v1/exposures/{name}` | stop publishing |
-| POST | `/v1/reconcile` | drift report (`{"fix": true}` for fixes); the response adds `ok` and `errors` when a follow-up action fails |
-| GET | `/v1/operations?limit=N` | operations log |
-
-Both exec routes (`/v1/exec` and `/v1/instances/{name}/exec`) accept one
-additive field: `stdin_b64`, the base64-encoded bytes for the guest command's
-stdin. Omit it and the request, response and behaviour are identical to 0.7.1;
-invalid base64 returns `400`. The bytes are buffered in memory before the call
-and handed to `pct exec` unchanged.
-
-`api.max_stdin_bytes` (default `8388608`) caps the **decoded stdin payload**
-on **these two exec routes only**; the HTTP body allowance is derived from it
-internally (`ceil(limit * 4/3)` plus a small JSON margin), so the configured
-number always means payload bytes. The general `api.max_body_bytes` (default
-`1048576`) is unchanged for every other route. Exec stdout/stderr remain text
-responses in 0.8.0: with
-`--stdin`, binary stdout is decoded with replacement characters and is not
-guaranteed. Byte-exact two-way transfer arrives with `mvm cp` in 0.8.1; until
-then `contrib/push2pod` remains the way to put a file into a guest.
-
-Examples (as a member of the `mvm` group, no token):
-
-```sh
-curl -s --unix-socket /run/mvm/mvm.sock http://mvm/v1/auth/whoami
-curl -s --unix-socket /run/mvm/mvm.sock http://mvm/v1/instances
-```
-
-With the admin token over TCP:
-
-```sh
-TOKEN=$(sudo cat /etc/mvm/token)
-H="Authorization: Bearer $TOKEN"
-
-curl -s -H "$H" http://127.0.0.1:8787/v1/health | python3 -m json.tool
-curl -s -H "$H" http://127.0.0.1:8787/v1/nodes
-
-curl -s -X POST -H "$H" -H 'Content-Type: application/json' \
-  -d '{"guest":"301","command":["hostname"]}' \
-  http://127.0.0.1:8787/v1/exec
-
-curl -s -X POST -H "$H" -H 'Content-Type: application/json' \
-  -d '{"name":"dev1","profile":"standard"}' \
-  http://127.0.0.1:8787/v1/instances
-```
-
 ## Usage
 
 `mvm` is a thin wrapper (`/usr/local/bin/mvm`) around the API. On a node it talks
 to `mvm-api` over the operator socket, so root and the users listed in
 `/etc/mvm/operators` run every command - `enter`, `logs` and
 `token issue --install` included - without `sudo` (see
-[Access model](#access-model)). Inside a guest the same binary uses the scoped
+[Access model](docs/access.md)). Inside a guest the same binary uses the scoped
 agent token.
 
 Every command documents itself: `mvm <command> [<action>] --help`.
@@ -568,7 +367,7 @@ mvm token install-cli dev1                # force-refresh the mvm CLI inside a g
 ```
 
 `--install` writes the new token plus the CLI into the running guest
-(local node only). See [Agent tokens](#agent-tokens-letting-a-container-drive-other-containers)
+(local node only). See [Agent tokens](docs/agent-tokens.md)
 for the full model.
 
 ### Operators
@@ -713,463 +512,6 @@ mvm gpu mem llm1 6G          # shrink (or grow, if it still fits)
 * There is no per-volume quota: a volume is a plain host directory, so the only
   limit is the filesystem it sits on. `volume inspect` shows the source
   directory, node, on-disk usage and free space.
-
-## Agent tokens (letting a container drive other containers)
-
-mvm has one **admin** token (`/etc/mvm/token`). It can do anything, so it must
-never be copied into a container: an agent running untrusted code there could
-destroy every instance, lease GPUs and delete volumes.
-
-An **agent token** is issued for one instance and is deliberately weak. It is
-the same idea as boat.dev's scoped in-sandbox key: an action set plus a
-sandbox set, default deny, and `delete` limited to the children the token
-created itself.
-
-For a single operator-trusted sandbox (here called **agent**) the action and
-target sets can be widened to the wildcard `*`, which grants every action -
-including ones added by a later release - on every instance:
-
-```bash
-mvm token issue agent --actions '*' --target '*' \
-    --spawn-profile lightweight --spawn-profile standard --spawn-profile gpu \
-    --spawn-profile heavy --spawn-profile xl --spawn-gpu \
-    --spawn-volume apps --spawn-volume models \
-    --max-children -1 --install
-```
-
-```bash
-mvm token issue agent --actions inspect,exec,start,stop,restart,logs \
-    --ttl 30d --install                 # self only
-mvm token issue agent --target web ...             # may also operate web
-mvm token issue agent --target '*' ...             # every instance, now and later
-mvm token issue agent --actions '*' ...            # wildcard
-mvm token issue agent --spawn-profile lightweight --max-children 2 ... --install
-mvm token issue agent --spawn-profile gpu --spawn-gpu \
-    --spawn-volume models --max-children 2 ... --install   # GPU + data disk
-mvm token issue agent --spawn-profile lightweight \
-    --spawn-template local:vztmpl/mvm-desktop-light.tar.zst \
-    --max-children 2 ... --install          # also needs the config gate
-mvm token issue agent --spawn-profile standard --max-children -1 ... --install
-                                    # -1 = unlimited children (stored as 0)
-mvm token ls
-mvm token revoke 6
-```
-
-`--install` writes the credential into the running instance (local node):
-
-| Path | Content |
-| --- | --- |
-| `/etc/mvm/agent-token` | the token, mode 0600 |
-| `/etc/mvm/agent.env` | `MVM_API_URL`, `MVM_INSTANCE`, `MVM_AGENT_TOKEN_FILE` |
-| `/usr/local/bin/mvm-remote` | `mvm-remote METHOD PATH [JSON]` — curl wrapper |
-
-```bash
-# inside the container
-mvm-remote GET  /v1/auth/whoami
-mvm-remote POST /v1/instances/web/exec '{"command":["hostname"]}'
-mvm-remote POST /v1/instances '{"name":"agent-t1","profile":"lightweight"}'
-mvm-remote DELETE /v1/instances/agent-t1
-```
-
-### What a token may and may not do
-
-| Allowed | Refused |
-| --- | --- |
-| `inspect` its own instance (and children/targets) | token administration: `/v1/tokens` (issue/revoke) |
-| `exec` in itself, its children, its `--target`s | exec in an instance it neither owns nor targets |
-| `start` / `stop` / `restart` / `logs` on those | stopping/restarting/deleting **itself** |
-| `create` (with `--spawn-profile` + `--max-children`) | profiles the operator did not allow |
-| `delete` **only its own children** (`delete-own`) | touching another token's children |
-| `volumes`: create/adopt/attach/detach/remove host volumes | attaching to a volume's target it does not own |
-| `templates`: build a builtin LXC template server-side (`mvm template build`) - node root | custom provision scripts; deleting cached templates (host admin only) |
-| `tokens`: mint/revoke tokens **for instances it owns**, clamped to its own rights | minting for an instance it does not own, or granting more than it holds |
-| — | publishing a port (`mvm expose` is operator-only: it opens a host address) |
-| read-only `nodes` / `gpus` / `profiles` / `guests` / `operations` / read-only `reconcile` | |
-| `--spawn-gpu` when `api.spawn.allow_gpu` is on | a GPU without the grant, or with the config gate off |
-| `--spawn-volume NAME` for names in `api.spawn.allowed_volumes` | any other volume, and any volume not granted to the token |
-| `--spawn-template REF` for refs in `api.spawn.allowed_templates` | a template not granted to the token, or one the host config did not allow (empty config = nobody may choose) |
-| `*` (wildcard action) = all of the above, and future actions | still not: self-stop/self-delete, `reconcile --fix` |
-
-Two rails stay even for a `*` token: it cannot stop/restart its own instance
-(there would be nothing left inside to start it again) and it cannot delete
-itself. Both are the only "you cannot come back from this" cases; the operator
-admin token does them from the host.
-
-`templates` is the grant that reaches node root rather than just Proxmox
-objects: building a template writes the template cache and runs `pct create` as
-the root-run API, so an operator on the unix socket (uid auth) needs no sudo on
-the caller side; an agent token needs the `templates` action. Give it only to an
-instance that is already trusted with the node, never to a sandbox that runs
-untrusted code. The wildcard `*` includes it.
-
-### The token a new instance gets automatically
-
-Nobody has to hand a instance a key: when a container is created (and on every
-`start`, if the guest has no token file yet) `mvm.agent.provision()` runs and
-writes the credential plus the CLI **into** the guest:
-
-| Step | What happens |
-| --- | --- |
-| token | issued for that instance only: no `targets`, never expires |
-| `/etc/mvm/agent-token` | the token, mode 0600, owned by the guest's first regular user (`api.agent_user`) |
-| `/etc/mvm/agent.env` | `MVM_API_URL`, `MVM_INSTANCE`, `MVM_AGENT_TOKEN_FILE` |
-| `/etc/mvm/config.yaml` | API-mode config pointing at that token file |
-| `/usr/local/bin/mvm` + `/usr/local/lib/mvm` | the CLI itself (plus PyYAML vendored from the host) |
-
-So inside a fresh instance `mvm ls`, `mvm exec ...` and `mvm token whoami` just work.
-It is idempotent (a live token is kept and only the CLI is refreshed) and it
-retires stale rows when an instance is recreated under the same name without the
-old token file. The container is already booted when this runs, so a bootstrap
-failure is not hidden and not turned into a phantom failed create: it is
-recorded as `token.provision failed` in `operations`, returned as `agent.error`
-and printed by the CLI as a warning.
-
-**Which rights the automatic token gets**
-
-| instance created by | Token |
-| --- | --- |
-| the operator (admin token) | `api.agent_actions` - by default `inspect, exec, start, stop, restart, logs`; no `create`, no volumes, no targets |
-| another token (e.g. `mvm create agent-worker-1` from inside agent) | the *creating* token's rights, clamped exactly like an explicit delegation: same actions, same spawn profiles/GPU/volumes, `max_children` no higher, `ttl` no longer - and **no targets** (a child has no say over its neighbours) |
-
-`api.child_inherit: false` switches that second row to strict least privilege: a
-spawned instance gets `api.agent_actions` like an operator-created one, so nothing a
-instance spawns can itself spawn, mint tokens or move volumes unless you grant it
-with `mvm token issue` afterwards. Either way the child can never exceed the
-token that created it, and `api_tokens.parent_token` records the issuer.
-
-`create` itself is default-deny: a token only carries it when it was issued with
-`create` / `--spawn-profile` / `*`. An automatic token never includes `create`
-unless its creator had it.
-
-### Keeping the in-guest CLI current
-
-A instance runs its own copy of mvm, so a host upgrade would otherwise leave agents
-with an old CLI (`mvm dns`, `mvm expose`, ... missing). The control plane keeps
-it in step:
-
-- `create` and `start` install the CLI and write `/usr/local/lib/mvm/VERSION`.
-- `reconcile --fix` (manual) reads that marker in every running
-  guest and reinstalls only where it differs.
-- `./deploy.sh --restart` does the same at the end of an upgrade and prints
-  which instances were refreshed (`guest CLI refreshed: dsh: 0.5.0 -> 0.7.0`).
-- `mvm token install-cli instance` forces a refresh by hand.
-
-The comparison is one `cat` per running guest, so the timer stays cheap.
-
-### Delegation: a instance can issue the key its child needs
-
-An agent token that carries the `tokens` action may mint and revoke tokens for
-the instances it owns - itself, its `--target`s and the children it created.
-The agent token has it through `*`, so a instance can bootstrap its own instances without
-the operator on the host:
-
-```bash
-# inside agent
-mvm token ls                                   # only tokens it owns
-mvm token issue agent-worker-01 --actions inspect,exec,logs --ttl 7d --install
-mvm token revoke <id>
-```
-
-Delegation never escalates - the child is clamped to the issuer's own grants:
-
-| Field | Clamp |
-| --- | --- |
-| `actions` | must be a subset of the issuer's actions (`*` only from a `*` token) |
-| `targets` | instances the issuer owns; `*` only from a token with `targets '*'` |
-| `spawn_profiles` | subset of the issuer's spawn profiles and of `api.spawn.allowed_profiles` |
-| `spawn_gpu` | only if the issuer itself holds a GPU grant |
-| `spawn_volumes` | subset of the issuer's spawn volumes |
-| `spawn_templates` | subset of the issuer's spawn templates (compared after resolving to a volume ID) |
-| `max_children` | at most the issuer's own allowance (no `-1` upgrade) |
-| `ttl` | capped at the issuer's remaining lifetime, so a child never outlives its parent |
-
-The issuer is recorded in `api_tokens.parent_token` (0 = minted by the admin
-token) and in the operations log, so a chain of keys can be traced back.
-
-```bash
-sudo sqlite3 /var/lib/mvm/mvm.db \
-  "SELECT id,instance,actions,parent_token,revoked FROM api_tokens WHERE parent_token<>0;"
-```
-
-Spawn limits come from `api.spawn` (`allowed_profiles`, `max_children_cap`,
-`max_cores`, `max_memory_mb`, `name_prefix`); the token's own `--spawn-profile`
-/ `--max-children` are intersected with those caps. Children are named
-`<parent>-<suffix>` by default and carry `instances.created_by_token`.
-
-`--max-children -1` means *no limit* (stored as `0` in `api_tokens`), and
-`api.spawn.max_children_cap: 0` disables the config-side cap. With both at 0 the
-only ceilings left are `vmid_pool`, the IP pool, and host capacity. Widen an
-existing token without re-issuing it (and losing the plaintext):
-
-```bash
-sudo sqlite3 /var/lib/mvm/mvm.db \
-  "UPDATE api_tokens SET max_children=0 WHERE id IN (37,38);"
-sudo systemctl restart mvm-api     # required after config.yaml changes
-```
-
-Hardware grants are doubly gated: config is the hard cap, the token narrows it.
-Both default to deny, so enabling `allow_gpu` in config alone does **not** let an
-existing token take the GPU:
-
-```yaml
-api:
-  spawn:
-    allowed_profiles: [lightweight, standard, gpu]  # `gpu` profile for GPU instances
-    allow_gpu: true                                # config gate
-    allowed_volumes: [models]                      # volume names a token may attach
-    allowed_templates: [mvm-desktop-light.tar.zst] # template refs a token may pick
-    max_memory_mb: 24576                           # gpu profile default memory
-```
-
-Templates are doubly gated in the same way: a token issued with
-`--spawn-template REF` may only choose a template that
-`api.spawn.allowed_templates` also lists; both sides are resolved with
-`template_volid()` first, so a bare filename and a full volume ID match.
-If either list is empty, an agent passing `--template` still gets the old
-`403 a spawn token cannot choose a template`. Set the service-side list and
-reissue (or update) the token to let an agent pick a DESKTOP/BROWSER image.
-
-### Example: an operator-grade agent sandbox
-
-When one sandbox (here `agent`) is trusted like an operator, its token can carry
-`actions=*`, `targets=*`, every profile, chosen volumes, `--spawn-gpu`, and
-unlimited children:
-
-```bash
-mvm token issue agent --actions '*' --target '*' \
-    --spawn-profile lightweight --spawn-profile standard --spawn-profile gpu \
-    --spawn-gpu --spawn-volume models --max-children -1 --install
-mvm token ls | awk '$2=="agent" && $NF=="no"'   # find the live row
-mvm token whoami                                 # from inside agent
-```
-
-Config side (`/etc/mvm/config.yaml`):
-
-```yaml
-api:
-  spawn:
-    allowed_profiles: [lightweight, standard, heavy, gpu, xl]
-    max_children_cap: 0     # 0 = the token's own --max-children is the only limit
-    max_cores: 0            # 0 = no cap
-    max_memory_mb: 0        # 0 = no cap
-    allow_gpu: true
-    allowed_volumes: [models, data]
-    name_prefix: true
-```
-
-`name_prefix: true` keeps children named `agent-*`; it is a tidiness rule, not a
-security one.
-
-> A `targets='*'` / `volumes` token can move a host volume: `mvm volume attach`
-> on a volume that is already mounted elsewhere **detaches it there first**.
-> Attach volumes that other guests use with `--shared` (or not at all).
-
-Registered volumes must live under `volumes_root` or one of
-`volumes_extra_roots`. Directories outside `volumes_root` (for example a data
-disk such as `/mnt/data`) are never chowned by mvm and are never deleted by
-`mvm volume remove`; they only lose their registration.
-
-```bash
-mvm volume adopt /mnt/data/models --name models  # needs volumes_extra_roots: [/mnt/data]
-mvm create demo-gpu --profile gpu --volume models:/models   # operator path
-```
-
-### Why the API listens on the bridge
-
-Containers cannot reach `127.0.0.1`, so `api.agent_host` adds a second
-listener on the bridge address with the same token checks:
-
-```yaml
-api:
-  host: 127.0.0.1          # the host itself (and any proxy you run)
-  agent_host: 192.0.2.9    # containers reach this one
-```
-
-Both listeners share the same handler; the admin token still only lives on the
-host, and a proxy you run in front of it keeps pointing at the loopback
-listener.
-
-> `mvm-api.service` must run with `UMask=0022`, not `0077`. Proxmox extracts an
-> unprivileged rootfs as the mapped uid, so with `0077` the `/var/lib/lxc/<vmid>`
-> directory is created unreadable and `pct create` fails with
-> `tar: ... Cannot open: Permission denied`.
-
-## Address allocation (DHCP vs. static pool)
-
-By default `mvm create` lets the container take a **DHCP** lease. That is fine
-for a handful of guests but has two failure modes at scale:
-
-- the router's DHCP range runs out (a `/24` router default of 64 leases is easy
-  to exhaust with phones, laptops and containers), and
-- many containers booting at once contend for leases and come up slowly or not
-  at all.
-
-Both are solved without touching the containers: either widen the router's
-DHCP range, or let mvm hand out **static** addresses from its own pool.
-
-```yaml
-network:
-  default_ip: dhcp          # dhcp | manual | pool | CIDR
-  cidr: 24
-  ip_pool:
-    start: 192.0.2.200   # keep OUTSIDE the router's DHCP range
-    end: 192.0.2.249
-    exclude: []
-```
-
-```bash
-mvm create web-01 --ip pool       # static from the pool
-mvm create web-02                 # DHCP (default)
-mvm create web-03 --ip 192.0.2.60/24
-mvm ip pool                       # usage: total / used / free + allocations
-```
-
-`default_ip: pool` makes the pool the default for every new instance. The
-allocator skips addresses that are already recorded, configured on any guest, or
-answering on the LAN, and it persists the address on the instance so
-`mvm inspect` shows it and `mvm ip pool` can report usage.
-
-> **Template gotcha.** A base LXC template built from a running container can
-> carry that container's `/var/lib/dhcp/dhclient.*.leases`. Every clone then
-> asks for that same old address, gets `DHCPNAK`, and ends up with no IP. Clear
-> the lease files when building the template (see INSTALL.md step 4); this is
-> covered in the troubleshooting table too.
-
-## Networking and exposure
-
-Every instance gets a bridged interface on `network.bridge` (`vmbr0`) and an
-address (DHCP, `--ip`, or the static pool). instances talk to each other over that
-bridge; mvm adds names on top of it, and one operator-controlled way out:
-
-### Names (`/etc/hosts`)
-
-`mvm dns sync` writes one managed block into every running managed guest:
-
-```
-# >>> mvm names (managed by mvm, edits are overwritten) >>>
-10.0.0.31	dsh-llm dsh-llm.mvm
-10.0.0.32	dsh-cast dsh-cast.mvm
-# <<< mvm names <<<
-```
-
-- `mvm dns ls` prints the name -> address map (static `--ip` first, otherwise
-  what the guest reports via `hostname -I`).
-- `mvm dns sync [INSTANCE]` rewrites the block; `create` and `start` refresh it
-  automatically, and a manual `reconcile --fix` keeps it current.
-- The block is delimited, so everything else in `/etc/hosts` survives. A guest
-  never names itself, and stopped guests are skipped.
-- Both `<name>` and `<name>.mvm` resolve, so `curl http://dsh-cast:7861` works
-  from any other instance.
-
-No DNS server, resolver change or daemon is involved.
-
-### Interactive console (`mvm enter`)
-
-`mvm enter` hands your own terminal to `pct enter` inside the guest - one
-interactive shell, no session that outlives it:
-
-```
-client ──terminal fds (SCM_RIGHTS) over the operator socket──► mvm-api
-                                                                  │ pty
-                                                                  ▼
-                                                     pct enter in the guest
-```
-
-- `mvm enter instance` (or its alias `mvm shell`) starts one console and returns
-  its exit code. Run it again and you get a new shell; nothing is kept alive
-  between runs.
-- The daemon receives the caller's stdin/stdout/stderr with `SCM_RIGHTS`, runs
-  `pct enter` on a pty and relays both directions (window size changes
-  included), so no bytes are proxied and there is no extra latency.
-- The console is operator-socket only (file descriptors cannot cross TCP); over
-  TCP use `mvm exec`. The `guest.enter` call is recorded in the operations log.
-- Closing the terminal, exiting the shell or restarting `mvm-api` ends the
-  console.
-- `mvm enter --dry-run` only resolves the guest and prints the `pct enter` argv.
-
-### Published ports (`mvm expose`)
-
-An operator gives an instance port a stable address on the host; the listener
-re-resolves the guest address for every connection, so a recreated instance keeps
-its published port:
-
-```bash
-mvm expose add dsh-cast 7861 --bind 127.0.0.1               # -> 127.0.0.1:17000
-mvm expose add dsh-llm  8080 --bind 10.0.0.9 --as 18080     # pick the port yourself
-mvm expose ls                                               # PUBLISHED-AT -> ROUTES-TO, guest ip
-mvm expose rm dsh-cast-7861
-```
-
-- `--bind` is required and names who may reach the listener: `127.0.0.1` for a
-  proxy on the host, or a host address on an outside network to publish it
-  there. There is no default, and `0.0.0.0` (and any IPv6 address) is refused.
-- **mvm adds no firewall or NAT rule.** An exposure only opens a socket on the
-  host; whether other machines can reach it is decided by the host's own
-  network and firewall. For traffic leaving the host, put a gateway instance in
-  front.
-- Instances do not need an exposure to reach each other: `dsh-cast:7861` through
-  the managed `/etc/hosts` block works directly.
-- Ports are allocated from `api.expose.range` (default `17000-17999`).
-- Exposures are stored in the database and restored when `mvm-api` starts;
-  `mvm destroy` removes an instance's exposures.
-- Operator only. An agent token cannot publish a port: choosing which host
-  address to open is a decision about the host's network, not the instance.
-
-Typical layout:
-
-```
-instance-a ──► dsh-cast:7861          (names, direct)
-host proxy ──► 127.0.0.1:17000        (mvm expose, stable across instance recreation)
-outside ──► gateway instance (Caddy) ──► instance addresses   (the only public thing)
-```
-
-## Reconciliation semantics
-
-`mvm reconcile` compares the database with the whole cluster:
-
-* **DB-only** — owned but absent from every node. `--fix` marks `state=LOST`.
-* **Proxmox-only mvm-named orphans** — guests that both carry the `mvm-`
-  hostname prefix **and** sit inside `vmid_pool` but are not owned by mvm.
-  Reported only; never touched.
-* **Ignored** — every other guest (e.g. the hand-managed infra containers
-  301-308 and the `mvm-base` template container at vmid 900, which is outside the
-  pool). Listed for visibility, never touched, and does not count as drift.
-* **State drift** — cached `state` differs from live status; `--fix` refreshes.
-* **Node drift** — the guest moved to another node; `--fix` updates the recorded
-  node.
-* **Stale GPU leases** — instance vanished, moved to another node than the
-  leased GPU, or is stopped while still holding a lease (the lease follows the
-  running state); `--fix` releases them.
-* **Stale volume attachments** — instance vanished; rows are dropped only when
-  the instance is gone from the database entirely.
-* **Missing volume directories** — DB volume whose directory is gone (checked
-  where the path is stat-able, i.e. the local/shared filesystem).
-
-Proxmox guests are never deleted by reconcile.
-
-## Service management
-
-```sh
-sudo systemctl status mvm-api
-sudo systemctl restart mvm-api
-sudo journalctl -u mvm-api -f
-```
-
-## Operational notes
-
-* The API binds to `127.0.0.1` by default; expose it only through a protected
-  proxy.
-* `pct`, `pvesm`, `pvesh`, `journalctl` are called with absolute paths under
-  `/usr/{s,}bin`; when the caller is not root, commands are prefixed with
-  `sudo -n` (never prompts).
-* `mvm create` refuses duplicate names, duplicate live hostnames and duplicate
-  VMIDs, and skips VMIDs used by Proxmox even outside the DB.
-* If create succeeds but start fails, the instance is already recorded in the
-  database (state `stopped`) so it can be inspected, started or destroyed.
-* GPU lease ids are node-qualified (`node:gpu-id`) so the same GPU model on two
-  nodes never collides.
-
----
 
 ## Web panel
 
